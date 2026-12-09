@@ -161,13 +161,13 @@ class Qwen38NextAttention(SelfAttention):
         boundaries = cu_seqlens.long()
         idx = torch.arange(total, device=boundaries.device)
         # number of boundaries <= t, minus one: the sequence a token belongs to
-        seg = torch.searchsorted(boundaries, idx, right=True) - 1
+        seg = (torch.searchsorted(boundaries[:-1], idx, right=True) - 1).clamp_(0, max(0, boundaries.numel() - 2))
         return idx - boundaries[seg]
 
     def forward(self, hidden_states: Tensor, *args, **kwargs):
         packed = kwargs.get("packed_seq_params")
         use_recompute_cache = (
-            os.environ.get("MILES_QSA_INDEXER_RECOMPUTE_CACHE", "1") == "1"
+            os.environ.get("MILES_QSA_INDEXER_RECOMPUTE_CACHE", "0") == "1"
             and packed is not None
             and not cp_enabled(self.config)
             and self.training
@@ -188,6 +188,8 @@ class Qwen38NextAttention(SelfAttention):
                             return super().forward(hidden_states, *args, **kwargs)
                         finally:
                             self._qsa_cached_index = None
+                    elif self._qsa_recompute_cache:
+                        self._qsa_recompute_cache.clear()
                 else:
                     self._qsa_save_index_key = cache_key
 

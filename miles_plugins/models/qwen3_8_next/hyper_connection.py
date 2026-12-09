@@ -97,6 +97,8 @@ class Qwen38NextHyperConnection(MegatronModule):
         if (
             self.hc_fused_kwargs.get("fused")
             and hidden_states.requires_grad
+            and torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
             and __import__("os").environ.get("MILES_HC_FUSE_RESIDUAL_ADD", "1") == "1"
             and __import__("os").environ.get("MILES_HC_FUSED_V2", "1") == "1"
         ):

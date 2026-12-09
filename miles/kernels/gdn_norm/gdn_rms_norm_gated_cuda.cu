@@ -64,10 +64,11 @@ __global__ void __launch_bounds__(256, 4) gdn_rms_norm_gated_fwd_d128_kernel(
              + x23.x * x23.x + x23.y * x23.y
              + x45.x * x45.x + x45.y * x45.y
              + x67.x * x67.x + x67.y * x67.y;
-    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 8);
-    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 4);
-    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 2);
-    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 1);
+    const unsigned hmask = (row_in_cta & 1) ? 0xFFFF0000u : 0x0000FFFFu;
+    sq += __shfl_xor_sync(hmask, sq, 8);
+    sq += __shfl_xor_sync(hmask, sq, 4);
+    sq += __shfl_xor_sync(hmask, sq, 2);
+    sq += __shfl_xor_sync(hmask, sq, 1);
     const float rstd = rsqrtf(sq * (1.0f / 128.0f) + eps);
     if (col == 0) rstd_ptr[t] = rstd;
 
@@ -165,10 +166,11 @@ __global__ void __launch_bounds__(256, 4) gdn_rms_norm_gated_bwd_d128_kernel(
     }
     dg_ptr[t * 16 + col] = dg_out;
 
-    dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
-    dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
-    dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
-    dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
+    const unsigned hmask = (row_in_cta & 1) ? 0xFFFF0000u : 0x0000FFFFu;
+    dot += __shfl_xor_sync(hmask, dot, 8);
+    dot += __shfl_xor_sync(hmask, dot, 4);
+    dot += __shfl_xor_sync(hmask, dot, 2);
+    dot += __shfl_xor_sync(hmask, dot, 1);
     const float c1 = dot * (1.0f / 128.0f);
 
     uint4 dx_out;

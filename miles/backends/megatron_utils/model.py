@@ -752,6 +752,7 @@ def run_forward_backward_pass(
             if (x := batch["multimodal_train_inputs"]) is not None:
                 forward_kwargs.update(x)
 
+            _lora_on = bool(getattr(args, "lora_rank", 0) or getattr(args.backend, "lora_rank", 0))
             if (
                 not forward_only
                 and args.loss_type == "sft_loss"
@@ -762,6 +763,11 @@ def run_forward_backward_pass(
                 and not getattr(args, "recompute_loss_function", False)
                 and not getattr(args, "allgather_cp", False)
                 and getattr(args.backend, "context_parallel_size", 1) == 1
+                and not _lora_on
+                and not getattr(args.backend, "fp8", None)
+                and not getattr(args.backend, "fp4", None)
+                and not getattr(args.backend, "use_mup", False)
+                and not getattr(args.backend, "use_megatron_fsdp", False)
             ):
                 from miles.backends.training_utils.loss.hub.chunked_lm_head import (
                     capture_hidden_for_chunked_lm_head,
@@ -1317,7 +1323,7 @@ def _maybe_prewarm_vmm_pool() -> None:
         import time as _time
         t0 = _time.perf_counter()
         try:
-            # Pre-warm large expandable segment pool + 1 GiB small pool
+            # Pre-warm large expandable segment pool + 1 GiB small pool (no barrier inside if/try)
             n_large = int(max(0.0, need_gib - 1.0) * gib)
             smalls = [torch.empty(512 * 1024, dtype=torch.uint8, device=dev) for _ in range(2048)]
             big = torch.empty(n_large, dtype=torch.uint8, device=dev) if n_large > 0 else None
@@ -1325,8 +1331,6 @@ def _maybe_prewarm_vmm_pool() -> None:
             torch.cuda.synchronize(dev)
             dt = (_time.perf_counter() - t0) * 1000.0
             new_res = torch.cuda.memory_reserved(dev) / gib
-            if torch.distributed.is_initialized():
-                torch.distributed.barrier()
             logger.info(
                 f"[VMM-PREWARM] Pre-mapped expandable_segments pool: {cur_res:.1f} -> {new_res:.1f} GiB "
                 f"(target={target_gib:.1f}G, total={total_b/gib:.1f}G) in {dt:.0f} ms"
@@ -1335,19 +1339,20 @@ def _maybe_prewarm_vmm_pool() -> None:
             logger.warning(f"[VMM-PREWARM] Skipped due to {exc!r}")
     if os.environ.get("MILES_QSA_HOST_OFFLOAD", "1") == "1":
         try:
-            import time as _time
-
-            from miles.kernels.qsa_host_offload import get_slab
-            t_s = _time.perf_counter()
-            slab = get_slab()
-            dt_s = (_time.perf_counter() - t_s) * 1000.0
-            if torch.distributed.is_initialized():
-                torch.distributed.barrier()
-            logger.info(
-                f"[VMM-PREWARM] Pre-allocated QSA pinned host slab: {slab.max_bytes / gib:.1f} GiB in {dt_s:.0f} ms"
-            )
+            from miles.kernels import adaptive_recompute as _ar_mod
+            if getattr(_ar_mod, "_PATCHED", False):
+                import time as _time
+                from miles.kernels.qsa_host_offload import get_slab
+                t_s = _time.perf_counter()
+                slab = get_slab()
+                dt_s = (_time.perf_counter() - t_s) * 1000.0
+                logger.info(
+                    f"[VMM-PREWARM] Pre-allocated QSA pinned host slab: {slab.max_bytes / gib:.1f} GiB in {dt_s:.0f} ms"
+                )
         except Exception as exc:
             logger.warning(f"[VMM-PREWARM] QSA pinned slab prewarm skipped: {exc!r}")
+    if torch.distributed.is_initialized():
+        torch.distributed.barrier()
 
 
 def finalize_model_grads_with_empty_cache(model, num_tokens=None, *args, finalize=finalize_model_grads, **kwargs):
@@ -1355,7 +1360,8 @@ def finalize_model_grads_with_empty_cache(model, num_tokens=None, *args, finaliz
     # TODO: this is an ad-hoc method and we should figure out why the oom happens in the first place.
     device = torch.cuda.current_device()
     free, total = torch.cuda.mem_get_info(device)
-    low_mem_frac = float(os.environ.get("MILES_LOW_MEM_CLEAR_FRAC", "0.025"))
+    _default_low_frac = "0.025" if total >= 200 * (1 << 30) else "0.10"
+    low_mem_frac = float(os.environ.get("MILES_LOW_MEM_CLEAR_FRAC", _default_low_frac))
     if low_mem_frac > 0.0 and (free / total) < low_mem_frac:
         clear_memory()
         _log_low_memory_clear(free, total)

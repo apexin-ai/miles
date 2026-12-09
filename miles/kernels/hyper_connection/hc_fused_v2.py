@@ -189,7 +189,7 @@ def _get_hc_weights_f32(w_down: torch.Tensor, w_up: torch.Tensor, w_inject: torc
     Keyed on (data_ptr, _version) AND cleared explicitly on optimizer.step().
     """
     global _HC_W_CACHE_LOGGED
-    if __import__("os").environ.get("MILES_HC_WEIGHT_F32_CACHE", "1") != "1":
+    if __import__("os").environ.get("MILES_HC_WEIGHT_F32_CACHE", "0") != "1":
         return None
     if not _HC_W_CACHE_LOGGED:
         _HC_W_CACHE_LOGGED = True
@@ -306,13 +306,14 @@ class _HCMixInjectFusedV2(torch.autograd.Function):
         with _tf32_scope(precision):
             if saved_z2:
                 w_up_f32 = w_cached[1] if w_cached is not None else w_up.float()
-                dz2 = torch.empty(T, W, dtype=mm_dtype, device=dev)
-                if T > 0:
-                    if use_cu:
-                        _hc_cu.mix_bwd_only(z2, mm_in, dmixed, dz2, T)
-                    else:
-                        g = torch.sigmoid(z2)
-                        dz2 = ((dmixed.float() / n).repeat(1, n) * mm_in) * g * (1.0 - g)
+                if T > 0 and use_cu:
+                    dz2 = torch.empty(T, W, dtype=mm_dtype, device=dev)
+                    _hc_cu.mix_bwd_only(z2, mm_in, dmixed, dz2, T)
+                elif T > 0:
+                    g = torch.sigmoid(z2)
+                    dz2 = ((dmixed.float() / n).repeat(1, n) * mm_in) * g * (1.0 - g)
+                else:
+                    dz2 = torch.empty(0, W, dtype=mm_dtype, device=dev)
             else:
                 # 1. Recompute s1 and z2 from saved a (eliminates a = mm_in @ w_down^T GEMM!)
                 s1 = torch.empty(a.shape, dtype=mm_dtype, device=dev)

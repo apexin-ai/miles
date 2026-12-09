@@ -59,9 +59,10 @@ extern "C" int launch_tp_pack_unpack_vec16(
     int gather_dir,
     cudaStream_t stream) {
   if (M <= 0 || W <= 0 || n_vec16 <= 0) return 0;
+  if ((((uintptr_t)src | (uintptr_t)dst) & 15) != 0) return -2;
   int64_t total_slices = M * (int64_t)W;
-  int blocks = (int)((total_slices + 7) / 8);
-  if (blocks > 1184) blocks = 1184;  // 8 CTAs/SM on 148-SM B300
+  int64_t raw_blocks = (total_slices + 7) / 8;
+  int blocks = (raw_blocks > 1184) ? 1184 : (int)raw_blocks;  // 8 CTAs/SM on 148-SM B300
   if (gather_dir) {
     tp_pack_unpack_vec16_kernel<true><<<blocks, 256, 0, stream>>>(
         (const uint4*)src, (uint4*)dst, M, W, n_vec16);

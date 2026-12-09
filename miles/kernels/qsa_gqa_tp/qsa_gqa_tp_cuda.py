@@ -1,3 +1,4 @@
+from miles.kernels._arch import is_sm103a
 """P9B: 2-Rank GQA Subgroup Fused QKVG Unpack/Pack for Megatron SelfAttention (MILES_QSA_GQA_FAST_TP=1).
 
 When num_query_groups < tp_size (e.g. Qwen3.8 QSA: num_query_groups=2, TP=4):
@@ -22,7 +23,7 @@ _SO_PATH = Path(__file__).resolve().parent / "lib_qsa_gqa_tp_cuda.so"
 
 
 def is_enabled() -> bool:
-    return os.environ.get("MILES_QSA_GQA_FAST_TP", "1") == "1" and _SO_PATH.is_file()
+    return is_sm103a() and (os.environ.get("MILES_QSA_GQA_FAST_TP", "1") == "1" and _SO_PATH.is_file())
 
 
 def _get_lib():
@@ -46,14 +47,15 @@ def _get_lib():
     return _LIB
 
 
-def get_or_create_gqa_subgroup(tp_group: dist.ProcessGroup, num_query_groups: int):
+def get_or_create_gqa_subgroup(tp_group: dist.ProcessGroup, num_query_groups: int, *, allow_create: bool = True):
     """Deadlock-free creation of sub_tp = tp_size // num_query_groups NCCL subgroups across ANY world topology."""
-    key = (id(tp_group), int(num_query_groups))
+    my_tp_ranks = tuple(dist.get_process_group_ranks(tp_group))
+    key = (my_tp_ranks, int(num_query_groups))
     cached = _SUBGROUP_CACHE.get(key)
     if cached is not None:
         return cached
-
-    my_tp_ranks = tuple(dist.get_process_group_ranks(tp_group))
+    if not allow_create:
+        return None
     tp_size = len(my_tp_ranks)
     assert tp_size % num_query_groups == 0
     sub_tp = tp_size // num_query_groups
@@ -217,22 +219,34 @@ def maybe_install(num_query_groups: int | None = None) -> bool:
             tp_group = parallel_state.get_tensor_model_parallel_group()
         tp_size = tp_group.size()
 
+        sub_tp = (tp_size // cfg.num_query_groups) if (cfg.num_query_groups and tp_size % cfg.num_query_groups == 0) else 0
+        _w_qkv = getattr(self.linear_qkv, "weight", None)
+        _d_local_est = int(_w_qkv.shape[0]) if _w_qkv is not None else 0
+        _sub_entry = (
+            get_or_create_gqa_subgroup(tp_group, cfg.num_query_groups, allow_create=False)
+            if (sub_tp > 1 and dist.is_initialized())
+            else None
+        )
         if (
-            split_qkv
+            _sub_entry is not None
+            and split_qkv
             and not head_wise_gate
             and cfg.num_query_groups is not None
             and cfg.num_query_groups < tp_size
             and (tp_size % cfg.num_query_groups) == 0
+            and getattr(self, "num_query_groups_per_partition", 1) == 1
+            and (self.num_attention_heads_per_partition % sub_tp) == 0
             and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16
             and (self.hidden_size_per_attention_head % 8) == 0
+            and _d_local_est > 0
+            and (_d_local_est % 8) == 0
         ):
             mixed_qkv, _ = apply_module(self.linear_qkv)(hidden_states)
             d_local = mixed_qkv.shape[-1]
-            sub_tp = tp_size // cfg.num_query_groups
             num_q_heads_local = self.num_attention_heads_per_partition // sub_tp
             if (d_local % 8) == 0 and mixed_qkv.dtype == torch.bfloat16:
-                kv_subgroup, sub_tp_c, sub_rank = get_or_create_gqa_subgroup(tp_group, cfg.num_query_groups)
+                kv_subgroup, sub_tp_c, sub_rank = _sub_entry
                 if output_gate:
                     query, gate, key, value = _apply_fast_gqa_qkv(
                         mixed_qkv, kv_subgroup, sub_tp_c, sub_rank,

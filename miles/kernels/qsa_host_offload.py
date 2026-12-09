@@ -39,17 +39,14 @@ def _get_streams() -> Tuple[torch.cuda.Stream, torch.cuda.Stream]:
 
 
 def _get_param_storage_ptrs(module: torch.nn.Module) -> Set[int]:
-    global _PARAM_STORAGE_PTRS
-    if _PARAM_STORAGE_PTRS is None:
-        ptrs: Set[int] = set()
-        for p in module.parameters():
-            if p.is_cuda:
-                ptrs.add(p.untyped_storage().data_ptr())
-        for b in module.buffers():
-            if b.is_cuda:
-                ptrs.add(b.untyped_storage().data_ptr())
-        _PARAM_STORAGE_PTRS = ptrs
-    return _PARAM_STORAGE_PTRS
+    ptrs: Set[int] = set()
+    for p in module.parameters():
+        if p.is_cuda:
+            ptrs.add(p.untyped_storage().data_ptr())
+    for b in module.buffers():
+        if b.is_cuda:
+            ptrs.add(b.untyped_storage().data_ptr())
+    return ptrs
 
 
 class _PinnedBumpSlab:
@@ -275,6 +272,11 @@ def offload_attention_context(
             cur_s.wait_event(state.h2d_done_evt)
             state.waited_streams.add(cur_s.cuda_stream)
         rec = packed.rec
+        if rec.gpu_u8 is None:
+            if rec.cpu_view is None:
+                raise RuntimeError("[QSA-OFFLOAD] Attempted to unpack already-released activation")
+            rec.gpu_u8 = torch.empty(rec.nbytes, dtype=torch.uint8, device=rec.device)
+            rec.gpu_u8.copy_(rec.cpu_view, non_blocking=False)
         out = torch.empty(0, dtype=packed.dtype, device=rec.device).set_(
             rec.gpu_u8.untyped_storage(), packed.storage_offset, packed.shape, packed.stride
         )
@@ -282,7 +284,6 @@ def offload_attention_context(
         rec.refcount -= 1
         if rec.refcount <= 0:
             rec.gpu_u8 = None
-            rec.cpu_view = None
         return out
 
     try:

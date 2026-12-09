@@ -579,7 +579,11 @@ def _forward(q: Tensor, k: Tensor, v: Tensor, index: QSABlockIndex, scale: float
         D=head_dim,
         BLOCK_M=_query_rows(index, group),
         RATIO=index.ratio,
-        **_launch(q.device).fwd,
+        **(
+            {**_launch(q.device).fwd, "NU": min(_launch(q.device).fwd.get("NU", 8), 8), "num_stages": 1}
+            if _query_rows(index, group) >= 128
+            else _launch(q.device).fwd
+        ),
     )
     return out, lse
 

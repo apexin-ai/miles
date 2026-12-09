@@ -1,3 +1,4 @@
+from miles.kernels._arch import is_sm103a
 """P17A: Zero-global-atomic SMEM CUDA _mark_kernel for QSA block_index (MILES_QSA_MARK_CUDA=1)."""
 
 import ctypes
@@ -13,7 +14,7 @@ _MAX_SMEM_WORDS = 48000  # 192 KB <= 228 KB sm_103a SMEM
 
 
 def is_enabled() -> bool:
-    return os.environ.get("MILES_QSA_MARK_CUDA", "1") == "1" and _SO_PATH.is_file()
+    return is_sm103a() and (os.environ.get("MILES_QSA_MARK_CUDA", "1") == "1" and _SO_PATH.is_file())
 
 
 def _get_lib():

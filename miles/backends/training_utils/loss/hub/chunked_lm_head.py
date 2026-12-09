@@ -258,11 +258,13 @@ class _ChunkedLMHeadFusedLogProbs(torch.autograd.Function):
         R = ctx.R
         chunk_size = ctx.chunk_size
         dh_resp = torch.empty_like(h_resp)
-        dw_accum = None if ctx.gradient_accumulation_fusion else torch.zeros_like(weight)
-        db_accum = torch.zeros((weight.size(0),), dtype=torch.float32, device=weight.device) if ctx.has_bias else None
+        need_wgrad = bool(ctx.needs_input_grad[1])
+        need_bgrad = bool(ctx.has_bias and ctx.needs_input_grad[2])
+        dw_accum = None if (not need_wgrad or ctx.gradient_accumulation_fusion) else torch.zeros_like(weight)
+        db_accum = torch.zeros((weight.size(0),), dtype=torch.float32, device=weight.device) if need_bgrad else None
 
         wgrad_fn = None
-        if ctx.gradient_accumulation_fusion:
+        if need_wgrad and ctx.gradient_accumulation_fusion:
             import fused_weight_gradient_mlp_cuda
             if weight.main_grad.dtype == torch.float32:
                 wgrad_fn = fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32
@@ -301,10 +303,11 @@ class _ChunkedLMHeadFusedLogProbs(torch.autograd.Function):
             # dgrad: [chunk, V_local] @ [V_local, H] -> [chunk, H]
             torch.matmul(logits_c, weight, out=dh_resp[s:e])
             # wgrad: accumulate directly into weight.main_grad (FP32) or dw_accum
-            if wgrad_fn is not None:
-                wgrad_fn(h_c, logits_c, weight.main_grad)
-            else:
-                dw_accum.addmm_(logits_c.t(), h_c)
+            if need_wgrad:
+                if wgrad_fn is not None:
+                    wgrad_fn(h_c, logits_c, weight.main_grad)
+                else:
+                    dw_accum.addmm_(logits_c.t(), h_c)
             if db_accum is not None:
                 db_accum.add_(logits_c.sum(dim=0, dtype=torch.float32))
             del logits_c
@@ -317,7 +320,7 @@ class _ChunkedLMHeadFusedLogProbs(torch.autograd.Function):
 
         # Scatter dh_resp back into [T_full, H]
         dh_full = torch.zeros((ctx.T_full, H_dim), dtype=h_dtype, device=h_device)
-        dh_full.index_copy_(0, rows, dh_resp)
+        dh_full.index_add_(0, rows, dh_resp)
         del dh_resp
 
         # TP communication on dhidden

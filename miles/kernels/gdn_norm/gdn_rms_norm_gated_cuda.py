@@ -1,3 +1,4 @@
+from miles.kernels._arch import is_sm103a
 """P13B: Zero-spill 128-bit Half-Warp CUDA FusedRMSNormGated (D=128, bf16, sigmoid/silu, strict IEEE).
 
 Hooks both FusedRMSNormGated.forward and rms_norm_gated() (including miles_plugins.models.linear_attn.rms_norm_gated)
@@ -16,7 +17,7 @@ _SO_PATH = Path(__file__).resolve().parent / "lib_gdn_rms_norm_gated.so"
 
 
 def is_enabled() -> bool:
-    return os.environ.get("MILES_GDN_NORM_CUDA", "0") == "1" and _SO_PATH.is_file()
+    return is_sm103a() and (os.environ.get("MILES_GDN_NORM_CUDA", "0") == "1" and _SO_PATH.is_file())
 
 
 def _get_lib():

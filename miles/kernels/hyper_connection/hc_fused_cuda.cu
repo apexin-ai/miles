@@ -52,10 +52,10 @@ __device__ __forceinline__ float block_reduce_sum_320(float val, float* s_warp) 
     for (int off = 8; off >= 1; off >>= 1) {
       tot += __shfl_xor_sync(0xFFFFFFFFu, tot, off);
     }
-    if (lane == 0) s_warp[0] = tot;
+    if (lane == 0) s_warp[10] = tot;
   }
   __syncthreads();
-  return s_warp[0];
+  return s_warp[10];
 }
 
 // -----------------------------------------------------------------------------
@@ -76,7 +76,7 @@ __global__ void __launch_bounds__(320) hc_norm_inject_fwd_c2560_kernel(
   const int tid = threadIdx.x;  // 0..319
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  __shared__ float s_warp[10];
+  __shared__ float s_warp[11];
   __shared__ float s_u[N][10];
 
   float u_local[N];
@@ -247,7 +247,7 @@ __global__ void __launch_bounds__(320) hc_norm_bwd_c2560_kernel(
   const int tb = blockIdx.x;
   const int c = blockIdx.y;
   const int tid = threadIdx.x;
-  __shared__ float s_warp[10];
+  __shared__ float s_warp[11];
 
   float wf[8];
   unpack_bf16x8(__ldg(w_ptr + c * 320 + tid), wf);
@@ -319,7 +319,7 @@ __global__ void __launch_bounds__(320, 4) hc_norm_bwd_c2560_v2_kernel(
     int block_t) {
   const int tb = blockIdx.x;
   const int tid = threadIdx.x;
-  __shared__ float s_warp[10];
+  __shared__ float s_warp[11];
   __shared__ float s_dw[N][8 * 320];  // 40 KB, stride-320 per k -> 0 bank conflicts!
 
   #pragma unroll

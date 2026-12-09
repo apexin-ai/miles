@@ -1,3 +1,4 @@
+from miles.kernels._arch import is_sm103a
 """P8D: High-bandwidth 128-bit CUDA layout ops for Head-Sharded GDN (MILES_GDN_LAYOUT_CUDA=1)."""
 
 import ctypes
@@ -12,7 +13,7 @@ _SO_PATH = Path(__file__).resolve().parent / "lib_gdn_layout_cuda.so"
 
 
 def is_enabled() -> bool:
-    return os.environ.get("MILES_GDN_LAYOUT_CUDA", "1") == "1" and _SO_PATH.is_file()
+    return is_sm103a() and (os.environ.get("MILES_GDN_LAYOUT_CUDA", "1") == "1" and _SO_PATH.is_file())
 
 
 def _get_lib():

@@ -497,6 +497,7 @@ __global__ void __launch_bounds__(320, 1) dkdv_splitq_kernel(
       };
 
       mbar_wait(smem_u32(&mb_qk_done), par);
+      asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
       float qk_r[16];
       tmem_ld_16x32bx2_x16(tmem_qk_ld, qk_r);
 
@@ -514,9 +515,11 @@ __global__ void __launch_bounds__(320, 1) dkdv_splitq_kernel(
       sP_u4[sp_off0] = pv0;
       sP_u4[sp_off1] = pv1;
       asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+      asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
       mbar_arrive(smem_u32(&mb_p_ready));
 
       mbar_wait(smem_u32(&mb_dp_done), par);
+      asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
       float dp_r[16];
       tmem_ld_16x32bx2_x16(tmem_dp_ld, dp_r);
 
@@ -532,6 +535,7 @@ __global__ void __launch_bounds__(320, 1) dkdv_splitq_kernel(
       sDS_u4[sp_off0] = dv0;
       sDS_u4[sp_off1] = dv1;
       asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+      asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
       mbar_arrive(smem_u32(&mb_ds_ready));
 
       if (++st == STAGES) { st = 0; phase ^= 1u; }
@@ -542,6 +546,7 @@ __global__ void __launch_bounds__(320, 1) dkdv_splitq_kernel(
     const uint32_t last_par = (uint32_t)((last_iter / STAGES) & 1);
     mbar_wait(smem_u32(&mb_dv_done[last_st]), last_par);
     mbar_wait(smem_u32(&mb_dk_done[last_st]), last_par);
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
   }
   // =========================================================================
   // ROLE 2: 3-STAGE TMA LOADER WARP (warp 8)
@@ -735,6 +740,7 @@ __global__ void __launch_bounds__(320, 1) dkdv_splitq_kernel(
         const uint32_t sd0 = (iter == 0) ? 0u : 1u;
 
         mbar_wait(smem_u32(&mb_p_ready), par1);
+        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
         issue_ss_256x64x64_TN(ta + TMEM_DV_LO, ta + TMEM_DV_HI, cur_DO, smem_P, sd0, smem_u32(&mb_dv_done[st]));
 
         if (iter + 1 < n_iters) {
@@ -744,6 +750,7 @@ __global__ void __launch_bounds__(320, 1) dkdv_splitq_kernel(
         }
 
         mbar_wait(smem_u32(&mb_ds_ready), par1);
+        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
         issue_ss_256x64x64_TN(ta + TMEM_DK_LO, ta + TMEM_DK_HI, cur_Q, smem_DS, sd0, smem_u32(&mb_dk_done[st]));
 
         if (iter + 1 < n_iters) {

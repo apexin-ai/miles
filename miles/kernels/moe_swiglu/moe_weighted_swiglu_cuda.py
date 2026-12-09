@@ -1,3 +1,4 @@
+from miles.kernels._arch import is_sm103a
 """P9A: Single-pass 100%-lane CUDA Weighted & Unweighted SwiGLU for Megatron MoE (MILES_MOE_SWIGLU_CUDA=1)."""
 
 import ctypes
@@ -12,7 +13,7 @@ _SO_PATH = Path(__file__).resolve().parent / "lib_moe_weighted_swiglu.so"
 
 
 def is_enabled() -> bool:
-    return os.environ.get("MILES_MOE_SWIGLU_CUDA", "1") == "1" and _SO_PATH.is_file()
+    return is_sm103a() and (os.environ.get("MILES_MOE_SWIGLU_CUDA", "1") == "1" and _SO_PATH.is_file())
 
 
 def _get_lib():
@@ -103,7 +104,7 @@ def fast_weighted_swiglu_bwd(
 
 @torch.compiler.disable
 def fast_swiglu_fwd_d640(y: torch.Tensor) -> torch.Tensor | None:
-    if not y.is_cuda or y.dtype != torch.bfloat16 or y.shape[-1] != 1280:
+    if not y.is_cuda or y.dim() != 2 or y.dtype != torch.bfloat16 or y.shape[-1] != 1280 or (y.data_ptr() & 7) != 0:
         return None
     y_c = y.contiguous()
     M = y_c.shape[0]
@@ -120,7 +121,7 @@ def fast_swiglu_fwd_d640(y: torch.Tensor) -> torch.Tensor | None:
 
 @torch.compiler.disable
 def fast_swiglu_bwd_d640(g: torch.Tensor, y: torch.Tensor) -> torch.Tensor | None:
-    if not y.is_cuda or y.dtype != torch.bfloat16 or g.dtype != torch.bfloat16 or y.shape[-1] != 1280:
+    if not y.is_cuda or not g.is_cuda or y.dim() != 2 or g.dim() != 2 or y.dtype != torch.bfloat16 or g.dtype != torch.bfloat16 or y.shape[-1] != 1280 or g.shape != (y.shape[0], 640) or (y.data_ptr() & 7) != 0 or (g.data_ptr() & 7) != 0:
         return None
     g_c = g.contiguous()
     y_c = y.contiguous()

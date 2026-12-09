@@ -394,8 +394,10 @@ __global__ void __launch_bounds__(512, 1) dq_kernel(DQArgs p) {
     const int blk_base   = w_n * 8;
 
     mbar_wait(smem_u32(&mb_dp_done), 0u);
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
     float dp_r[32];
     tmem_ld_32x32b_x32(tmem_dp_ld, dp_r);
+    asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
     mbar_arrive(smem_u32(&mb_dp_read));
 
     #pragma unroll
@@ -406,6 +408,7 @@ __global__ void __launch_bounds__(512, 1) dq_kernel(DQArgs p) {
       const uint32_t par = (uint32_t)(iter & 1);
 
       mbar_wait(smem_u32(&mb_qk_done), par);
+      asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
       float qk_r[32];
       tmem_ld_32x32b_x32(tmem_qk_ld, qk_r);
 
@@ -427,7 +430,9 @@ __global__ void __launch_bounds__(512, 1) dq_kernel(DQArgs p) {
         const uint32_t next_par = par ^ 1u;
         const int next_ms = (iter + 1) & 3;
         mbar_wait(smem_u32(&mb_dp_done), next_par);
+        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
         tmem_ld_32x32b_x32(tmem_dp_ld, dp_r);
+        asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
         mbar_arrive(smem_u32(&mb_dp_read));
         #pragma unroll
         for (int j = 0; j < 32; ++j) dp_r[j] -= dl_val;
@@ -436,6 +441,7 @@ __global__ void __launch_bounds__(512, 1) dq_kernel(DQArgs p) {
     }
 
     mbar_wait(smem_u32(&mb_dq_all_done), 0u);
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
     const float sc = p.sm_scale;
     #pragma unroll
     for (int ch = 0; ch < 2; ++ch) {
@@ -489,6 +495,8 @@ __global__ void __launch_bounds__(512, 1) dq_kernel(DQArgs p) {
         s_kstart[ms][b0 + lane] = ks_l;
         s_bits[ms][b0 + lane]   = ok_l ? (uint32_t)p.Q_BITS[ent] : 0u;
       }
+      __syncwarp();
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
       #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const int b = b0 + j;
@@ -572,6 +580,7 @@ __global__ void __launch_bounds__(512, 1) dq_kernel(DQArgs p) {
           mbar_wait(smem_u32(&mb_dp_read), par);
           mbar_wait(smem_u32(&mb_v_ready[nst_v]), (pv_r_mask >> nst_v) & 1u);
           pv_r_mask ^= (1u << nst_v);
+          asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
           asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
           issue_dp_64_ss(ta + TMEM_DP, smem_DO, smem_V0 + (uint32_t)(nst_v * 32768),
                          smem_u32(&mb_v_free[nst_v]), smem_u32(&mb_dp_done));

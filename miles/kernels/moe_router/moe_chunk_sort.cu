@@ -356,10 +356,10 @@ __global__ void __launch_bounds__(256) bool_col_sum_512_kernel(
     uint32_t w[4] = {v.x, v.y, v.z, v.w};
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      acc[i * 4 + 0] += (w[i]      ) & 0xFFu;
-      acc[i * 4 + 1] += (w[i] >>  8) & 0xFFu;
-      acc[i * 4 + 2] += (w[i] >> 16) & 0xFFu;
-      acc[i * 4 + 3] += (w[i] >> 24) & 0xFFu;
+      acc[i * 4 + 0] += (((w[i]      ) & 0xFFu) != 0u);
+      acc[i * 4 + 1] += (((w[i] >>  8) & 0xFFu) != 0u);
+      acc[i * 4 + 2] += (((w[i] >> 16) & 0xFFu) != 0u);
+      acc[i * 4 + 3] += (((w[i] >> 24) & 0xFFu) != 0u);
     }
   }
   __shared__ uint32_t smem[8][512];
@@ -375,6 +375,7 @@ __global__ void __launch_bounds__(256) bool_col_sum_512_kernel(
 
 extern "C" int launch_moe_bool_col_sum_512(
     const void* routing_map, void* out_i64, int64_t num_tokens, cudaStream_t stream) {
+  if (num_tokens > 0 && ((uintptr_t)routing_map & 15) != 0) return -2;
   cudaMemsetAsync(out_i64, 0, 512 * sizeof(int64_t), stream);
   if (num_tokens <= 0) return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
   int64_t nblk = (num_tokens + 7) / 8;

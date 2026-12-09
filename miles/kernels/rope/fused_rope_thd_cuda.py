@@ -1,3 +1,4 @@
+from miles.kernels._arch import is_sm103a
 """P17B: Full 128-bit uint4 vectorized sm_103a THD RoPE (MILES_ROPE_THD_CUDA=1).
 
 Bit-exact (rel=0.00e+00) replacement for TE fused_apply_rotary_pos_emb_thd on D=256, D_rot=64, bf16, cp=1.
@@ -18,7 +19,7 @@ _SO_PATH = Path(__file__).resolve().parent / "lib_fused_rope_thd_cuda.so"
 
 
 def is_enabled() -> bool:
-    return os.environ.get("MILES_ROPE_THD_CUDA", "1") == "1" and _SO_PATH.is_file()
+    return is_sm103a() and (os.environ.get("MILES_ROPE_THD_CUDA", "1") == "1" and _SO_PATH.is_file())
 
 
 def _get_lib():
@@ -62,7 +63,8 @@ class _FastRoPETHDD256R64(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         freqs_c, cu_c = ctx.saved_tensors
-        go = grad_output if grad_output.stride(2) == 1 else grad_output.contiguous()
+        go = grad_output.to(dtype=torch.bfloat16) if grad_output.dtype != torch.bfloat16 else grad_output
+        go = go if go.stride(2) == 1 else go.contiguous()
         T, H, D = go.shape
         dx = torch.empty((T, H, D), dtype=go.dtype, device=go.device)
         if T > 0 and H > 0:
@@ -115,7 +117,10 @@ def maybe_install():
                 and cu_seqlens is not None
                 and cu_seqlens.is_cuda
                 and freqs.is_cuda
-                and freqs.shape[-1] == 64
+                and freqs.ndim == 4
+                and freqs.shape[1] == 1
+                and freqs.shape[2] == 1
+                and freqs.shape[3] == 64
             ):
                 return _apply_fast_rope_thd(t, cu_seqlens, freqs)
             return orig_fn(t, cu_seqlens, freqs, cp_size=cp_size, cp_rank=cp_rank, interleaved=interleaved)

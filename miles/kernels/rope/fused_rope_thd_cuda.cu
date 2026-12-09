@@ -36,12 +36,14 @@ __global__ void __launch_bounds__(256) fused_rope_thd_d256_r64_u4_kernel(
   if (t >= T) return;
 
   const bool can_u4 = (in_stride_h % 8 == 0) && (out_stride_h % 8 == 0) &&
-                      (in_stride_t % 8 == 0) && (out_stride_t % 8 == 0);
+                      (in_stride_t % 8 == 0) && (out_stride_t % 8 == 0) &&
+                      (((uintptr_t)in_ptr & 15) == 0) && (((uintptr_t)out_ptr & 15) == 0);
 
   int pos = t;
   if (cu_seqlens != nullptr && num_seqs > 0) {
+    int first_start = __ldg(cu_seqlens);
     int last_end = __ldg(cu_seqlens + num_seqs);
-    if (t >= last_end) {
+    if (t < first_start || t >= last_end) {
       if (out_ptr != in_ptr) {
         for (int h = 0; h < H; ++h) {
           const __nv_bfloat16* src_h = in_ptr + (int64_t)t * in_stride_t + (int64_t)h * in_stride_h;

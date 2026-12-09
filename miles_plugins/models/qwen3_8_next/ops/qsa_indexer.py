@@ -131,9 +131,9 @@ class PackedBlockLayout:
 
         total = positions.numel()
         # sequence index per token, without an index write (not capture-safe)
-        seg = torch.searchsorted(
-            cu.long(), torch.arange(total, device=device), right=True
-        ) - 1
+        seg = (
+            torch.searchsorted(cu[:-1].long(), torch.arange(total, device=device), right=True) - 1
+        ).clamp_(0, max(0, cu.numel() - 2))
 
         # per token
         self.token_seq = seg

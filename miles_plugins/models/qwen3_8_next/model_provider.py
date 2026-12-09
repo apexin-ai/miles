@@ -89,6 +89,12 @@ def get_qwen3_8_next_model_provider(
     model = base_provider(pre_process=pre_process, post_process=post_process, vp_stage=vp_stage)
     _install_ple_context_hooks(model)
     assert_qsa_indexers_frozen(model)
+    _install_qwen38_perf_hooks(model)
+    return model
+
+
+def _install_qwen38_perf_hooks(model) -> None:
+    """Install validated Qwen3.8 B300 CUDA/runtime optimizations (used by both text and vision providers)."""
     from miles.kernels.moe_router.moe_router_fast import maybe_install_moe_router_fast
     maybe_install_moe_router_fast()
     from miles.kernels.moe_router.moe_chunk_sort import maybe_install as maybe_install_moe_chunk_sort
@@ -110,4 +116,3 @@ def get_qwen3_8_next_model_provider(
     maybe_install_rope_thd()
     from miles.kernels.adaptive_recompute import maybe_install as maybe_install_adaptive_recompute
     maybe_install_adaptive_recompute()
-    return model

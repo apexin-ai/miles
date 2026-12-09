@@ -1,3 +1,4 @@
+from miles.kernels._arch import is_sm103a
 """P15A+B: Fused sm_103a CUDA CausalConv1d(W=4, silu, varlen) + GDN QKV Split/Merge (MILES_GDN_CONV1D_CUDA=1).
 
 Replaces DaoAILab causal_conv1d_cuda (1.08-1.77 TB/s effective, atomicAdd dweight) + fast_split_qkv
@@ -17,7 +18,7 @@ _MAX_BWD_T_BLOCKS = 296  # 296 * 2 = 592 CTAs (4 CTAs/SM on 148-SM B300); dw_par
 
 
 def is_enabled() -> bool:
-    return os.environ.get("MILES_GDN_CONV1D_CUDA", "1") == "1" and _SO_PATH.is_file()
+    return is_sm103a() and (os.environ.get("MILES_GDN_CONV1D_CUDA", "1") == "1" and _SO_PATH.is_file())
 
 
 def _get_lib():

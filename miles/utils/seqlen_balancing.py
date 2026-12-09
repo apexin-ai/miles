@@ -201,7 +201,7 @@ def get_lockstep_balanced_partitions(weights: list[int], k_partitions: int, lock
     groups = get_seqlen_balanced_partitions(slot_weights, k_partitions // lockstep_group, equal_size=True)
     partitions: list[list[int]] = [[] for _ in range(k_partitions)]
     import os as _os
-    _desc = _os.environ.get("MILES_LOCKSTEP_DESCENDING", "1") == "1"
+    _desc = _os.environ.get("MILES_LOCKSTEP_DESCENDING", "0") == "1"
     for g, slot_ids in enumerate(groups):
         rank_loads = [0] * lockstep_group
         for s in sorted(slot_ids, key=lambda s: (-slot_weights[s] if _desc else slot_weights[s], s)):

@@ -177,8 +177,23 @@ int launch_qsa_mark_v2(
   if (n_queries <= 0) return 0;
   size_t smem_q = (size_t)q_words * sizeof(uint32_t);
   size_t smem_k = (size_t)n_k_tiles * sizeof(uint32_t);
-  if (smem_q > 48 * 1024) cudaFuncSetAttribute(qsa_mark_q_zero_atomic_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_q);
-  if (smem_k > 48 * 1024) cudaFuncSetAttribute(qsa_mark_k_zero_atomic_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_k);
+  static size_t s_max_q[32] = {0};
+  static size_t s_max_k[32] = {0};
+  int dev = 0;
+  cudaGetDevice(&dev);
+  int slot = (dev >= 0 && dev < 32) ? dev : 0;
+  if (smem_q > 48 * 1024 && smem_q > s_max_q[slot]) {
+    cudaError_t err = cudaFuncSetAttribute(
+        qsa_mark_q_zero_atomic_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_q);
+    if (err != cudaSuccess) return (int)err;
+    s_max_q[slot] = smem_q;
+  }
+  if (smem_k > 48 * 1024 && smem_k > s_max_k[slot]) {
+    cudaError_t err = cudaFuncSetAttribute(
+        qsa_mark_k_zero_atomic_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_k);
+    if (err != cudaSuccess) return (int)err;
+    s_max_k[slot] = smem_k;
+  }
   qsa_mark_q_zero_atomic_kernel<<<n_q_tiles, 256, smem_q, stream>>>(
       (const int32_t*)blocks, (const int32_t*)tail, (const int8_t*)inside,
       (const int32_t*)row_first, (const int32_t*)row_whole,

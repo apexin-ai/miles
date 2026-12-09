@@ -1,3 +1,4 @@
+from miles.kernels._arch import is_sm103a
 """P5B: Zero-spill sm_103a CUDA kernels wrapper for Hyper-Connection Fused V2 + Combine (MILES_HC_CUDA=1)."""
 
 import ctypes
@@ -12,7 +13,7 @@ _SO_PATH = Path(__file__).resolve().parent / "lib_hc_fused_cuda.so"
 
 
 def is_enabled() -> bool:
-    return os.environ.get("MILES_HC_CUDA", "1") == "1" and _SO_PATH.is_file()
+    return is_sm103a() and (os.environ.get("MILES_HC_CUDA", "1") == "1" and _SO_PATH.is_file())
 
 
 def _get_lib():

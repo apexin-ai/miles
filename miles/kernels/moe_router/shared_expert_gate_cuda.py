@@ -1,3 +1,4 @@
+from miles.kernels._arch import is_sm103a
 """P11C: 128-bit Vectorized Fused Shared-Expert Scalar Gate Multiply (MILES_SHARED_EXPERT_GATE_CUDA=1).
 
 Replaces PyTorch non-vectorized elementwise_kernel<128,4> + MulBackward0 + reduce_kernel on
@@ -17,7 +18,7 @@ _SO_PATH = Path(__file__).resolve().parent / "lib_shared_expert_gate_cuda.so"
 
 
 def is_enabled() -> bool:
-    return os.environ.get("MILES_SHARED_EXPERT_GATE_CUDA", "1") == "1" and _SO_PATH.is_file()
+    return is_sm103a() and (os.environ.get("MILES_SHARED_EXPERT_GATE_CUDA", "1") == "1" and _SO_PATH.is_file())
 
 
 def _get_lib():
@@ -123,19 +124,28 @@ class _FusedSharedExpertGateMulAdd(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dy: torch.Tensor):
         x_c, g_c = ctx.saved_tensors
-        dy_c = dy.contiguous()
+        cur = torch.cuda.current_stream(x_c.device)
+        x_c.record_stream(cur)
+        g_c.record_stream(cur)
+        dy_c = dy.to(dtype=torch.bfloat16).contiguous() if (dy.dtype != torch.bfloat16 or not dy.is_contiguous()) else dy
         T = dy_c.numel() // 2560
-        dx = torch.empty_like(dy_c)
-        dg = torch.empty(ctx.g_shape, dtype=g_c.dtype, device=g_c.device)
-        if T > 0:
-            stream = torch.cuda.current_stream(dy_c.device).cuda_stream
+        if (
+            T > 0
+            and (dy_c.data_ptr() & 15) == 0
+            and (x_c.data_ptr() & 15) == 0
+        ):
+            dx = torch.empty_like(dy_c)
+            dg = torch.empty(ctx.g_shape, dtype=g_c.dtype, device=g_c.device)
             rc = _get_lib().launch_shared_gate_mul_bwd_c2560_bf16(
                 dy_c.data_ptr(), x_c.data_ptr(), g_c.data_ptr(),
-                dx.data_ptr(), dg.data_ptr(), int(T), ctypes.c_void_p(stream),
+                dx.data_ptr(), dg.data_ptr(), int(T), ctypes.c_void_p(cur.cuda_stream),
             )
-            if rc != 0:
-                raise RuntimeError(f"launch_shared_gate_mul_bwd_c2560_bf16 failed rc={rc}")
-        return dy, dx, dg
+            if rc == 0:
+                return dy, dx.to(dtype=x_c.dtype), dg
+        sig = torch.sigmoid(g_c.float())
+        dx = (dy.float() * sig).to(dtype=x_c.dtype)
+        dg = (dy.float() * x_c.float()).sum(dim=-1, keepdim=True) * sig * (1.0 - sig)
+        return dy, dx, dg.view(ctx.g_shape).to(dtype=g_c.dtype)
 
 
 @torch.compiler.disable
@@ -186,14 +196,20 @@ def maybe_install() -> bool:
         return output
 
     def _fast_get_output(self):
+        cur = torch.cuda.current_stream()
+        cur.wait_stream(self.stream)
+        out_x = self.cached_output
+        if out_x is not None:
+            out_x.record_stream(cur)
         if self.use_shared_expert_gate:
             assert self.gate_score is not None
-            out = _DeferredSharedGate(self.cached_output, self.gate_score)
+            gs = self.gate_score
+            gs.record_stream(cur)
+            out = _DeferredSharedGate(out_x, gs)
             self.gate_score = None
         else:
-            out = self.cached_output
+            out = out_x
         self.cached_output = None
-        torch.cuda.current_stream().wait_stream(self.stream)
         return out
 
     def _fast_combine_postprocess(self, hidden_states: torch.Tensor):

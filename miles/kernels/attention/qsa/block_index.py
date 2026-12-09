@@ -392,9 +392,12 @@ def build_qsa_block_index(
     group = num_heads // num_kv_heads
     assert num_heads % num_kv_heads == 0 and group <= _TILE_ROWS, (num_heads, num_kv_heads)
     tile_rows = _TILE_ROWS
+    _qsa_cuda_dir = __import__("pathlib").Path(__file__).resolve().parent / "cuda"
     if (
         os.environ.get("MILES_QSA_HW_KERNELS", "1") == "1"
-        and (__import__("pathlib").Path(__file__).resolve().parent / "cuda" / "lib_qsa_fwd.so").is_file()
+        and (_qsa_cuda_dir / "lib_qsa_fwd.so").is_file()
+        and (_qsa_cuda_dir / "lib_qsa_dq.so").is_file()
+        and ((_qsa_cuda_dir / "lib_qsa_dkdv_v3.so").is_file() or (_qsa_cuda_dir / "lib_qsa_dkdv.so").is_file())
         and blocks.is_cuda
         and torch.cuda.get_device_capability(blocks.device) == (10, 3)
         and group in (6, 12)
@@ -416,16 +419,7 @@ def build_qsa_block_index(
     counts, before = _rank(maps, shape)
     q_order = torch.argsort(counts[:n_q_tiles], descending=True, stable=True).to(torch.int32)
     offsets, sizes = _list_offsets(counts, grid["first_block"], shape)
-    if __import__('os').environ.get('Q38_CG_STATIC') == '1':
-        # [dsf] constant with fixed-length rows; read once outside capture and reuse
-        key = (shape.n_q_tiles, shape.n_k_tiles, block_cap)
-        cached = _QSA_LIST_SIZES.get(key)
-        if cached is None:
-            cached = sizes.tolist()
-            _QSA_LIST_SIZES[key] = cached
-        n_q, n_k, n_blocks = cached
-    else:
-        n_q, n_k, n_blocks = sizes.tolist()
+    n_q, n_k, n_blocks = sizes.tolist()
     if n_blocks > block_cap:
         raise ValueError(f"cu_seqlens {cu_seqlens.tolist()} reaches past the {n_queries} rows of blocks")
     lists = _fill(blocks, grid, shape, maps, before, offsets, n_q, n_k)

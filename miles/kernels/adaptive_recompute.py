@@ -344,8 +344,15 @@ def maybe_install():
                     )
                 return mlp_forward
 
-            if enable_qsa_offload:
+            _pp_ok = (
+                getattr(cfg, "pipeline_model_parallel_size", 1) == 1
+                and (getattr(cfg, "virtual_pipeline_model_parallel_size", None) or 1) == 1
+            )
+            _step_offload = enable_qsa_offload and _pp_ok
+            if _step_offload:
                 reset_microbatch_slab()
+            else:
+                offload_full_set = set()
             prev_offload_state = None
             pending_prefetch = {}
             for layer_idx in range(num_layers):
@@ -366,7 +373,7 @@ def maybe_install():
                     prev_offload_state = off_state
                     trig_idx = min(layer_idx + offload_prefetch_dist, num_layers - 1)
                     pending_prefetch.setdefault(trig_idx, []).append(off_state)
-                elif layer_idx in attn_set and hasattr(layer, "_forward_attention") and hasattr(layer, "_forward_mlp"):
+                elif layer_idx in attn_set and hasattr(layer, "_forward_attention") and hasattr(layer, "_forward_mlp") and hasattr(layer, "_mhc_recompute_manager"):
                     rpe = rotary_pos_emb
                     hidden_states, context = layer._forward_attention(
                         hidden_states=hidden_states,

@@ -1,3 +1,4 @@
+from miles.kernels._arch import is_sm103a
 """Causal-aware, zero-host-sync CUDA Top-K block selector for QSA Indexer (MILES_QSA_INDEXER_TOPK_CUDA=1)."""
 
 import ctypes
@@ -13,7 +14,7 @@ _SO_PATH = Path(__file__).resolve().parent / "cuda" / "lib_qsa_indexer_topk.so"
 
 
 def is_enabled() -> bool:
-    return os.environ.get("MILES_QSA_INDEXER_TOPK_CUDA", "1") == "1" and _SO_PATH.is_file()
+    return is_sm103a() and (os.environ.get("MILES_QSA_INDEXER_TOPK_CUDA", "1") == "1" and _SO_PATH.is_file())
 
 
 def _get_lib():

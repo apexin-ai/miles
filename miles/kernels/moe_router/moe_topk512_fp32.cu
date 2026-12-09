@@ -8,7 +8,13 @@
 #include <math.h>
 
 __device__ __forceinline__ bool better_pair(float v1, int i1, float v2, int i2) {
-  // Higher value wins; NaN handling matches torch (or finite logits); tie -> lower index wins.
+  // Strict total order: valid index > invalid (-1); NaN > finite (PyTorch topk); higher value > lower; lower index breaks ties.
+  if (i1 < 0) return false;
+  if (i2 < 0) return true;
+  const bool n1 = isnan(v1);
+  const bool n2 = isnan(v2);
+  if (n1 != n2) return n1;
+  if (n1 && n2) return i1 < i2;
   return (v1 > v2) || (v1 == v2 && i1 < i2);
 }
 
@@ -39,25 +45,27 @@ __global__ void __launch_bounds__(256) moe_topk512_f32_kernel(
 
   float* dst_v = out_vals + (size_t)warp_id * (size_t)K;
   int64_t* dst_i = out_idx + (size_t)warp_id * (size_t)K;
-  const float neg_inf = -INFINITY;
   const int lane4 = lane << 2;
+  uint16_t alive = 0xFFFFu;
 
   for (int step = 0; step < K; ++step) {
-    // 1. Local max across 16 registers
-    float best_v = v[0];
-    int best_i = lane4;
-    int best_slot = 0;
+    // 1. Local max across remaining alive registers
+    float best_v = -INFINITY;
+    int best_i = -1;
+    int best_slot = -1;
     #pragma unroll
-    for (int j = 1; j < 16; ++j) {
-      const int cur_i = ((j >> 2) << 7) + lane4 + (j & 3);
-      if (better_pair(v[j], cur_i, best_v, best_i)) {
-        best_v = v[j];
-        best_i = cur_i;
-        best_slot = j;
+    for (int j = 0; j < 16; ++j) {
+      if (alive & (1u << j)) {
+        const int cur_i = ((j >> 2) << 7) + lane4 + (j & 3);
+        if (better_pair(v[j], cur_i, best_v, best_i)) {
+          best_v = v[j];
+          best_i = cur_i;
+          best_slot = j;
+        }
       }
     }
 
-    // 2. Warp-wide max reduction (5 shuffles)
+    // 2. Warp-wide max reduction (5 shuffles; total order guarantees all lanes agree)
     float wv = best_v;
     int wi = best_i;
     #pragma unroll
@@ -76,13 +84,9 @@ __global__ void __launch_bounds__(256) moe_topk512_f32_kernel(
       dst_i[step] = (int64_t)wi;
     }
 
-    // 4. Winning lane invalidates its winning register
-    if (best_i == wi) {
-      // Unrolled masked clear so v[] stays in registers (no local memory spill!)
-      #pragma unroll
-      for (int j = 0; j < 16; ++j) {
-        if (j == best_slot) v[j] = neg_inf;
-      }
+    // 4. Winning lane clears its alive bit (handles -INFINITY and NaN without duplicates)
+    if (best_i >= 0 && best_i == wi) {
+      alive &= (uint16_t)~(1u << best_slot);
     }
   }
 }
@@ -91,6 +95,7 @@ extern "C" int launch_moe_topk512_f32(
     const float* logits, float* out_vals, int64_t* out_idx,
     int T, int K, cudaStream_t stream) {
   if (T <= 0 || K <= 0 || K > 16) return (T <= 0) ? 0 : -1;
+  if (((uintptr_t)logits & 15) != 0) return -3;
   // 256 threads = 8 warps = 8 rows per CTA
   int grid = (T + 7) / 8;
   moe_topk512_f32_kernel<16><<<grid, 256, 0, stream>>>(logits, out_vals, out_idx, T, K);
