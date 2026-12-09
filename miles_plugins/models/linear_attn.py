@@ -140,7 +140,7 @@ def kda_recurrence(q, k, v, beta_logits, decay, A_log, dt_bias, *, gate_lower_bo
 def short_conv_backend() -> str:
     """fla's "mix" (Triton forward, causal-conv1d CUDA backward) when causal-conv1d's backward imports,
     Triton otherwise; ``FLA_CONV_BACKEND`` overrides, as it does for fla's own ShortConvolution."""
-    backend = os.environ.get("FLA_CONV_BACKEND")
+    backend = os.environ.get("FLA_CONV_BACKEND") or os.environ.get("MILES_FLA_CONV_BACKEND")
     if backend is None:
         try:
             from causal_conv1d.cpp_functions import causal_conv1d_bwd_function  # noqa: F401
@@ -302,7 +302,29 @@ class LinearAttention(MegatronModule, ABC):
         group; value heads of a group are contiguous, so ``v`` is a view."""
         batch, seq_len, _ = qkv.shape
         local = self.local
+        if os.environ.get("MILES_GDN_CONV1D_CUDA", "1") == "1":
+            from miles.kernels.gdn_conv.gdn_conv1d_split_qkv_cuda import fast_conv1d_split_qkv
+
+            res = fast_conv1d_split_qkv(
+                qkv,
+                self.conv1d.weight[:, 0],
+                self.conv1d.activation,
+                cu_seqlens,
+                cp_context,
+                local.num_k_heads,
+                local.head_k_dim,
+                local.num_v_heads,
+                local.head_v_dim,
+            )
+            if res is not None:
+                return res
         mixed = self.conv1d(qkv, cu_seqlens=cu_seqlens, cp_context=cp_context)
+        if os.environ.get("MILES_GDN_LAYOUT_CUDA", "1") == "1":
+            from miles.kernels.gdn_layout.gdn_layout_cuda import fast_split_qkv
+
+            res = fast_split_qkv(mixed, local.num_k_heads, local.head_k_dim, local.num_v_heads, local.head_v_dim)
+            if res is not None:
+                return res
         q, k, v = mixed.view(batch, seq_len, local.num_k_heads, -1).split(
             [local.head_k_dim, local.head_k_dim, local.group_value_dim], dim=-1
         )
@@ -396,8 +418,19 @@ class GatedDeltaNet(LinearAttention):
 
     def project(self, x):
         sections = self.in_proj_sections()
-        padding = sections[0].new_zeros(self.in_proj_padding, x.shape[-1])
-        out = F.linear(x, torch.cat([*sections, padding]))
+        if self.in_proj_padding == 0:
+            out = F.linear(x, torch.cat(sections))
+        else:
+            padding = sections[0].new_zeros(self.in_proj_padding, x.shape[-1])
+            out = F.linear(x, torch.cat([*sections, padding]))
+        if os.environ.get("MILES_GDN_LAYOUT_CUDA", "1") == "1":
+            from miles.kernels.gdn_layout.gdn_layout_cuda import fast_inproj_split
+
+            res = fast_inproj_split(out, self.in_proj_widths, self.in_proj_padding)
+            if res is not None:
+                return Projections(*res)
+        if self.in_proj_padding == 0:
+            return Projections(*out.split(self.in_proj_widths, dim=-1))
         return Projections(*out.split([*self.in_proj_widths, self.in_proj_padding], dim=-1)[:4])
 
     def recurrence(self, q, k, v, beta_logits, decay, cu_seqlens, cp_context):

@@ -89,4 +89,25 @@ def get_qwen3_8_next_model_provider(
     model = base_provider(pre_process=pre_process, post_process=post_process, vp_stage=vp_stage)
     _install_ple_context_hooks(model)
     assert_qsa_indexers_frozen(model)
+    from miles.kernels.moe_router.moe_router_fast import maybe_install_moe_router_fast
+    maybe_install_moe_router_fast()
+    from miles.kernels.moe_router.moe_chunk_sort import maybe_install as maybe_install_moe_chunk_sort
+    maybe_install_moe_chunk_sort()
+    from miles.kernels.moe_router.tp_last_dim_pack import maybe_install as maybe_install_tp_pack
+    maybe_install_tp_pack()
+    from miles.kernels.moe_router.hdo_fast_buckets import maybe_install as maybe_install_hdo_buckets
+    maybe_install_hdo_buckets()
+    from miles.kernels.moe_swiglu.moe_weighted_swiglu_cuda import maybe_install as maybe_install_moe_swiglu
+    maybe_install_moe_swiglu()
+    from miles.kernels.qsa_gqa_tp.qsa_gqa_tp_cuda import maybe_install as maybe_install_qsa_gqa_tp
+    nqg = getattr(getattr(model, "config", None), "num_query_groups", None)
+    maybe_install_qsa_gqa_tp(num_query_groups=nqg)
+    from miles.kernels.moe_router.shared_expert_gate_cuda import maybe_install as maybe_install_shared_gate
+    maybe_install_shared_gate()
+    from miles.kernels.gdn_norm.gdn_rms_norm_gated_cuda import maybe_install as maybe_install_gdn_norm
+    maybe_install_gdn_norm()
+    from miles.kernels.rope.fused_rope_thd_cuda import maybe_install as maybe_install_rope_thd
+    maybe_install_rope_thd()
+    from miles.kernels.adaptive_recompute import maybe_install as maybe_install_adaptive_recompute
+    maybe_install_adaptive_recompute()
     return model

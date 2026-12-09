@@ -4,6 +4,9 @@ Each full-attention layer keeps ``indexer_budget`` key tokens per query and atte
 only those.
 """
 
+import collections
+import os
+
 import torch
 from megatron.core.parallel_state import get_tensor_model_parallel_group, get_tensor_model_parallel_world_size
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
@@ -44,6 +47,10 @@ class Qwen38NextQSACoreAttention(MegatronModule):
             self._owner, "_qsa_blocks", None
         )  # config-access-exempt: the owner attaches sparse-attention state only during its forward
         if query.dim() == 3:
+            cached_index = getattr(self._owner, "_qsa_cached_index", None)
+            if cached_index is not None:
+                out = qsa_block_attention(query, key, value, cached_index, self.softmax_scale)
+                return out.reshape(out.shape[0], -1)
             # thd reads only the selected block ids; there is no token selection on this path
             if selected is None:
                 raise RuntimeError(
@@ -89,6 +96,12 @@ class Qwen38NextQSACoreAttention(MegatronModule):
                 num_heads=query.shape[1],
                 num_kv_heads=key.shape[1],
             )
+            save_key = getattr(self._owner, "_qsa_save_index_key", None)
+            if save_key is not None:
+                cache = self._owner._qsa_recompute_cache
+                if len(cache) >= 64:
+                    cache.popleft()
+                cache.append((save_key, index))
             out = qsa_block_attention(query, key, value, index, self.softmax_scale)
             if window is not None:
                 out = out[window[0] : window[1]]
@@ -137,19 +150,46 @@ class Qwen38NextAttention(SelfAttention):
         self._qsa_selection = None
         self._qsa_blocks = None
         self._qsa_cp_rows = None
+        self._qsa_recompute_cache = collections.deque()
+        self._qsa_cached_index = None
+        self._qsa_save_index_key = None
+        self._qsa_cache_logged = False
 
     @staticmethod
     def _packed_positions(cu_seqlens: Tensor, total: int) -> Tensor:
         """Positions restarting at 0 for each sequence in a packed batch."""
-        idx = torch.arange(total, device=cu_seqlens.device)
-        starts = cu_seqlens[:-1].long()
-        seg = torch.zeros(total, dtype=torch.long, device=cu_seqlens.device)
-        seg[starts[1:]] = 1
-        seg = seg.cumsum(0)
-        return idx - starts[seg]
+        boundaries = cu_seqlens.long()
+        idx = torch.arange(total, device=boundaries.device)
+        # number of boundaries <= t, minus one: the sequence a token belongs to
+        seg = torch.searchsorted(boundaries, idx, right=True) - 1
+        return idx - boundaries[seg]
 
     def forward(self, hidden_states: Tensor, *args, **kwargs):
         packed = kwargs.get("packed_seq_params")
+        use_recompute_cache = (
+            os.environ.get("MILES_QSA_INDEXER_RECOMPUTE_CACHE", "1") == "1"
+            and packed is not None
+            and not cp_enabled(self.config)
+            and self.training
+            and is_checkpointing()
+        )
+        if use_recompute_cache:
+            cu_host_c = getattr(packed, "cu_seqlens_host", None)
+            if cu_host_c is not None:
+                cache_key = (int(hidden_states.shape[0]), tuple(cu_host_c))
+                if torch.is_grad_enabled():
+                    if self._qsa_recompute_cache and self._qsa_recompute_cache[0][0] == cache_key:
+                        _, cached_idx = self._qsa_recompute_cache.popleft()
+                        if not self._qsa_cache_logged:
+                            self._qsa_cache_logged = True
+                            print(f"[QSA-INDEXER-CACHE] Recompute cache hit active on layer {self.layer_number} (pid={os.getpid()})", flush=True)
+                        self._qsa_cached_index = cached_idx
+                        try:
+                            return super().forward(hidden_states, *args, **kwargs)
+                        finally:
+                            self._qsa_cached_index = None
+                else:
+                    self._qsa_save_index_key = cache_key
 
         indexer_states = hidden_states
         if getattr(
@@ -252,6 +292,8 @@ class Qwen38NextAttention(SelfAttention):
             self._qsa_cu_seqlens = None
             self._qsa_blocks = None
             self._qsa_cp_rows = None
+            self._qsa_cached_index = None
+            self._qsa_save_index_key = None
 
     def _indexer_tp_group(self):
         """The TP group the indexer splits its query rows over, or None (every rank scores every row).
@@ -355,6 +397,7 @@ def qsa_selected_blocks(
         row_shard=row_shard,
         row_stop=row_stop,
         cu_seqlens_host=cu_seqlens_host,
+        unordered_ok=True,
     ):
         blocks[start:end] = block_idx
     if tp_shard is not None:

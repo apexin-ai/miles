@@ -93,6 +93,14 @@ class Qwen38NextHyperConnection(MegatronModule):
                 "run without 'mhc' in --recompute-modules."
             )
         assert self.use_combine, "per-layer HC needs the inject weight; use the Mixer for read-only"
+        res_slot = None
+        if (
+            self.hc_fused_kwargs.get("fused")
+            and hidden_states.requires_grad
+            and __import__("os").environ.get("MILES_HC_FUSE_RESIDUAL_ADD", "1") == "1"
+            and __import__("os").environ.get("MILES_HC_FUSED_V2", "1") == "1"
+        ):
+            res_slot = {"res_id": id(hidden_states), "dout": None}
         aggregated, h_post = hc_mix_inject(
             hidden_states,
             self.hc_norm_weight,
@@ -102,8 +110,11 @@ class Qwen38NextHyperConnection(MegatronModule):
             self.n,
             self.norm_eps,
             matmul_precision=self.matmul_precision,
+            residual_grad_slot=res_slot,
             **self.hc_fused_kwargs,
         )
+        if res_slot is not None:
+            h_post._hc_res_slot = res_slot
         return aggregated, None, h_post, hidden_states
 
     def fused_h_res_h_post_bda(
@@ -131,7 +142,10 @@ class Qwen38NextHyperConnection(MegatronModule):
             x = x + bias.view(*([1] * (x.dim() - 1)), -1)
         if dropout_prob > 0.0 and training:
             x = F.dropout(x, p=dropout_prob)
-        return hc_combine(original_residual, x, h_post, self.n)
+        res_slot = getattr(h_post, "_hc_res_slot", None)
+        if res_slot is not None and (not original_residual.requires_grad or id(original_residual) != res_slot["res_id"]):
+            res_slot = None
+        return hc_combine(original_residual, x, h_post, self.n, residual_grad_slot=res_slot)
 
 
 class Qwen38NextHCHeadContraction(MegatronModule):

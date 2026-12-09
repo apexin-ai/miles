@@ -8,6 +8,7 @@ bits below it in its word. A last pass writes every pair at that place: the entr
 all pairs of an entry meet there) and its first key or query.
 """
 
+import os
 from dataclasses import dataclass
 
 import torch
@@ -20,6 +21,9 @@ _TILE_ROWS = 64
 # Blocks per dK / dV tile per arch major, measured together with block_attention's launch parameters.
 _KEY_TILE_BLOCKS = {9: 4, 10: 16}
 _SCAN_CHUNK = 1024
+
+
+_QSA_LIST_SIZES: dict = {}
 
 
 def _key_tile_blocks(device: torch.device) -> int:
@@ -387,7 +391,17 @@ def build_qsa_block_index(
     """
     group = num_heads // num_kv_heads
     assert num_heads % num_kv_heads == 0 and group <= _TILE_ROWS, (num_heads, num_kv_heads)
-    query_tile = min(32, _TILE_ROWS // group)  # one int32 bit per query of a tile
+    tile_rows = _TILE_ROWS
+    if (
+        os.environ.get("MILES_QSA_HW_KERNELS", "1") == "1"
+        and (__import__("pathlib").Path(__file__).resolve().parent / "cuda" / "lib_qsa_fwd.so").is_file()
+        and blocks.is_cuda
+        and torch.cuda.get_device_capability(blocks.device) == (10, 3)
+        and group in (6, 12)
+        and compress_ratio == 4
+    ):
+        tile_rows = 128
+    query_tile = min(32, tile_rows // group)  # one int32 bit per query of a tile
     key_tile = _key_tile_blocks(blocks.device)
     n_queries, width = blocks.shape
     blocks = blocks.to(torch.int32)
@@ -402,7 +416,16 @@ def build_qsa_block_index(
     counts, before = _rank(maps, shape)
     q_order = torch.argsort(counts[:n_q_tiles], descending=True, stable=True).to(torch.int32)
     offsets, sizes = _list_offsets(counts, grid["first_block"], shape)
-    n_q, n_k, n_blocks = sizes.tolist()
+    if __import__('os').environ.get('Q38_CG_STATIC') == '1':
+        # [dsf] constant with fixed-length rows; read once outside capture and reuse
+        key = (shape.n_q_tiles, shape.n_k_tiles, block_cap)
+        cached = _QSA_LIST_SIZES.get(key)
+        if cached is None:
+            cached = sizes.tolist()
+            _QSA_LIST_SIZES[key] = cached
+        n_q, n_k, n_blocks = cached
+    else:
+        n_q, n_k, n_blocks = sizes.tolist()
     if n_blocks > block_cap:
         raise ValueError(f"cu_seqlens {cu_seqlens.tolist()} reaches past the {n_queries} rows of blocks")
     lists = _fill(blocks, grid, shape, maps, before, offsets, n_q, n_k)
@@ -484,6 +507,14 @@ def _mark(blocks: Tensor, grid: dict, shape: _ListShape) -> tuple[Tensor, Tensor
     q_size = shape.n_q_tiles * shape.q_words
     maps = torch.zeros(q_size + shape.n_k_tiles * k_words, dtype=torch.int32, device=blocks.device)
     if n_queries:
+        if os.environ.get("MILES_QSA_MARK_CUDA", "1") == "1":
+            from miles.kernels.attention.qsa.qsa_mark_cuda import is_enabled as _mark_cu_ok, qsa_mark_cuda_v2
+            if _mark_cu_ok() and qsa_mark_cuda_v2(
+                blocks, grid["tail"], grid["inside"], grid["row_first"], grid["row_whole"],
+                maps[:q_size], maps[q_size:], grid["dense"],
+                shape.n_q_tiles, shape.n_k_tiles, shape.q_words, k_words, shape.query_tile, shape.key_tile,
+            ):
+                return maps[:q_size], maps[q_size:]
         _mark_kernel[(n_queries,)](
             blocks,
             grid["tail"],
