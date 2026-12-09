@@ -1,4 +1,4 @@
-from miles.kernels._arch import is_sm103a
+from miles.kernels._arch import find_kernel_so, is_sm103a
 """P15A+B: Fused sm_103a CUDA CausalConv1d(W=4, silu, varlen) + GDN QKV Split/Merge (MILES_GDN_CONV1D_CUDA=1).
 
 Replaces DaoAILab causal_conv1d_cuda (1.08-1.77 TB/s effective, atomicAdd dweight) + fast_split_qkv
@@ -13,7 +13,7 @@ import torch
 
 _LIB = None
 _LOGGED = False
-_SO_PATH = Path(__file__).resolve().parent / "lib_gdn_conv1d_split_qkv.so"
+_SO_PATH = find_kernel_so(Path(__file__).resolve().parent / "lib_gdn_conv1d_split_qkv.so")
 _MAX_BWD_T_BLOCKS = 296  # 296 * 2 = 592 CTAs (4 CTAs/SM on 148-SM B300); dw_part = 12.1 MB
 
 

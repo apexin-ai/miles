@@ -1,4 +1,4 @@
-from miles.kernels._arch import is_sm103a
+from miles.kernels._arch import find_kernel_so, is_sm103a
 """P8D: High-bandwidth 128-bit CUDA layout ops for Head-Sharded GDN (MILES_GDN_LAYOUT_CUDA=1)."""
 
 import ctypes
@@ -9,7 +9,7 @@ import torch
 
 _LIB = None
 _LOGGED = False
-_SO_PATH = Path(__file__).resolve().parent / "lib_gdn_layout_cuda.so"
+_SO_PATH = find_kernel_so(Path(__file__).resolve().parent / "lib_gdn_layout_cuda.so")
 
 
 def is_enabled() -> bool:

@@ -1,4 +1,4 @@
-from miles.kernels._arch import is_sm103a
+from miles.kernels._arch import find_kernel_so, is_sm103a
 """P6B: High-bandwidth 128-bit CUDA pack/unpack for Megatron TP last-dim AllGather & ReduceScatter (MILES_TP_PACK_CUDA=1)."""
 
 import ctypes
@@ -11,7 +11,7 @@ _LIB = None
 _INSTALLED = False
 _ORIG_GATHER_LAST = None
 _ORIG_RS_LAST = None
-_SO_PATH = Path(__file__).resolve().parent / "lib_tp_last_dim_pack.so"
+_SO_PATH = find_kernel_so(Path(__file__).resolve().parent / "lib_tp_last_dim_pack.so")
 
 
 def is_enabled() -> bool:

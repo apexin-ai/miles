@@ -1,3 +1,4 @@
+from miles.kernels._arch import find_kernel_so
 """QSA attention over the selected key blocks, forward and backward (Triton).
 
 QSA lets every query attend up to ``indexer_budget / compress_ratio`` whole blocks of ``compress_ratio``
@@ -352,9 +353,9 @@ def _load_hw_kernels():
         return _HW_STATE["kernels"]
     _HW_STATE["loaded"] = True
     cuda_dir = Path(__file__).resolve().parent / "cuda"
-    p_fwd = cuda_dir / "lib_qsa_fwd.so"
-    p_dq = cuda_dir / "lib_qsa_dq.so"
-    p_dkdv = cuda_dir / "lib_qsa_dkdv.so"
+    p_fwd = find_kernel_so(cuda_dir / "lib_qsa_fwd.so")
+    p_dq = find_kernel_so(cuda_dir / "lib_qsa_dq.so")
+    p_dkdv = find_kernel_so(cuda_dir / "lib_qsa_dkdv.so")
     if not (p_fwd.is_file() and p_dq.is_file() and p_dkdv.is_file()):
         print(f"[QSA-HW] Missing .so files under {cuda_dir}, falling back to Triton", flush=True)
         return None
@@ -411,7 +412,7 @@ def _load_dkdv_v3_kernel():
     if _DKDV_V3_STATE["loaded"]:
         return _DKDV_V3_STATE["fn"]
     _DKDV_V3_STATE["loaded"] = True
-    p_so = Path(__file__).resolve().parent / "cuda" / "lib_qsa_dkdv_v3.so"
+    p_so = find_kernel_so(Path(__file__).resolve().parent / "cuda" / "lib_qsa_dkdv_v3.so")
     if not p_so.is_file():
         return None
     try:
@@ -444,7 +445,7 @@ def _load_dkdv_splitq_kernel():
     if _SPLITQ_STATE["loaded"]:
         return _SPLITQ_STATE["fn"]
     _SPLITQ_STATE["loaded"] = True
-    p_so = Path(__file__).resolve().parent / "cuda" / "lib_qsa_dkdv_splitq.so"
+    p_so = find_kernel_so(Path(__file__).resolve().parent / "cuda" / "lib_qsa_dkdv_splitq.so")
     if not p_so.is_file():
         return None
     try:

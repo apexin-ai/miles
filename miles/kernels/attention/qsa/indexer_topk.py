@@ -1,4 +1,4 @@
-from miles.kernels._arch import is_sm103a
+from miles.kernels._arch import find_kernel_so, is_sm103a
 """Causal-aware, zero-host-sync CUDA Top-K block selector for QSA Indexer (MILES_QSA_INDEXER_TOPK_CUDA=1)."""
 
 import ctypes
@@ -10,7 +10,7 @@ from torch import Tensor
 
 _LIB = None
 _LOGGED = False
-_SO_PATH = Path(__file__).resolve().parent / "cuda" / "lib_qsa_indexer_topk.so"
+_SO_PATH = find_kernel_so(Path(__file__).resolve().parent / "cuda" / "lib_qsa_indexer_topk.so")
 
 
 def is_enabled() -> bool:

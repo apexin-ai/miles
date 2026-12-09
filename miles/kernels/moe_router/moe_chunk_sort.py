@@ -1,4 +1,4 @@
-from miles.kernels._arch import is_sm103a
+from miles.kernels._arch import find_kernel_so, is_sm103a
 """P5A + P6A: High-bandwidth sm_103a CUDA replacement for TransformerEngine MoE permutation maps (MILES_MOE_CHUNK_SORT_CUDA=1).
 
 Replaces:
@@ -17,7 +17,7 @@ _LIB = None
 _INSTALLED = False
 _ORIG_MAKE_MAP = None
 _ORIG_MAKE_ROW_ID_MAP = None
-_SO_PATH = Path(__file__).resolve().parent / "lib_moe_chunk_sort.so"
+_SO_PATH = find_kernel_so(Path(__file__).resolve().parent / "lib_moe_chunk_sort.so")
 
 
 def is_enabled() -> bool:

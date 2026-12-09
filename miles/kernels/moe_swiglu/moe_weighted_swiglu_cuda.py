@@ -1,4 +1,4 @@
-from miles.kernels._arch import is_sm103a
+from miles.kernels._arch import find_kernel_so, is_sm103a
 """P9A: Single-pass 100%-lane CUDA Weighted & Unweighted SwiGLU for Megatron MoE (MILES_MOE_SWIGLU_CUDA=1)."""
 
 import ctypes
@@ -9,7 +9,7 @@ import torch
 
 _LIB = None
 _INSTALLED = False
-_SO_PATH = Path(__file__).resolve().parent / "lib_moe_weighted_swiglu.so"
+_SO_PATH = find_kernel_so(Path(__file__).resolve().parent / "lib_moe_weighted_swiglu.so")
 
 
 def is_enabled() -> bool:

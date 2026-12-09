@@ -1,17 +1,30 @@
 #!/usr/bin/env bash
-# Build all Qwen3.8 Blackwell B300 (sm_103a) CUDA kernels in-place with strict IEEE FP32 (-O3, NO --use_fast_math).
+# Build all Qwen3.8 Blackwell B300 (sm_103a) CUDA kernels with strict IEEE FP32 (-O3, NO --use_fast_math).
+# Usage:
+#   bash miles/kernels/build_sm103a_kernels.sh                 # build in-place alongside .cu files
+#   bash miles/kernels/build_sm103a_kernels.sh /path/to/outdir # build flat into a shared directory (e.g. CPFS)
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ARCH="${MILES_CUDA_ARCH:-sm_103a}"
+OUT_DIR="${1:-}"
 NVCC="${NVCC:-nvcc}"
 COMMON_FLAGS="-O3 -gencode arch=compute_103a,code=sm_103a --shared -Xcompiler -fPIC -lineinfo"
 
+if [[ -n "${OUT_DIR}" ]]; then
+  mkdir -p "${OUT_DIR}"
+fi
+
 build() {
   local src="$1"
-  local out="$2"
+  local rel_out="$2"
   shift 2
-  echo "[BUILD] ${src} -> ${out}"
-  "${NVCC}" ${COMMON_FLAGS} "$@" "${SCRIPT_DIR}/${src}" -o "${SCRIPT_DIR}/${out}"
+  local dst
+  if [[ -n "${OUT_DIR}" ]]; then
+    dst="${OUT_DIR}/$(basename "${rel_out}")"
+  else
+    dst="${SCRIPT_DIR}/${rel_out}"
+  fi
+  echo "[BUILD] ${src} -> ${dst}"
+  "${NVCC}" ${COMMON_FLAGS} "$@" "${SCRIPT_DIR}/${src}" -o "${dst}"
 }
 
 build attention/qsa/cuda/qsa_fwd_tcgen05.cu       attention/qsa/cuda/lib_qsa_fwd.so         -lcuda

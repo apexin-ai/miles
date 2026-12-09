@@ -1,4 +1,4 @@
-from miles.kernels._arch import is_sm103a
+from miles.kernels._arch import find_kernel_so, is_sm103a
 """P9B: 2-Rank GQA Subgroup Fused QKVG Unpack/Pack for Megatron SelfAttention (MILES_QSA_GQA_FAST_TP=1).
 
 When num_query_groups < tp_size (e.g. Qwen3.8 QSA: num_query_groups=2, TP=4):
@@ -19,7 +19,7 @@ import torch.distributed as dist
 _LIB = None
 _INSTALLED = False
 _SUBGROUP_CACHE: dict[tuple[int, int], tuple[dist.ProcessGroup, int, int]] = {}
-_SO_PATH = Path(__file__).resolve().parent / "lib_qsa_gqa_tp_cuda.so"
+_SO_PATH = find_kernel_so(Path(__file__).resolve().parent / "lib_qsa_gqa_tp_cuda.so")
 
 
 def is_enabled() -> bool:

@@ -1,3 +1,4 @@
+from miles.kernels._arch import find_kernel_so, is_sm103a
 """P3: Fast MoE Router optimizations (env-gated via MILES_MOE_ROUTER_FAST=1).
 
 Replaces two FP32 bottlenecks observed in real production v111/v25 traces without touching Megatron-LM repo:
@@ -31,7 +32,9 @@ def _load_split_lib():
     if _SPLIT_TRIED:
         return _SPLIT_LIB
     _SPLIT_TRIED = True
-    so_path = Path(__file__).resolve().parent / "lib_router_split_hilo.so"
+    if not is_sm103a():
+        return None
+    so_path = find_kernel_so(Path(__file__).resolve().parent / "lib_router_split_hilo.so")
     if not so_path.exists():
         return None
     try:
@@ -70,7 +73,9 @@ def _load_topk_lib():
     if _TOPK_TRIED:
         return _TOPK_LIB
     _TOPK_TRIED = True
-    so_path = Path(__file__).resolve().parent / "lib_moe_topk512.so"
+    if not is_sm103a():
+        return None
+    so_path = find_kernel_so(Path(__file__).resolve().parent / "lib_moe_topk512.so")
     if not so_path.exists():
         return None
     try:

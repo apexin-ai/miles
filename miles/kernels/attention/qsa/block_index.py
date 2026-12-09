@@ -1,3 +1,4 @@
+from miles.kernels._arch import find_kernel_so
 """Tile lists of QSA block attention: per query tile the blocks it attends, per key tile the queries.
 
 Built without sorting. One pass sets, for every attended (query, block) pair, one bit in each of two
@@ -395,9 +396,9 @@ def build_qsa_block_index(
     _qsa_cuda_dir = __import__("pathlib").Path(__file__).resolve().parent / "cuda"
     if (
         os.environ.get("MILES_QSA_HW_KERNELS", "1") == "1"
-        and (_qsa_cuda_dir / "lib_qsa_fwd.so").is_file()
-        and (_qsa_cuda_dir / "lib_qsa_dq.so").is_file()
-        and ((_qsa_cuda_dir / "lib_qsa_dkdv_v3.so").is_file() or (_qsa_cuda_dir / "lib_qsa_dkdv.so").is_file())
+        and find_kernel_so(_qsa_cuda_dir / "lib_qsa_fwd.so").is_file()
+        and find_kernel_so(_qsa_cuda_dir / "lib_qsa_dq.so").is_file()
+        and (find_kernel_so(_qsa_cuda_dir / "lib_qsa_dkdv_v3.so").is_file() or find_kernel_so(_qsa_cuda_dir / "lib_qsa_dkdv.so").is_file())
         and blocks.is_cuda
         and torch.cuda.get_device_capability(blocks.device) == (10, 3)
         and group in (6, 12)

@@ -1,4 +1,4 @@
-from miles.kernels._arch import is_sm103a
+from miles.kernels._arch import find_kernel_so, is_sm103a
 """P17B: Full 128-bit uint4 vectorized sm_103a THD RoPE (MILES_ROPE_THD_CUDA=1).
 
 Bit-exact (rel=0.00e+00) replacement for TE fused_apply_rotary_pos_emb_thd on D=256, D_rot=64, bf16, cp=1.
@@ -15,7 +15,7 @@ import torch
 _LIB = None
 _LOGGED = False
 _PATCHED = False
-_SO_PATH = Path(__file__).resolve().parent / "lib_fused_rope_thd_cuda.so"
+_SO_PATH = find_kernel_so(Path(__file__).resolve().parent / "lib_fused_rope_thd_cuda.so")
 
 
 def is_enabled() -> bool:

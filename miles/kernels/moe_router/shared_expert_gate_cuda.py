@@ -1,4 +1,4 @@
-from miles.kernels._arch import is_sm103a
+from miles.kernels._arch import find_kernel_so, is_sm103a
 """P11C: 128-bit Vectorized Fused Shared-Expert Scalar Gate Multiply (MILES_SHARED_EXPERT_GATE_CUDA=1).
 
 Replaces PyTorch non-vectorized elementwise_kernel<128,4> + MulBackward0 + reduce_kernel on
@@ -14,7 +14,7 @@ import torch
 
 _LIB = None
 _INSTALLED = False
-_SO_PATH = Path(__file__).resolve().parent / "lib_shared_expert_gate_cuda.so"
+_SO_PATH = find_kernel_so(Path(__file__).resolve().parent / "lib_shared_expert_gate_cuda.so")
 
 
 def is_enabled() -> bool:

@@ -1,4 +1,4 @@
-from miles.kernels._arch import is_sm103a
+from miles.kernels._arch import find_kernel_so, is_sm103a
 """P13B: Zero-spill 128-bit Half-Warp CUDA FusedRMSNormGated (D=128, bf16, sigmoid/silu, strict IEEE).
 
 Hooks both FusedRMSNormGated.forward and rms_norm_gated() (including miles_plugins.models.linear_attn.rms_norm_gated)
@@ -13,7 +13,7 @@ import torch
 
 _LIB = None
 _INSTALLED = False
-_SO_PATH = Path(__file__).resolve().parent / "lib_gdn_rms_norm_gated.so"
+_SO_PATH = find_kernel_so(Path(__file__).resolve().parent / "lib_gdn_rms_norm_gated.so")
 
 
 def is_enabled() -> bool:
