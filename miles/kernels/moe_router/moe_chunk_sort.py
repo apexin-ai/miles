@@ -1,4 +1,3 @@
-from miles.kernels._arch import find_kernel_so, is_sm103a
 """P5A + P6A: High-bandwidth sm_103a CUDA replacement for TransformerEngine MoE permutation maps (MILES_MOE_CHUNK_SORT_CUDA=1).
 
 Replaces:
@@ -13,49 +12,47 @@ from pathlib import Path
 
 import torch
 
+from miles.kernels._arch import is_sm103a, load_kernel_so, resolve_kernel_so
+
 _LIB = None
+_LIB_TRIED = False
 _INSTALLED = False
 _ORIG_MAKE_MAP = None
 _ORIG_MAKE_ROW_ID_MAP = None
-_SO_PATH = find_kernel_so(Path(__file__).resolve().parent / "lib_moe_chunk_sort.so")
+_LOCAL_SO = Path(__file__).resolve().parent / "lib_moe_chunk_sort.so"
+_LOCAL_CU = Path(__file__).resolve().parent / "moe_chunk_sort.cu"
+_REQ_SYMS = (
+    "launch_moe_make_chunk_sort_map",
+    "launch_moe_make_row_id_map",
+    "launch_moe_bool_col_sum_512",
+)
 
 
 def is_enabled() -> bool:
-    return is_sm103a() and (os.environ.get("MILES_MOE_CHUNK_SORT_CUDA", "1") == "1" and _SO_PATH.is_file())
+    return is_sm103a() and os.environ.get("MILES_MOE_CHUNK_SORT_CUDA", "1") == "1" and resolve_kernel_so(_LOCAL_SO) is not None
 
 
 def _get_lib():
-    global _LIB
-    if _LIB is None:
-        lib = ctypes.CDLL(str(_SO_PATH))
-        lib.launch_moe_make_chunk_sort_map.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_void_p,
-        ]
-        lib.launch_moe_make_chunk_sort_map.restype = ctypes.c_int
-
-        lib.launch_moe_make_row_id_map.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_void_p,
-        ]
-        lib.launch_moe_make_row_id_map.restype = ctypes.c_int
-
-        lib.launch_moe_bool_col_sum_512.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
-        ]
-        lib.launch_moe_bool_col_sum_512.restype = ctypes.c_int
-        _LIB = lib
+    global _LIB, _LIB_TRIED
+    if not _LIB_TRIED:
+        _LIB_TRIED = True
+        lib = load_kernel_so(_LOCAL_SO, cu_source_path=_LOCAL_CU, required_symbols=_REQ_SYMS, tag="MOE-CHUNK-SORT-CUDA")
+        if lib is not None:
+            lib.launch_moe_make_chunk_sort_map.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+            ]
+            lib.launch_moe_make_chunk_sort_map.restype = ctypes.c_int
+            lib.launch_moe_make_row_id_map.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+            ]
+            lib.launch_moe_make_row_id_map.restype = ctypes.c_int
+            lib.launch_moe_bool_col_sum_512.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
+            ]
+            lib.launch_moe_bool_col_sum_512.restype = ctypes.c_int
+            _LIB = lib
     return _LIB
 
 
@@ -82,9 +79,12 @@ def _cuda_make_chunk_sort_map(
     if not sorted_indices.is_contiguous():
         sorted_indices = sorted_indices.contiguous()
 
+    lib = _get_lib()
+    if lib is None:
+        return _ORIG_MAKE_MAP(split_sizes, sorted_indices, num_tokens, num_splits)
     row_id_map = torch.empty((num_tokens,), dtype=torch.int32, device=split_sizes.device)
     stream = torch.cuda.current_stream(split_sizes.device).cuda_stream
-    rc = _get_lib().launch_moe_make_chunk_sort_map(
+    rc = lib.launch_moe_make_chunk_sort_map(
         split_sizes.data_ptr(),
         1 if split_sizes.dtype == torch.int64 else 0,
         sorted_indices.data_ptr(),
@@ -119,11 +119,14 @@ def _cuda_make_row_id_map(
     if not routing_map.is_contiguous():
         routing_map = routing_map.contiguous()
 
-    row_id_map = torch.empty((num_tokens, num_experts * 2 + 1), dtype=torch.int32, device=routing_map.device)
+    lib = _get_lib()
+    if lib is None:
+        return _ORIG_MAKE_ROW_ID_MAP(routing_map, num_tokens, num_experts)
+    row_id_map = torch.full((num_tokens, num_experts * 2 + 1), -1, dtype=torch.int32, device=routing_map.device)
     # NB <= 256 -> workspace at most (256 + 1) * num_experts int32s (<= 526 KB)
     workspace = torch.empty((257 * num_experts,), dtype=torch.int32, device=routing_map.device)
     stream = torch.cuda.current_stream(routing_map.device).cuda_stream
-    rc = _get_lib().launch_moe_make_row_id_map(
+    rc = lib.launch_moe_make_row_id_map(
         routing_map.data_ptr(),
         int(elem_bytes),
         row_id_map.data_ptr(),
@@ -149,9 +152,12 @@ def fast_bool_col_sum_512(routing_map: torch.Tensor) -> torch.Tensor:
         and routing_map.shape[0] >= 1024
         and routing_map.is_contiguous()
     ):
+        lib = _get_lib()
+        if lib is None:
+            return routing_map.sum(dim=0).long()
         out = torch.empty((512,), dtype=torch.int64, device=routing_map.device)
         stream = torch.cuda.current_stream(routing_map.device).cuda_stream
-        rc = _get_lib().launch_moe_bool_col_sum_512(
+        rc = lib.launch_moe_bool_col_sum_512(
             routing_map.data_ptr(), out.data_ptr(), int(routing_map.shape[0]), ctypes.c_void_p(stream),
         )
         if rc == 0:
@@ -179,8 +185,10 @@ def _install_col_sum_hooks() -> bool:
     orig_preprocess = MoEAlltoAllTokenDispatcher.preprocess
 
     def _fast_preprocess(self, routing_map: torch.Tensor) -> torch.Tensor:
+        # P0-03: fall back to Megatron orig_preprocess when quantization padding is enabled
         if (
             self.drop_and_pad
+            or self.config.moe_router_padding_for_quantization
             or not routing_map.is_cuda
             or routing_map.dim() != 2
             or routing_map.shape[1] != 512
@@ -190,14 +198,9 @@ def _install_col_sum_hooks() -> bool:
             return orig_preprocess(self, routing_map)
 
         num_local_tokens_per_expert = fast_bool_col_sum_512(routing_map.contiguous())
-        if (
-            self.config.moe_expert_capacity_factor is not None
-            or self.config.moe_router_padding_for_quantization
-        ):
-            self.num_out_tokens = num_local_tokens_per_expert.sum()
-            self._maybe_update_cuda_sync_point("before_permutation_1")
-        else:
-            self.num_out_tokens = routing_map.size(0) * self.config.moe_router_topk
+        # P0-03: always derive num_out_tokens from actual routed token sum so masked/zero-routed rows never mismatch
+        self.num_out_tokens = num_local_tokens_per_expert.sum()
+        self._maybe_update_cuda_sync_point("before_permutation_1")
 
         if self.ep_size > 1 or self.tp_size > 1:
             self.input_splits = num_local_tokens_per_expert.reshape(
@@ -244,7 +247,8 @@ def _install_col_sum_hooks() -> bool:
 
 
 def _install_pinned_dtoh_hook() -> bool:
-    if os.environ.get("MILES_MOE_PINNED_DTOH", "1") != "1":
+    # P0-04: default OFF to prevent unsynchronized async D2H races in arbitrary Megatron callers
+    if os.environ.get("MILES_MOE_PINNED_DTOH", "0") != "1":
         return False
     try:
         import megatron.core.transformer.moe.moe_utils as moe_utils
@@ -359,7 +363,8 @@ def maybe_install() -> bool:
         import transformer_engine.pytorch.triton.permutation as te_triton_perm
     except Exception:
         return False
-    _get_lib()
+    if _get_lib() is None:
+        return False
     _ORIG_MAKE_MAP = te_triton_perm.make_chunk_sort_map
     _ORIG_MAKE_ROW_ID_MAP = te_triton_perm.make_row_id_map
     te_triton_perm.make_chunk_sort_map = _cuda_make_chunk_sort_map
@@ -368,5 +373,5 @@ def maybe_install() -> bool:
     _install_pinned_dtoh_hook()
     _install_gpu_splits_hook()
     _INSTALLED = True
-    print(f"[MOE-CHUNK-SORT-CUDA] Installed sm_103a CUDA make_chunk_sort_map + make_row_id_map ({_SO_PATH}) (pid={os.getpid()})", flush=True)
+    print(f"[MOE-CHUNK-SORT-CUDA] Installed sm_103a CUDA make_chunk_sort_map + make_row_id_map (pid={os.getpid()})", flush=True)
     return True

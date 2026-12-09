@@ -1021,7 +1021,8 @@ extern "C" int launch_fwd(
     cudaStream_t stream) {
   const int total_tiles = n_tiles * KVH;
   const int grid = (total_tiles < NUM_SMS) ? total_tiles : NUM_SMS;
-  if (grid <= 0 || n_queries <= 0 || n_keys <= 0) return 0;
+  if (n_queries <= 0) return 0;
+  if (grid <= 0 || n_keys <= 0) return -2;
 
   FwdArgs p{Q, K, V, OUT, LSE, Q_OFFSETS, Q_KEY_START, Q_BITS, Q_ORDER, LAST_KEY,
             stride_qs, stride_qh, stride_ks, stride_kh, stride_vs, stride_vh, stride_os, stride_oh,

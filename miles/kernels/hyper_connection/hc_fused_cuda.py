@@ -1,4 +1,3 @@
-from miles.kernels._arch import find_kernel_so, is_sm103a
 """P5B: Zero-spill sm_103a CUDA kernels wrapper for Hyper-Connection Fused V2 + Combine (MILES_HC_CUDA=1)."""
 
 import ctypes
@@ -7,19 +6,37 @@ from pathlib import Path
 
 import torch
 
+from miles.kernels._arch import is_sm103a, load_kernel_so
+
 _LIB = None
-_LOGGED = False
-_SO_PATH = find_kernel_so(Path(__file__).resolve().parent / "lib_hc_fused_cuda.so")
+_LIB_TRIED = False
+_LOCAL_SO = Path(__file__).resolve().parent / "lib_hc_fused_cuda.so"
+_LOCAL_CU = Path(__file__).resolve().parent / "hc_fused_cuda.cu"
+_REQ_SYMS = (
+    "launch_hc_norm_inject_fwd_n4_c2560",
+    "launch_hc_gate_mean_fwd_n4_c2560",
+    "launch_hc_gate_mean_fwd_n4_c2560_v2",
+    "launch_hc_norm_and_mix_bwd_n4_c2560",
+    "launch_hc_mix_bwd_only_n4_c2560",
+    "launch_hc_norm_bwd_n4_c2560",
+    "launch_hc_norm_bwd_n4_c2560_v2",
+    "launch_hc_norm_bwd_n4_c2560_v2_resadd",
+    "launch_hc_combine_fwd_n4_c2560",
+    "launch_hc_combine_bwd_n4_c2560",
+)
 
 
 def is_enabled() -> bool:
-    return is_sm103a() and (os.environ.get("MILES_HC_CUDA", "1") == "1" and _SO_PATH.is_file())
+    return is_sm103a() and os.environ.get("MILES_HC_CUDA", "1") == "1" and _get_lib() is not None
 
 
 def _get_lib():
-    global _LIB, _LOGGED
-    if _LIB is None:
-        lib = ctypes.CDLL(str(_SO_PATH))
+    global _LIB, _LIB_TRIED
+    if not _LIB_TRIED:
+        _LIB_TRIED = True
+        lib = load_kernel_so(_LOCAL_SO, cu_source_path=_LOCAL_CU, required_symbols=_REQ_SYMS, tag="HC-FUSED-CUDA")
+        if lib is None:
+            return None
         lib.launch_hc_norm_inject_fwd_n4_c2560.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -75,9 +92,6 @@ def _get_lib():
         lib.launch_hc_combine_bwd_n4_c2560.restype = ctypes.c_int
 
         _LIB = lib
-        if not _LOGGED:
-            _LOGGED = True
-            print(f"[HC-FUSED-CUDA] Loaded sm_103a zero-spill CUDA HC kernels ({_SO_PATH}) (pid={os.getpid()})", flush=True)
     return _LIB
 
 
@@ -90,6 +104,7 @@ def can_use_n4_c2560(x: torch.Tensor, n: int, c: int, bf16_mm: bool) -> bool:
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
+        and (x.data_ptr() & 15) == 0
     )
 
 

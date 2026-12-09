@@ -393,16 +393,12 @@ def build_qsa_block_index(
     group = num_heads // num_kv_heads
     assert num_heads % num_kv_heads == 0 and group <= _TILE_ROWS, (num_heads, num_kv_heads)
     tile_rows = _TILE_ROWS
-    _qsa_cuda_dir = __import__("pathlib").Path(__file__).resolve().parent / "cuda"
+    from miles.kernels.attention.qsa.block_attention import hw_kernels_available as _qsa_hw_available
     if (
-        os.environ.get("MILES_QSA_HW_KERNELS", "1") == "1"
-        and find_kernel_so(_qsa_cuda_dir / "lib_qsa_fwd.so").is_file()
-        and find_kernel_so(_qsa_cuda_dir / "lib_qsa_dq.so").is_file()
-        and (find_kernel_so(_qsa_cuda_dir / "lib_qsa_dkdv_v3.so").is_file() or find_kernel_so(_qsa_cuda_dir / "lib_qsa_dkdv.so").is_file())
-        and blocks.is_cuda
-        and torch.cuda.get_device_capability(blocks.device) == (10, 3)
+        blocks.is_cuda
         and group in (6, 12)
         and compress_ratio == 4
+        and _qsa_hw_available()
     ):
         tile_rows = 128
     query_tile = min(32, tile_rows // group)  # one int32 bit per query of a tile

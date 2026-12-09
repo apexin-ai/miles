@@ -1,4 +1,3 @@
-from miles.kernels._arch import find_kernel_so, is_sm103a
 """P15A+B: Fused sm_103a CUDA CausalConv1d(W=4, silu, varlen) + GDN QKV Split/Merge (MILES_GDN_CONV1D_CUDA=1).
 
 Replaces DaoAILab causal_conv1d_cuda (1.08-1.77 TB/s effective, atomicAdd dweight) + fast_split_qkv
@@ -11,39 +10,44 @@ from pathlib import Path
 
 import torch
 
+from miles.kernels._arch import is_sm103a, load_kernel_so
+
 _LIB = None
-_LOGGED = False
-_SO_PATH = find_kernel_so(Path(__file__).resolve().parent / "lib_gdn_conv1d_split_qkv.so")
+_LIB_TRIED = False
+_LOCAL_SO = Path(__file__).resolve().parent / "lib_gdn_conv1d_split_qkv.so"
+_LOCAL_CU = Path(__file__).resolve().parent / "gdn_conv1d_split_qkv_cuda.cu"
 _MAX_BWD_T_BLOCKS = 296  # 296 * 2 = 592 CTAs (4 CTAs/SM on 148-SM B300); dw_part = 12.1 MB
 
 
 def is_enabled() -> bool:
-    return is_sm103a() and (os.environ.get("MILES_GDN_CONV1D_CUDA", "1") == "1" and _SO_PATH.is_file())
+    return is_sm103a() and os.environ.get("MILES_GDN_CONV1D_CUDA", "1") == "1" and _get_lib() is not None
 
 
 def _get_lib():
-    global _LIB, _LOGGED
-    if _LIB is None:
-        lib = ctypes.CDLL(str(_SO_PATH))
-        lib.launch_gdn_conv1d_split_qkv_fwd_tp4.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
-        ]
-        lib.launch_gdn_conv1d_split_qkv_fwd_tp4.restype = ctypes.c_int
-
-        lib.launch_gdn_conv1d_merge_qkv_bwd_tp4.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_void_p,
-        ]
-        lib.launch_gdn_conv1d_merge_qkv_bwd_tp4.restype = ctypes.c_int
-
-        _LIB = lib
-        if not _LOGGED:
-            _LOGGED = True
-            print(f"[GDN-CONV1D-CUDA] Loaded sm_103a fused CausalConv1d+SplitQKV CUDA kernels ({_SO_PATH}) (pid={os.getpid()})", flush=True)
+    global _LIB, _LIB_TRIED
+    if not _LIB_TRIED:
+        _LIB_TRIED = True
+        lib = load_kernel_so(
+            _LOCAL_SO,
+            cu_source_path=_LOCAL_CU,
+            required_symbols=("launch_gdn_conv1d_split_qkv_fwd_tp4", "launch_gdn_conv1d_merge_qkv_bwd_tp4"),
+            tag="GDN-CONV1D-CUDA",
+        )
+        if lib is not None:
+            lib.launch_gdn_conv1d_split_qkv_fwd_tp4.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
+            ]
+            lib.launch_gdn_conv1d_split_qkv_fwd_tp4.restype = ctypes.c_int
+            lib.launch_gdn_conv1d_merge_qkv_bwd_tp4.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_void_p,
+            ]
+            lib.launch_gdn_conv1d_merge_qkv_bwd_tp4.restype = ctypes.c_int
+            _LIB = lib
     return _LIB
 
 
@@ -149,6 +153,7 @@ def fast_conv1d_split_qkv(
         and hl == 12
         and hv == 128
         and qkv.is_cuda
+        and weight.is_cuda
         and qkv.dtype == torch.bfloat16
         and weight.dtype == torch.bfloat16
         and qkv.ndim == 3

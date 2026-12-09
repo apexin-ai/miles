@@ -1,4 +1,3 @@
-from miles.kernels._arch import find_kernel_so, is_sm103a
 """P9B: 2-Rank GQA Subgroup Fused QKVG Unpack/Pack for Megatron SelfAttention (MILES_QSA_GQA_FAST_TP=1).
 
 When num_query_groups < tp_size (e.g. Qwen3.8 QSA: num_query_groups=2, TP=4):
@@ -16,34 +15,40 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+from miles.kernels._arch import is_sm103a, load_kernel_so, resolve_kernel_so
+
 _LIB = None
+_LIB_TRIED = False
 _INSTALLED = False
-_SUBGROUP_CACHE: dict[tuple[int, int], tuple[dist.ProcessGroup, int, int]] = {}
-_SO_PATH = find_kernel_so(Path(__file__).resolve().parent / "lib_qsa_gqa_tp_cuda.so")
+_SUBGROUP_CACHE: dict[tuple[tuple[int, ...], int], tuple[dist.ProcessGroup, int, int]] = {}
+_LOCAL_SO = Path(__file__).resolve().parent / "lib_qsa_gqa_tp_cuda.so"
+_LOCAL_CU = Path(__file__).resolve().parent / "qsa_gqa_tp_cuda.cu"
+_REQ_SYMS = ("launch_gqa_unpack_qkvg_bf16", "launch_gqa_pack_dqkvg_bf16")
 
 
 def is_enabled() -> bool:
-    return is_sm103a() and (os.environ.get("MILES_QSA_GQA_FAST_TP", "1") == "1" and _SO_PATH.is_file())
+    return is_sm103a() and os.environ.get("MILES_QSA_GQA_FAST_TP", "1") == "1" and resolve_kernel_so(_LOCAL_SO) is not None
 
 
 def _get_lib():
-    global _LIB
-    if _LIB is None:
-        lib = ctypes.CDLL(str(_SO_PATH))
-        lib.launch_gqa_unpack_qkvg_bf16.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            ctypes.c_void_p,
-        ]
-        lib.launch_gqa_unpack_qkvg_bf16.restype = ctypes.c_int
-
-        lib.launch_gqa_pack_dqkvg_bf16.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            ctypes.c_void_p,
-        ]
-        lib.launch_gqa_pack_dqkvg_bf16.restype = ctypes.c_int
-        _LIB = lib
+    global _LIB, _LIB_TRIED
+    if not _LIB_TRIED:
+        _LIB_TRIED = True
+        lib = load_kernel_so(_LOCAL_SO, cu_source_path=_LOCAL_CU, required_symbols=_REQ_SYMS, tag="QSA-GQA-TP")
+        if lib is not None:
+            lib.launch_gqa_unpack_qkvg_bf16.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p,
+            ]
+            lib.launch_gqa_unpack_qkvg_bf16.restype = ctypes.c_int
+            lib.launch_gqa_pack_dqkvg_bf16.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p,
+            ]
+            lib.launch_gqa_pack_dqkvg_bf16.restype = ctypes.c_int
+            _LIB = lib
     return _LIB
 
 
@@ -189,18 +194,42 @@ def _apply_fast_gqa_qkv(
     )
 
 
+def _world_consensus_all_ok(local_ok: bool) -> bool:
+    """P0-09: Achieve WORLD-wide consensus before any rank enters dist.all_gather_object / dist.new_group."""
+    if not dist.is_initialized() or dist.get_world_size() <= 1:
+        return local_ok
+    backend = dist.get_backend()
+    dev = torch.device("cuda", torch.cuda.current_device()) if (backend == "nccl" and torch.cuda.is_available()) else torch.device("cpu")
+    flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device=dev)
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+    return int(flag.item()) == 1
+
+
 def maybe_install(num_query_groups: int | None = None) -> bool:
     """Install fast 2-rank subgroup GQA QKVG pack/unpack on SelfAttention.get_query_key_value_tensors."""
     global _INSTALLED
-    if _INSTALLED or not is_enabled():
-        return _INSTALLED
-    try:
-        from megatron.core.transformer.attention import SelfAttention
-        from megatron.core.typed_torch import apply_module
-    except Exception as exc:
-        print(f"[QSA-GQA-TP] Install failed: {exc!r}", flush=True)
+    if _INSTALLED:
+        return True
+    local_ok = False
+    SelfAttention = None
+    apply_module = None
+    if is_enabled():
+        try:
+            from megatron.core.transformer.attention import SelfAttention as _SA
+            from megatron.core.typed_torch import apply_module as _AM
+            if _get_lib() is not None:
+                SelfAttention = _SA
+                apply_module = _AM
+                local_ok = True
+        except Exception as exc:
+            print(f"[QSA-GQA-TP] Local init skipped: {exc!r}", flush=True)
+            local_ok = False
+
+    # P0-09: ALWAYS synchronize readiness across WORLD before creating any subgroup or patching!
+    if not _world_consensus_all_ok(local_ok):
+        if local_ok:
+            print(f"[QSA-GQA-TP] Disabled by WORLD consensus (another rank lacks verified .so) (pid={os.getpid()})", flush=True)
         return False
-    _get_lib()
 
     orig_fn = SelfAttention.get_query_key_value_tensors
 
@@ -221,16 +250,24 @@ def maybe_install(num_query_groups: int | None = None) -> bool:
 
         sub_tp = (tp_size // cfg.num_query_groups) if (cfg.num_query_groups and tp_size % cfg.num_query_groups == 0) else 0
         _w_qkv = getattr(self.linear_qkv, "weight", None)
+        _b_qkv = getattr(self.linear_qkv, "bias", None)
         _d_local_est = int(_w_qkv.shape[0]) if _w_qkv is not None else 0
+        _expected_group_d = (
+            (self.num_attention_heads_per_partition * (2 if output_gate else 1) + 2)
+            * self.hidden_size_per_attention_head
+        )
         _sub_entry = (
             get_or_create_gqa_subgroup(tp_group, cfg.num_query_groups, allow_create=False)
             if (sub_tp > 1 and dist.is_initialized())
             else None
         )
+        # P1-07: check bias absence, weight dtype, and exact sub_tp*d_local layout BEFORE invoking linear_qkv
         if (
             _sub_entry is not None
             and split_qkv
             and not head_wise_gate
+            and _b_qkv is None
+            and not getattr(cfg, "add_qkv_bias", False)
             and cfg.num_query_groups is not None
             and cfg.num_query_groups < tp_size
             and (tp_size % cfg.num_query_groups) == 0
@@ -238,35 +275,36 @@ def maybe_install(num_query_groups: int | None = None) -> bool:
             and (self.num_attention_heads_per_partition % sub_tp) == 0
             and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16
+            and _w_qkv is not None
+            and _w_qkv.dtype == torch.bfloat16
             and (self.hidden_size_per_attention_head % 8) == 0
             and _d_local_est > 0
             and (_d_local_est % 8) == 0
+            and sub_tp * _d_local_est == _expected_group_d
         ):
             mixed_qkv, _ = apply_module(self.linear_qkv)(hidden_states)
-            d_local = mixed_qkv.shape[-1]
             num_q_heads_local = self.num_attention_heads_per_partition // sub_tp
-            if (d_local % 8) == 0 and mixed_qkv.dtype == torch.bfloat16:
-                kv_subgroup, sub_tp_c, sub_rank = _sub_entry
-                if output_gate:
-                    query, gate, key, value = _apply_fast_gqa_qkv(
-                        mixed_qkv, kv_subgroup, sub_tp_c, sub_rank,
-                        num_q_heads_local, self.hidden_size_per_attention_head, True,
-                    )
-                else:
-                    query, key, value = _apply_fast_gqa_qkv(
-                        mixed_qkv, kv_subgroup, sub_tp_c, sub_rank,
-                        num_q_heads_local, self.hidden_size_per_attention_head, False,
-                    )
-                    gate = None
-                if self.q_layernorm is not None:
-                    query = apply_module(self.q_layernorm)(query)
-                if self.k_layernorm is not None:
-                    key = apply_module(self.k_layernorm)(key)
-                if self.config.test_mode:
-                    self.run_realtime_tests()
-                if output_gate:
-                    return query, key, value, gate
-                return query, key, value
+            kv_subgroup, sub_tp_c, sub_rank = _sub_entry
+            if output_gate:
+                query, gate, key, value = _apply_fast_gqa_qkv(
+                    mixed_qkv, kv_subgroup, sub_tp_c, sub_rank,
+                    num_q_heads_local, self.hidden_size_per_attention_head, True,
+                )
+            else:
+                query, key, value = _apply_fast_gqa_qkv(
+                    mixed_qkv, kv_subgroup, sub_tp_c, sub_rank,
+                    num_q_heads_local, self.hidden_size_per_attention_head, False,
+                )
+                gate = None
+            if self.q_layernorm is not None:
+                query = apply_module(self.q_layernorm)(query)
+            if self.k_layernorm is not None:
+                key = apply_module(self.k_layernorm)(key)
+            if self.config.test_mode:
+                self.run_realtime_tests()
+            if output_gate:
+                return query, key, value, gate
+            return query, key, value
 
         return orig_fn(
             self,
@@ -288,5 +326,5 @@ def maybe_install(num_query_groups: int | None = None) -> bool:
         except Exception as exc:
             print(f"[QSA-GQA-TP] Deferred subgroup init: {exc}", flush=True)
     _INSTALLED = True
-    print(f"[QSA-GQA-TP] Installed sm_103a 2-rank subgroup GQA QKVG unpack/pack ({_SO_PATH}) (pid={os.getpid()})", flush=True)
+    print(f"[QSA-GQA-TP] Installed sm_103a 2-rank subgroup GQA QKVG unpack/pack (pid={os.getpid()})", flush=True)
     return True

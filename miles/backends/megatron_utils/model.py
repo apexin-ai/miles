@@ -753,9 +753,26 @@ def run_forward_backward_pass(
                 forward_kwargs.update(x)
 
             _lora_on = bool(getattr(args, "lora_rank", 0) or getattr(args.backend, "lora_rank", 0))
+            _multi_lora_on = bool(
+                getattr(args, "multi_lora", False)
+                or getattr(args.backend, "multi_lora", False)
+                or getattr(args, "enable_multi_lora", False)
+            )
+            _unwrapped_m = unwrap_model(model)
+            _out_layer = getattr(_unwrapped_m, "output_layer", None)
+            _is_std_gpt_output = (
+                _out_layer is not None
+                and type(_out_layer).__name__ == "ColumnParallelLinear"
+                and not getattr(_out_layer, "_forward_hooks", None)
+                and hasattr(_unwrapped_m, "_postprocess")
+                and "GPTModel" in [c.__name__ for c in type(_unwrapped_m).__mro__]
+                and not getattr(model, "lora_attached", False)
+            )
             if (
                 not forward_only
+                and _is_std_gpt_output
                 and args.loss_type == "sft_loss"
+                and getattr(args, "loss_fn", None) is None
                 and args.log_probs_backend == "fused"
                 and not args.enable_mtp_training
                 and not args.enable_witness
@@ -764,6 +781,8 @@ def run_forward_backward_pass(
                 and not getattr(args, "allgather_cp", False)
                 and getattr(args.backend, "context_parallel_size", 1) == 1
                 and not _lora_on
+                and not _multi_lora_on
+                and not getattr(args, "dump_dir", None)
                 and not getattr(args.backend, "fp8", None)
                 and not getattr(args.backend, "fp4", None)
                 and not getattr(args.backend, "use_mup", False)
@@ -1280,22 +1299,22 @@ _step_num_tokens: torch.Tensor | None = None
 _low_memory_clears = 0
 
 
-def _log_low_memory_clear(free: int, total: int) -> None:
+def _log_low_memory_clear(free: int, total: int, low_mem_frac: float = 0.10) -> None:
     """Log this rank's in-step low-memory clears (1st, 2nd, 4th, 8th, ...): with --no-clear-memory-every-step a
     clear here on most steps would spend the time the flag saves."""
     global _low_memory_clears
     _low_memory_clears += 1
     if _low_memory_clears & (_low_memory_clears - 1) == 0:
         logger.info(
-            f"finalize_model_grads: free {free / 2**30:.1f} of {total / 2**30:.1f} GiB is under 10%, cleared the "
-            f"CUDA cache (low-memory clear #{_low_memory_clears} on this rank)"
+            f"finalize_model_grads: free {free / 2**30:.1f} of {total / 2**30:.1f} GiB is under {low_mem_frac * 100:.1f}%, "
+            f"cleared the CUDA cache (low-memory clear #{_low_memory_clears} on this rank)"
         )
 
 
 _VMM_PREWARMED = False
 
 
-def _maybe_prewarm_vmm_pool() -> None:
+def _maybe_prewarm_vmm_pool(args=None) -> None:
     global _VMM_PREWARMED
     if _VMM_PREWARMED:
         return
@@ -1309,35 +1328,39 @@ def _maybe_prewarm_vmm_pool() -> None:
     if raw_target == "auto":
         alloc_conf = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
         if "expandable_segments:true" in alloc_conf.lower() and total_gib >= 200.0:
-            target_gib = min(220.0, total_gib - 45.0)
+            # Cap auto prewarm at 210 GiB (< Q38 empty_cache_reserved_gib=218 GiB) to prevent empty_cache thrashing
+            # while leaving ~58 GiB headroom on 268 GiB B300 for NCCL/cuBLASLt and dynamic VL spikes.
+            target_gib = min(210.0, total_gib - 55.0)
         else:
             target_gib = 0.0
     else:
         target_gib = float(raw_target)
-    if target_gib <= 0.0:
-        return
-    # Never push physical free memory below 14 GiB safety margin during prewarm
-    max_add_gib = max(0.0, (free_b / gib) - 14.0)
-    need_gib = min(max(0.0, target_gib - cur_res), max_add_gib)
-    if need_gib >= 1.0:
-        import time as _time
-        t0 = _time.perf_counter()
-        try:
-            # Pre-warm large expandable segment pool + 1 GiB small pool (no barrier inside if/try)
-            n_large = int(max(0.0, need_gib - 1.0) * gib)
-            smalls = [torch.empty(512 * 1024, dtype=torch.uint8, device=dev) for _ in range(2048)]
-            big = torch.empty(n_large, dtype=torch.uint8, device=dev) if n_large > 0 else None
-            del big, smalls
-            torch.cuda.synchronize(dev)
-            dt = (_time.perf_counter() - t0) * 1000.0
-            new_res = torch.cuda.memory_reserved(dev) / gib
-            logger.info(
-                f"[VMM-PREWARM] Pre-mapped expandable_segments pool: {cur_res:.1f} -> {new_res:.1f} GiB "
-                f"(target={target_gib:.1f}G, total={total_b/gib:.1f}G) in {dt:.0f} ms"
-            )
-        except Exception as exc:
-            logger.warning(f"[VMM-PREWARM] Skipped due to {exc!r}")
-    if os.environ.get("MILES_QSA_HOST_OFFLOAD", "1") == "1":
+    # P1-06: never return early before dist.barrier(); gate prewarm body cleanly instead.
+    if target_gib > 0.0:
+        # Never push physical free memory below 14 GiB safety margin during prewarm
+        max_add_gib = max(0.0, (free_b / gib) - 14.0)
+        need_gib = min(max(0.0, target_gib - cur_res), max_add_gib)
+        if need_gib >= 1.0:
+            import time as _time
+            t0 = _time.perf_counter()
+            try:
+                # Pre-warm large expandable segment pool + 1 GiB small pool (no barrier inside if/try)
+                n_large = int(max(0.0, need_gib - 1.0) * gib)
+                smalls = [torch.empty(512 * 1024, dtype=torch.uint8, device=dev) for _ in range(2048)]
+                big = torch.empty(n_large, dtype=torch.uint8, device=dev) if n_large > 0 else None
+                del big, smalls
+                torch.cuda.synchronize(dev)
+                dt = (_time.perf_counter() - t0) * 1000.0
+                new_res = torch.cuda.memory_reserved(dev) / gib
+                logger.info(
+                    f"[VMM-PREWARM] Pre-mapped expandable_segments pool: {cur_res:.1f} -> {new_res:.1f} GiB "
+                    f"(target={target_gib:.1f}G, total={total_b/gib:.1f}G) in {dt:.0f} ms"
+                )
+            except Exception as exc:
+                logger.warning(f"[VMM-PREWARM] Skipped due to {exc!r}")
+    _pp_size = getattr(getattr(args, "backend", None), "pipeline_model_parallel_size", 1) if args is not None else 1
+    _vpp_size = (getattr(getattr(args, "backend", None), "virtual_pipeline_model_parallel_size", None) or 1) if args is not None else 1
+    if os.environ.get("MILES_QSA_HOST_OFFLOAD", "0") == "1" and _pp_size == 1 and _vpp_size == 1:
         try:
             from miles.kernels import adaptive_recompute as _ar_mod
             if getattr(_ar_mod, "_PATCHED", False):
@@ -1364,7 +1387,7 @@ def finalize_model_grads_with_empty_cache(model, num_tokens=None, *args, finaliz
     low_mem_frac = float(os.environ.get("MILES_LOW_MEM_CLEAR_FRAC", _default_low_frac))
     if low_mem_frac > 0.0 and (free / total) < low_mem_frac:
         clear_memory()
-        _log_low_memory_clear(free, total)
+        _log_low_memory_clear(free, total, low_mem_frac)
     from .lora.utils import reduce_marked_lora_grads
 
     reduce_marked_lora_grads(model)
@@ -1437,7 +1460,7 @@ def train(
         model_module.train()
 
     config = setup_train_iteration_config(args, model, optimizer, disable_optimizer)
-    _maybe_prewarm_vmm_pool()
+    _maybe_prewarm_vmm_pool(args)
 
     pre_hook_enabled = False
 

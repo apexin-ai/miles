@@ -20,11 +20,14 @@ import torch.distributed as dist
 
 _PATCHED = False
 _LOGGED = False
-_GROUP_ORDER = ("ep", "tp", "cp")
+# P0-06: sync across DP as well as EP/TP/CP so every DP rank chooses an identical recompute
+# tier (preserves F8 --overlap-grad-reduce & vision_grad_sync isomorphic backward graph).
+_GROUP_ORDER = ("ep", "tp", "cp", "dp")
 _GROUP_GETTERS = {
     "ep": "get_expert_model_parallel_group",
     "tp": "get_tensor_model_parallel_group",
     "cp": "get_context_parallel_group",
+    "dp": "get_data_parallel_group",
 }
 
 
@@ -36,8 +39,12 @@ def _compute_group_max_tokens_and_used_mib(hidden_states: torch.Tensor, cfg) -> 
     from megatron.core import parallel_state as ps
 
     dev = hidden_states.device
-    n = int(hidden_states.shape[0]) * int(hidden_states.shape[1]) * (
-        cfg.tensor_model_parallel_size if cfg.sequence_parallel else 1
+    cp_size = int(getattr(cfg, "context_parallel_size", 1) or 1)
+    n = (
+        int(hidden_states.shape[0])
+        * int(hidden_states.shape[1])
+        * (cfg.tensor_model_parallel_size if cfg.sequence_parallel else 1)
+        * cp_size
     )
     # True physical HBM occupied excluding PyTorch reusable free pool:
     # true_used = memory_allocated + non_pytorch_driver_used
@@ -140,7 +147,8 @@ def maybe_install():
         attn_per_k = float(os.environ.get("MILES_ADAPTIVE_RECOMPUTE_ATTN_PER_K", "0.022"))
         mlp_per_k = float(os.environ.get("MILES_ADAPTIVE_RECOMPUTE_MLP_PER_K", "0.040"))
         enable_sublayer = os.environ.get("MILES_ADAPTIVE_RECOMPUTE_SUBLAYER", "1") == "1"
-        enable_qsa_offload = os.environ.get("MILES_QSA_HOST_OFFLOAD", "1") == "1"
+        # P0-05/P1-06: default OFF (opt-in kill-switch; avoids unconditional 256 GiB/node pinned RAM)
+        enable_qsa_offload = os.environ.get("MILES_QSA_HOST_OFFLOAD", "0") == "1"
         offload_min_tokens = int(os.environ.get("MILES_QSA_HOST_OFFLOAD_MIN_TOKENS", "131072"))
         offload_max_tokens = int(os.environ.get("MILES_QSA_HOST_OFFLOAD_MAX_TOKENS", "210000"))
         offload_prefetch_dist = int(os.environ.get("MILES_QSA_HOST_OFFLOAD_PREFETCH_DIST", "2"))
@@ -182,6 +190,7 @@ def maybe_install():
                 or cfg.fp8
                 or cfg.fp4
                 or extract_layer_indices
+                or layer_offset != 0
                 or cfg.recompute_method != "uniform"
                 or cfg.recompute_num_layers != 1
             ):
@@ -211,10 +220,15 @@ def maybe_install():
             full_set, attn_set = _plan_layers(
                 self, avail, t_k, attn_per_k, mlp_per_k, enable_sublayer
             )
+            # P0-07: gate ALL three offload sets on PP==1 & VPP==1 before populating any set
+            _pp_ok = (
+                getattr(cfg, "pipeline_model_parallel_size", 1) == 1
+                and (getattr(cfg, "virtual_pipeline_model_parallel_size", None) or 1) == 1
+            )
             offload_attn_set: Set[int] = set()
             offload_mlp_set: Set[int] = set()
             offload_full_set: Set[int] = set()
-            if enable_qsa_offload and offload_min_tokens <= group_max <= offload_max_tokens:
+            if enable_qsa_offload and _pp_ok and offload_min_tokens <= group_max <= offload_max_tokens:
                 # Tier 1: Always offload remaining QSA _forward_attention (highest ROI/GiB)
                 for idx in range(num_layers):
                     if idx not in full_set and idx not in attn_set:
@@ -344,15 +358,25 @@ def maybe_install():
                     )
                 return mlp_forward
 
-            _pp_ok = (
-                getattr(cfg, "pipeline_model_parallel_size", 1) == 1
-                and (getattr(cfg, "virtual_pipeline_model_parallel_size", None) or 1) == 1
-            )
-            _step_offload = enable_qsa_offload and _pp_ok
+            _step_offload = enable_qsa_offload and _pp_ok and has_offload
             if _step_offload:
-                reset_microbatch_slab()
+                if not reset_microbatch_slab():
+                    # P0-05: live activations still reference slab; skip offload for this microbatch
+                    offload_full_set = set()
+                    offload_attn_set = set()
+                    offload_mlp_set = set()
+                    has_offload = False
+                    _step_offload = False
             else:
                 offload_full_set = set()
+                offload_attn_set = set()
+                offload_mlp_set = set()
+                has_offload = False
+            _rpe_excl = (
+                tuple(t for t in rotary_pos_emb if isinstance(t, torch.Tensor))
+                if isinstance(rotary_pos_emb, (tuple, list))
+                else ((rotary_pos_emb,) if isinstance(rotary_pos_emb, torch.Tensor) else ())
+            )
             prev_offload_state = None
             pending_prefetch = {}
             for layer_idx in range(num_layers):
@@ -364,7 +388,7 @@ def maybe_install():
                     )
                 elif layer_idx in offload_full_set:
                     with offload_attention_context(
-                        self, layer_idx, (hidden_states, attention_mask, context), prev_offload_state
+                        self, layer_idx, (hidden_states, attention_mask, context, *_rpe_excl), prev_offload_state
                     ) as off_state:
                         hidden_states, context = custom_full(layer)(
                             hidden_states, attention_mask, context, context_mask,
@@ -403,10 +427,10 @@ def maybe_install():
                             hidden_states,
                             padding_mask,
                         )
-                elif layer_idx in offload_attn_set and hasattr(layer, "_forward_attention") and hasattr(layer, "_forward_mlp"):
+                elif layer_idx in offload_attn_set and hasattr(layer, "_forward_attention") and hasattr(layer, "_forward_mlp") and hasattr(layer, "_mhc_recompute_manager"):
                     rpe = rotary_pos_emb
                     with offload_attention_context(
-                        self, layer_idx, (hidden_states, attention_mask, context), prev_offload_state
+                        self, layer_idx, (hidden_states, attention_mask, context, *_rpe_excl), prev_offload_state
                     ) as off_state:
                         hidden_states, context = layer._forward_attention(
                             hidden_states=hidden_states,

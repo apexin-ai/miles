@@ -317,6 +317,7 @@ __global__ void __launch_bounds__(320, 1) dkdv_kernel(
       *reinterpret_cast<uint4*>(smem + st * 32768u + pad_off) = zero4;
       *reinterpret_cast<uint4*>(smem + (STAGES + st) * 32768u + pad_off) = zero4;
     }
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   }
   if (tid < BM) {
     #pragma unroll
@@ -388,6 +389,8 @@ __global__ void __launch_bounds__(320, 1) dkdv_kernel(
       for (int i = 0; i < 32; ++i) buf[i] = 0u;
     }
     tmem_st_16x32bx2_x32(tmem_V_st, buf);
+    asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
+    asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
   }
   __syncthreads();
   asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
@@ -493,7 +496,7 @@ __global__ void __launch_bounds__(320, 1) dkdv_kernel(
       float p_r[16];
       #pragma unroll
       for (int u = 0; u < 16; ++u) {
-        p_r[u] = fast_exp2(fmaf(qk_r[u], qk_scale, -lse_eff[u]));
+        p_r[u] = isfinite(lse_eff[u]) ? fast_exp2(fmaf(qk_r[u], qk_scale, -lse_eff[u])) : 0.0f;
       }
 
       uint4 pv0, pv1;

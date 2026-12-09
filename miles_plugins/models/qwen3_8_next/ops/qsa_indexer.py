@@ -131,13 +131,16 @@ class PackedBlockLayout:
 
         total = positions.numel()
         # sequence index per token, without an index write (not capture-safe)
+        tok_idx = torch.arange(total, device=device)
         seg = (
-            torch.searchsorted(cu[:-1].long(), torch.arange(total, device=device), right=True) - 1
+            torch.searchsorted(cu[:-1].long(), tok_idx, right=True) - 1
         ).clamp_(0, max(0, cu.numel() - 2))
 
-        # per token
+        # P1-05: track valid tokens (< cu[-1]) and clamp token_block so trailing pads never OOB index_add_
+        self.valid_token_mask = tok_idx < cu[-1]
         self.token_seq = seg
-        self.token_block = seq_block_start[seg] + positions // compress_ratio
+        raw_block = seq_block_start[seg] + positions // compress_ratio
+        self.token_block = raw_block.clamp(0, max(0, self.num_blocks - 1)) if self.num_blocks > 0 else raw_block
         self.token_block_start = seq_block_start[seg]
         self.token_start = seq_token_start[seg]
         # per block
@@ -247,10 +250,14 @@ def compress_keys_by_mean_packed(token_k: Tensor, layout: PackedBlockLayout) -> 
     """``[T, head_dim] -> [layout.num_blocks, head_dim]``, averaging inside each sequence."""
     acc = _indexer_acc_dtype(token_k)
     dim = token_k.shape[-1]
+    if layout.num_blocks == 0:
+        return torch.empty(0, dim, dtype=token_k.dtype, device=token_k.device)
+    # P1-05: exclude trailing pad tokens (idx >= cu[-1]) from last document block mean
+    valid = layout.valid_token_mask.to(device=token_k.device, dtype=acc).unsqueeze(-1)
     summed = torch.zeros(layout.num_blocks, dim, dtype=acc, device=token_k.device)
-    summed.index_add_(0, layout.token_block, token_k.to(acc))
+    summed.index_add_(0, layout.token_block, token_k.to(acc) * valid)
     counts = torch.zeros(layout.num_blocks, 1, dtype=acc, device=token_k.device)
-    counts.index_add_(0, layout.token_block, torch.ones(token_k.shape[0], 1, dtype=acc, device=token_k.device))
+    counts.index_add_(0, layout.token_block, valid)
     return (summed / counts.clamp_min(1)).to(token_k.dtype)
 
 

@@ -250,6 +250,11 @@ __global__ void __launch_bounds__(512) moe_row_id_map_emit_kernel(
     for (int w = warp + 1; w < 16; ++w) higher_warps += s_wcnt[w];
 
     int32_t* out_row = row_id_map + (int64_t)t * out_stride;
+    if (e < E) {
+      out_row[e] = -1;
+      out_row[E + e] = -1;
+    }
+    __syncthreads();
     if (active) {
       int in_warp_rank = (lane < 31) ? __popc(wmask >> (lane + 1)) : 0;
       int slot = higher_warps + in_warp_rank;

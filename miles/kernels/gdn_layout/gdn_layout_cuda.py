@@ -1,4 +1,3 @@
-from miles.kernels._arch import find_kernel_so, is_sm103a
 """P8D: High-bandwidth 128-bit CUDA layout ops for Head-Sharded GDN (MILES_GDN_LAYOUT_CUDA=1)."""
 
 import ctypes
@@ -7,19 +6,31 @@ from pathlib import Path
 
 import torch
 
+from miles.kernels._arch import is_sm103a, load_kernel_so
+
 _LIB = None
-_LOGGED = False
-_SO_PATH = find_kernel_so(Path(__file__).resolve().parent / "lib_gdn_layout_cuda.so")
+_LIB_TRIED = False
+_LOCAL_SO = Path(__file__).resolve().parent / "lib_gdn_layout_cuda.so"
+_LOCAL_CU = Path(__file__).resolve().parent / "gdn_layout_cuda.cu"
+_REQ_SYMS = (
+    "launch_gdn_split_qkv_bf16",
+    "launch_gdn_merge_dqkv_bf16",
+    "launch_gdn_extract_slice_bf16",
+    "launch_gdn_pack_inproj_bwd_bf16",
+)
 
 
 def is_enabled() -> bool:
-    return is_sm103a() and (os.environ.get("MILES_GDN_LAYOUT_CUDA", "1") == "1" and _SO_PATH.is_file())
+    return is_sm103a() and os.environ.get("MILES_GDN_LAYOUT_CUDA", "1") == "1" and _get_lib() is not None
 
 
 def _get_lib():
-    global _LIB, _LOGGED
-    if _LIB is None:
-        lib = ctypes.CDLL(str(_SO_PATH))
+    global _LIB, _LIB_TRIED
+    if not _LIB_TRIED:
+        _LIB_TRIED = True
+        lib = load_kernel_so(_LOCAL_SO, cu_source_path=_LOCAL_CU, required_symbols=_REQ_SYMS, tag="GDN-LAYOUT-CUDA")
+        if lib is None:
+            return None
         lib.launch_gdn_split_qkv_bf16.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
@@ -47,9 +58,7 @@ def _get_lib():
         lib.launch_gdn_pack_inproj_bwd_bf16.restype = ctypes.c_int
 
         _LIB = lib
-        if not _LOGGED:
-            _LOGGED = True
-            print(f"[GDN-LAYOUT-CUDA] Loaded sm_103a 128-bit CUDA GDN layout kernels ({_SO_PATH}) (pid={os.getpid()})", flush=True)
+
     return _LIB
 
 

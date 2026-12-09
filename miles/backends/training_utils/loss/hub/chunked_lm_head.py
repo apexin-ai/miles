@@ -233,7 +233,8 @@ class _ChunkedLMHeadFusedLogProbs(torch.autograd.Function):
         if ctx.R == 0:
             (weight,) = ctx.saved_tensors
             dh = torch.zeros(ctx.hidden_shape, dtype=weight.dtype, device=weight.device)
-            dw = _finalize_dummy_wgrad(weight, ctx.gradient_accumulation_fusion, ctx.main_grad, weight.dtype)
+            # P0-08: force zeroed dummy wgrad on R==0 so autograd never adds uninitialized memory to weight.grad
+            dw = _finalize_dummy_wgrad(weight, ctx.gradient_accumulation_fusion, ctx.main_grad, weight.dtype, force_zero=True)
             db = torch.zeros((weight.size(0),), dtype=weight.dtype, device=weight.device) if ctx.has_bias else None
             return dh, dw, db, None, None, None, None, None, None
 
@@ -347,19 +348,19 @@ class _ChunkedLMHeadFusedLogProbs(torch.autograd.Function):
         return dh_out, dw_out, db_out, None, None, None, None, None, None
 
 
-def _finalize_dummy_wgrad(weight: Tensor, grad_accum_fusion: bool, main_grad, dtype: torch.dtype):
+def _finalize_dummy_wgrad(
+    weight: Tensor, grad_accum_fusion: bool, main_grad, dtype: torch.dtype, *, force_zero: bool = False
+):
     if not grad_accum_fusion:
         return torch.zeros_like(weight)
     if hasattr(weight, "grad_added_to_main_grad"):
+        zero = force_zero or bool(getattr(weight, "zero_out_wgrad", False))
         try:
             from megatron.core.extensions.transformer_engine import get_dummy_wgrad
-            zero = getattr(weight, "zero_out_wgrad", False)
             grad_weight = get_dummy_wgrad(list(weight.main_grad.shape), dtype, zero=zero)
         except Exception:
-            if getattr(weight, "zero_out_wgrad", False):
-                grad_weight = torch.zeros(weight.main_grad.shape, dtype=dtype, device=weight.device)
-            else:
-                grad_weight = torch.empty(weight.main_grad.shape, dtype=dtype, device=weight.device)
+            # P0-08: never return uninitialized torch.empty() in fallback
+            grad_weight = torch.zeros(weight.main_grad.shape, dtype=dtype, device=weight.device)
         weight.grad_added_to_main_grad = True
         return grad_weight
     return None

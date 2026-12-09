@@ -416,8 +416,8 @@ __global__ void __launch_bounds__(512, 1) dq_kernel(DQArgs p) {
       #pragma unroll
       for (int p_idx = 0; p_idx < 16; ++p_idx) {
         const int j = p_idx * 2;
-        const float p0 = fast_exp2(fmaf(qk_r[j+0], qk_scale, (allow & (1u << (j+0))) ? neg_lse : neg_inf));
-        const float p1 = fast_exp2(fmaf(qk_r[j+1], qk_scale, (allow & (1u << (j+1))) ? neg_lse : neg_inf));
+        const float p0 = (allow & (1u << (j+0))) ? fast_exp2(fmaf(qk_r[j+0], qk_scale, neg_lse)) : 0.0f;
+        const float p1 = (allow & (1u << (j+1))) ? fast_exp2(fmaf(qk_r[j+1], qk_scale, neg_lse)) : 0.0f;
         ds_p[p_idx] = pack_bf16x2(p0 * dp_r[j+0], p1 * dp_r[j+1]);
       }
       asm volatile("bar.sync 1, 256;" ::: "memory");

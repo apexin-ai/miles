@@ -1,4 +1,3 @@
-from miles.kernels._arch import find_kernel_so, is_sm103a
 """Causal-aware, zero-host-sync CUDA Top-K block selector for QSA Indexer (MILES_QSA_INDEXER_TOPK_CUDA=1)."""
 
 import ctypes
@@ -8,35 +7,35 @@ from pathlib import Path
 import torch
 from torch import Tensor
 
+from miles.kernels._arch import is_sm103a, load_kernel_so
+
 _LIB = None
-_LOGGED = False
-_SO_PATH = find_kernel_so(Path(__file__).resolve().parent / "cuda" / "lib_qsa_indexer_topk.so")
+_LIB_TRIED = False
+_LOCAL_SO = Path(__file__).resolve().parent / "cuda" / "lib_qsa_indexer_topk.so"
+_LOCAL_CU = Path(__file__).resolve().parent / "cuda" / "qsa_indexer_topk.cu"
 
 
 def is_enabled() -> bool:
-    return is_sm103a() and (os.environ.get("MILES_QSA_INDEXER_TOPK_CUDA", "1") == "1" and _SO_PATH.is_file())
+    return is_sm103a() and os.environ.get("MILES_QSA_INDEXER_TOPK_CUDA", "1") == "1" and _get_lib() is not None
 
 
 def _get_lib():
-    global _LIB, _LOGGED
-    if _LIB is None:
-        lib = ctypes.CDLL(str(_SO_PATH))
-        lib.launch_qsa_select_topk_blocks.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_int64,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-        ]
-        lib.launch_qsa_select_topk_blocks.restype = ctypes.c_int
-        _LIB = lib
-        if not _LOGGED:
-            _LOGGED = True
-            print(f"[QSA-INDEXER-TOPK] Loaded sm_103a CUDA causal radix top-k kernel ({_SO_PATH})", flush=True)
+    global _LIB, _LIB_TRIED
+    if not _LIB_TRIED:
+        _LIB_TRIED = True
+        lib = load_kernel_so(
+            _LOCAL_SO,
+            cu_source_path=_LOCAL_CU,
+            required_symbols=("launch_qsa_select_topk_blocks",),
+            tag="QSA-INDEXER-TOPK",
+        )
+        if lib is not None:
+            lib.launch_qsa_select_topk_blocks.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            lib.launch_qsa_select_topk_blocks.restype = ctypes.c_int
+            _LIB = lib
     return _LIB
 
 
@@ -57,8 +56,12 @@ def select_topk_blocks_cuda(
         dev = row_lo_i64.device
         logits_ptr = 0
     else:
+        if not logits.is_cuda:
+            raise ValueError("select_topk_blocks_cuda requires CUDA logits")
         rows, width = logits.shape
         dev = logits.device
+        if logits.dtype != torch.float32:
+            logits = logits.float()
         if not logits.is_contiguous():
             logits = logits.contiguous()
         logits_ptr = logits.data_ptr()

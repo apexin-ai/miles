@@ -1,4 +1,3 @@
-from miles.kernels._arch import find_kernel_so, is_sm103a
 """P3: Fast MoE Router optimizations (env-gated via MILES_MOE_ROUTER_FAST=1).
 
 Replaces two FP32 bottlenecks observed in real production v111/v25 traces without touching Megatron-LM repo:
@@ -16,9 +15,12 @@ Replaces two FP32 bottlenecks observed in real production v111/v25 traces withou
 
 import ctypes
 import os
+import threading
 from pathlib import Path
 
 import torch
+
+from miles.kernels._arch import is_sm103a, load_kernel_so
 
 _TOPK_LIB = None
 _TOPK_TRIED = False
@@ -32,22 +34,18 @@ def _load_split_lib():
     if _SPLIT_TRIED:
         return _SPLIT_LIB
     _SPLIT_TRIED = True
-    if not is_sm103a():
-        return None
-    so_path = find_kernel_so(Path(__file__).resolve().parent / "lib_router_split_hilo.so")
-    if not so_path.exists():
-        return None
-    try:
-        lib = ctypes.CDLL(str(so_path))
+    lib = load_kernel_so(
+        Path(__file__).resolve().parent / "lib_router_split_hilo.so",
+        cu_source_path=Path(__file__).resolve().parent / "router_split_hilo.cu",
+        required_symbols=("launch_split_fp32_to_bf16_hilo",),
+        tag="MOE-ROUTER-FAST",
+    )
+    if lib is not None:
         lib.launch_split_fp32_to_bf16_hilo.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
         ]
         lib.launch_split_fp32_to_bf16_hilo.restype = ctypes.c_int
-        _SPLIT_LIB = lib
-        print(f"[MOE-ROUTER-FAST] Loaded CUDA router_split_hilo from {so_path} (pid={os.getpid()})", flush=True)
-    except Exception as e:
-        print(f"[MOE-ROUTER-FAST] Failed to load {so_path}: {e}", flush=True)
-        _SPLIT_LIB = None
+    _SPLIT_LIB = lib
     return _SPLIT_LIB
 
 
@@ -73,13 +71,13 @@ def _load_topk_lib():
     if _TOPK_TRIED:
         return _TOPK_LIB
     _TOPK_TRIED = True
-    if not is_sm103a():
-        return None
-    so_path = find_kernel_so(Path(__file__).resolve().parent / "lib_moe_topk512.so")
-    if not so_path.exists():
-        return None
-    try:
-        lib = ctypes.CDLL(str(so_path))
+    lib = load_kernel_so(
+        Path(__file__).resolve().parent / "lib_moe_topk512.so",
+        cu_source_path=Path(__file__).resolve().parent / "moe_topk512_fp32.cu",
+        required_symbols=("launch_moe_topk512_f32",),
+        tag="MOE-ROUTER-FAST",
+    )
+    if lib is not None:
         lib.launch_moe_topk512_f32.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -89,11 +87,7 @@ def _load_topk_lib():
             ctypes.c_void_p,
         ]
         lib.launch_moe_topk512_f32.restype = ctypes.c_int
-        _TOPK_LIB = lib
-        print(f"[MOE-ROUTER-FAST] Loaded CUDA topk512 from {so_path} (pid={os.getpid()})", flush=True)
-    except Exception as e:
-        print(f"[MOE-ROUTER-FAST] Failed to load {so_path}: {e}", flush=True)
-        _TOPK_LIB = None
+    _TOPK_LIB = lib
     return _TOPK_LIB
 
 
@@ -165,7 +159,7 @@ class _FastRouterGatingLinearFunction(torch.autograd.Function):
         ctx.input_dtype = inp.dtype
         ctx.weight_dtype = weight.dtype
         inp_shape = inp.shape
-        inp_2d = inp.view(-1, inp_shape[-1])
+        inp_2d = inp.reshape(-1, inp_shape[-1])
 
         if (
             inp_2d.is_cuda
@@ -180,15 +174,15 @@ class _FastRouterGatingLinearFunction(torch.autograd.Function):
             output = torch.mm(inp_2d.to(router_dtype), weight.to(router_dtype).t())
         else:
             output = torch.addmm(bias.to(router_dtype), inp_2d.to(router_dtype), weight.to(router_dtype).t())
-        return output.view(*inp_shape[:-1], -1)
+        return output.reshape(*inp_shape[:-1], -1)
 
     @staticmethod
     def backward(ctx, grad_output):
         inp, weight, bias = ctx.saved_tensors
         inp_shape = inp.shape
         grad_shape = grad_output.shape
-        inp_2d = inp.view(-1, inp_shape[-1])
-        go_2d = grad_output.view(-1, grad_shape[-1])
+        inp_2d = inp.reshape(-1, inp_shape[-1])
+        go_2d = grad_output.reshape(-1, grad_shape[-1])
 
         if (
             go_2d.is_cuda
@@ -206,17 +200,21 @@ class _FastRouterGatingLinearFunction(torch.autograd.Function):
             torch.addmm(gw_f32, g_lo.t(), inp_2d, out_dtype=torch.float32, out=gw_f32)
             grad_weight = gw_f32.to(ctx.weight_dtype)
         else:
-            grad_input = torch.mm(go_2d, weight.to(ctx.router_dtype)).to(ctx.input_dtype)
-            grad_weight = torch.mm(go_2d.t(), inp_2d.to(ctx.router_dtype)).to(ctx.weight_dtype)
+            go_r = go_2d.to(ctx.router_dtype)
+            grad_input = torch.mm(go_r, weight.to(ctx.router_dtype)).to(ctx.input_dtype)
+            grad_weight = torch.mm(go_r.t(), inp_2d.to(ctx.router_dtype)).to(ctx.weight_dtype)
 
         grad_bias = go_2d.sum(dim=0).to(ctx.weight_dtype) if bias is not None else None
-        return grad_input.view(*inp_shape), grad_weight, grad_bias, None, None
+        return grad_input.reshape(*inp_shape), grad_weight, grad_bias, None, None
+
+
+_TLS_TOPK = threading.local()
 
 
 def maybe_install_moe_router_fast():
-    """Install P3A + P3B monkeypatches when MILES_MOE_ROUTER_FAST=1."""
+    """Install P3A + P3B monkeypatches when MILES_MOE_ROUTER_FAST=1 on sm_103a (P1-09)."""
     global _PATCHED
-    if _PATCHED or os.environ.get("MILES_MOE_ROUTER_FAST", "1") != "1":
+    if _PATCHED or not is_sm103a() or os.environ.get("MILES_MOE_ROUTER_FAST", "1") != "1":
         return
     _PATCHED = True
     try:
@@ -231,35 +229,36 @@ def maybe_install_moe_router_fast():
         if hasattr(router_mod, "router_gating_linear"):
             router_mod.router_gating_linear = _fast_router_gating_linear
 
-        # P3B: Patch torch.topk inside topk_routing_with_score_function via wrapper
+        # P3B: Thread-safe persistent topk dispatcher scoped via threading.local() (P1-09)
         orig_topk_routing = mu.topk_routing_with_score_function
+        orig_torch_topk = torch.topk
+
+        def _tls_scoped_topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
+            if (
+                getattr(_TLS_TOPK, "depth", 0) > 0
+                and out is None
+                and largest
+                and sorted
+                and dim in (1, -1)
+                and input.is_cuda
+                and input.dim() == 2
+                and input.dtype == torch.float32
+                and input.shape[1] == 512
+                and 0 < k <= 16
+                and _load_topk_lib() is not None
+            ):
+                return _FastTopK512Function.apply(input, k)
+            return orig_torch_topk(input, k, dim=dim, largest=largest, sorted=sorted, out=out)
+
+        torch.topk = _tls_scoped_topk
 
         @torch.compiler.disable
         def _wrapped_topk_routing(*args, **kwargs):
-            # Temporarily redirect torch.topk inside this call only for (T, 512) fp32 dim=1
-            orig_torch_topk = torch.topk
-
-            def _scoped_topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
-                if (
-                    out is None
-                    and largest
-                    and sorted
-                    and dim in (1, -1)
-                    and input.is_cuda
-                    and input.dim() == 2
-                    and input.dtype == torch.float32
-                    and input.shape[1] == 512
-                    and 0 < k <= 16
-                    and _load_topk_lib() is not None
-                ):
-                    return _FastTopK512Function.apply(input, k)
-                return orig_torch_topk(input, k, dim=dim, largest=largest, sorted=sorted, out=out)
-
-            torch.topk = _scoped_topk
+            _TLS_TOPK.depth = getattr(_TLS_TOPK, "depth", 0) + 1
             try:
                 return orig_topk_routing(*args, **kwargs)
             finally:
-                torch.topk = orig_torch_topk
+                _TLS_TOPK.depth -= 1
 
         mu.topk_routing_with_score_function = _wrapped_topk_routing
         if hasattr(router_mod, "topk_routing_with_score_function"):

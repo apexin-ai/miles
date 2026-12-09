@@ -53,17 +53,22 @@ class _PinnedBumpSlab:
     """Hard-capped pre-allocated bump-pointer pinned slab reset every microbatch."""
 
     def __init__(self, max_bytes: int, prealloc: bool = True):
-        self.max_bytes = max_bytes
+        self.max_bytes = max(0, max_bytes)
+        self.chunk_bytes = min(_CHUNK_BYTES, self.max_bytes) if self.max_bytes > 0 else _CHUNK_BYTES
         self.chunks: List[torch.Tensor] = []
         self.chunk_idx: int = 0
         self.offset: int = 0
         self.used_bytes: int = 0
-        if prealloc:
-            n_chunks = max_bytes // _CHUNK_BYTES
+        self.active_records: int = 0
+        if prealloc and self.max_bytes > 0 and self.chunk_bytes > 0:
+            n_chunks = self.max_bytes // self.chunk_bytes
             for _ in range(n_chunks):
-                self.chunks.append(torch.empty(_CHUNK_BYTES, dtype=torch.uint8, pin_memory=True))
+                self.chunks.append(torch.empty(self.chunk_bytes, dtype=torch.uint8, pin_memory=True))
 
-    def reset(self) -> None:
+    def reset(self) -> bool:
+        # P0-05: refuse resetting pinned slab while live records still reference it
+        if self.active_records > 0:
+            return False
         if self.used_bytes > 0:
             if _D2H_STREAM is not None:
                 _D2H_STREAM.synchronize()
@@ -72,18 +77,21 @@ class _PinnedBumpSlab:
         self.chunk_idx = 0
         self.offset = 0
         self.used_bytes = 0
+        return True
 
     def acquire(self, nbytes: int) -> Optional[torch.Tensor]:
+        if self.max_bytes <= 0 or self.chunk_bytes <= 0:
+            return None
         aligned = ((nbytes + _ALIGN - 1) // _ALIGN) * _ALIGN
-        if aligned > _CHUNK_BYTES:
+        if aligned > self.chunk_bytes:
             return None
         while True:
             if self.chunk_idx >= len(self.chunks):
-                if (len(self.chunks) + 1) * _CHUNK_BYTES > self.max_bytes:
+                if (len(self.chunks) + 1) * self.chunk_bytes > self.max_bytes:
                     return None
-                self.chunks.append(torch.empty(_CHUNK_BYTES, dtype=torch.uint8, pin_memory=True))
+                self.chunks.append(torch.empty(self.chunk_bytes, dtype=torch.uint8, pin_memory=True))
             chunk = self.chunks[self.chunk_idx]
-            if self.offset + aligned <= _CHUNK_BYTES:
+            if self.offset + aligned <= self.chunk_bytes:
                 view = chunk[self.offset : self.offset + nbytes]
                 self.offset += aligned
                 self.used_bytes += aligned
@@ -104,9 +112,10 @@ def get_slab() -> _PinnedBumpSlab:
     return _SLAB
 
 
-def reset_microbatch_slab() -> None:
+def reset_microbatch_slab() -> bool:
     if _SLAB is not None:
-        _SLAB.reset()
+        return _SLAB.reset()
+    return True
 
 
 class _StorageRecord:
@@ -246,16 +255,21 @@ def offload_attention_context(
             return t
 
         base_u8 = torch.empty(0, dtype=torch.uint8, device=t.device).set_(st, 0, (snbytes,), (1,))
+        cur_s_pack = torch.cuda.current_stream(t.device)
         ready_evt = torch.cuda.Event()
-        ready_evt.record(torch.cuda.current_stream())
+        ready_evt.record(cur_s_pack)
         d2h_stream.wait_event(ready_evt)
         with torch.cuda.stream(d2h_stream):
             cpu_view.copy_(base_u8, non_blocking=True)
         base_u8.record_stream(d2h_stream)
         done_evt = torch.cuda.Event()
         done_evt.record(d2h_stream)
+        # P0-05: prevent WAR tearing if cur_stream mutates same storage or sibling slice before D2H completes
+        if os.environ.get("MILES_QSA_HOST_OFFLOAD_SYNC_D2H", "1") == "1":
+            cur_s_pack.wait_event(done_evt)
 
         rec = _StorageRecord(cpu_view, snbytes, t.device, done_evt)
+        slab.active_records += 1
         seen_storages[key] = rec
         keep_storages.append(st)
         state.records.append(rec)
@@ -275,7 +289,10 @@ def offload_attention_context(
         if rec.gpu_u8 is None:
             if rec.cpu_view is None:
                 raise RuntimeError("[QSA-OFFLOAD] Attempted to unpack already-released activation")
-            rec.gpu_u8 = torch.empty(rec.nbytes, dtype=torch.uint8, device=rec.device)
+            # P0-05: use rec.snbytes slot and wait for d2h_evt before H2D reload
+            if rec.d2h_evt is not None:
+                rec.d2h_evt.synchronize()
+            rec.gpu_u8 = torch.empty(rec.snbytes, dtype=torch.uint8, device=rec.device)
             rec.gpu_u8.copy_(rec.cpu_view, non_blocking=False)
         out = torch.empty(0, dtype=packed.dtype, device=rec.device).set_(
             rec.gpu_u8.untyped_storage(), packed.storage_offset, packed.shape, packed.stride
@@ -284,6 +301,7 @@ def offload_attention_context(
         rec.refcount -= 1
         if rec.refcount <= 0:
             rec.gpu_u8 = None
+            slab.active_records = max(0, slab.active_records - 1)
         return out
 
     try:
@@ -293,8 +311,7 @@ def offload_attention_context(
         # Immediately drop strong refs so GPU storages free as soon as d2h_stream finishes (~150 ms)
         keep_storages.clear()
         seen_storages.clear()
-
-    if state.records:
-        evt = torch.cuda.Event()
-        evt.record(d2h_stream)
-        state.d2h_done_evt = evt
+        if state.records:
+            evt = torch.cuda.Event()
+            evt.record(d2h_stream)
+            state.d2h_done_evt = evt

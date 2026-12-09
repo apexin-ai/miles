@@ -1,4 +1,3 @@
-from miles.kernels._arch import find_kernel_so, is_sm103a
 """P17A: Zero-global-atomic SMEM CUDA _mark_kernel for QSA block_index (MILES_QSA_MARK_CUDA=1)."""
 
 import ctypes
@@ -7,31 +6,38 @@ from pathlib import Path
 
 import torch
 
+from miles.kernels._arch import is_sm103a, load_kernel_so
+
 _LIB = None
-_LOGGED = False
-_SO_PATH = find_kernel_so(Path(__file__).resolve().parent / "cuda" / "lib_qsa_mark_v2.so")
+_LIB_TRIED = False
+_LOCAL_SO = Path(__file__).resolve().parent / "cuda" / "lib_qsa_mark_v2.so"
+_LOCAL_CU = Path(__file__).resolve().parent / "cuda" / "qsa_mark_v2.cu"
 _MAX_SMEM_WORDS = 48000  # 192 KB <= 228 KB sm_103a SMEM
 
 
 def is_enabled() -> bool:
-    return is_sm103a() and (os.environ.get("MILES_QSA_MARK_CUDA", "1") == "1" and _SO_PATH.is_file())
+    return is_sm103a() and os.environ.get("MILES_QSA_MARK_CUDA", "1") == "1" and _get_lib() is not None
 
 
 def _get_lib():
-    global _LIB, _LOGGED
-    if _LIB is None:
-        lib = ctypes.CDLL(str(_SO_PATH))
-        lib.launch_qsa_mark_v2.argtypes = (
-            [ctypes.c_void_p] * 8
-            + [ctypes.c_int64]
-            + [ctypes.c_int32] * 8
-            + [ctypes.c_void_p]
+    global _LIB, _LIB_TRIED
+    if not _LIB_TRIED:
+        _LIB_TRIED = True
+        lib = load_kernel_so(
+            _LOCAL_SO,
+            cu_source_path=_LOCAL_CU,
+            required_symbols=("launch_qsa_mark_v2",),
+            tag="QSA-MARK-CUDA",
         )
-        lib.launch_qsa_mark_v2.restype = ctypes.c_int
-        _LIB = lib
-        if not _LOGGED:
-            _LOGGED = True
-            print(f"[QSA-MARK-CUDA] Loaded zero-atomic SMEM sm_103a mark kernel ({_SO_PATH}) (pid={os.getpid()})", flush=True)
+        if lib is not None:
+            lib.launch_qsa_mark_v2.argtypes = (
+                [ctypes.c_void_p] * 8
+                + [ctypes.c_int64]
+                + [ctypes.c_int32] * 8
+                + [ctypes.c_void_p]
+            )
+            lib.launch_qsa_mark_v2.restype = ctypes.c_int
+            _LIB = lib
     return _LIB
 
 

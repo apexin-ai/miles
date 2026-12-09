@@ -1,0 +1,333 @@
+"""Tier-0 CPU unit & adversarial tests for hardened sm_103a kernels & runtime wrappers (P0-01..P0-10, P1-01..P1-10)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import stat
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+import torch
+
+from miles.kernels import _arch
+
+
+def test_p0_01_shared_expert_gate_bwd_fallback_no_double_sigmoid(monkeypatch):
+    from miles.kernels.moe_router import shared_expert_gate_cuda as seg
+
+    monkeypatch.setattr(seg, "_get_lib", lambda: None)
+    x = torch.randn(4, 2560, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.full((4, 1), 0.5, dtype=torch.bfloat16, requires_grad=True)
+    moe = torch.randn(4, 2560, dtype=torch.bfloat16, requires_grad=True)
+
+    with mock.patch("torch.cuda.current_stream", return_value=SimpleNamespace(cuda_stream=0)),          mock.patch.object(torch.Tensor, "record_stream", lambda self, s: None):
+        y = seg._FusedSharedExpertGateMulAdd.apply(moe, x, g)
+        dy = torch.ones_like(y)
+        y.backward(dy)
+
+    expected_dx = (dy.float() * g.detach().float()).to(torch.bfloat16)
+    expected_dg = (dy.float() * x.detach().float()).sum(dim=-1, keepdim=True).to(torch.bfloat16)
+    assert torch.allclose(x.grad.float(), expected_dx.float(), atol=1e-2, rtol=1e-2)
+    assert torch.allclose(g.grad.float(), expected_dg.float(), atol=1e-1, rtol=1e-2)
+    assert abs(x.grad.float().mean().item() - 0.5) < 1e-2
+
+
+def test_p0_02_moe_weighted_swiglu_rejects_3d_and_broadcast_weights():
+    from miles.kernels.moe_swiglu import moe_weighted_swiglu_cuda as sw
+
+    y3 = torch.randn(2, 4, 16, dtype=torch.bfloat16)
+    g3 = torch.randn(2, 4, 8, dtype=torch.bfloat16)
+    w = torch.ones(8, 1, dtype=torch.float32)
+    assert sw.fast_weighted_swiglu_bwd(g3, y3, w) is None
+    assert sw.fast_weighted_swiglu_fwd(y3, w) is None
+
+    y2 = torch.randn(4, 16, dtype=torch.bfloat16)
+    g2 = torch.randn(4, 8, dtype=torch.bfloat16)
+    wb = torch.ones(1, 1, dtype=torch.float32)
+    with mock.patch.object(sw, "_get_lib", return_value=object()):
+        assert sw.fast_weighted_swiglu_bwd(g2, y2, wb) is None
+        assert sw.fast_weighted_swiglu_fwd(y2, wb) is None
+
+
+def test_p0_03_p0_04_moe_chunk_sort_defaults_and_cu_fill_neg1(monkeypatch):
+    from miles.kernels.moe_router import moe_chunk_sort as mcs
+
+    monkeypatch.delenv("MILES_MOE_PINNED_DTOH", raising=False)
+    assert mcs._install_pinned_dtoh_hook() is False
+
+    cu_src = (Path(mcs.__file__).resolve().parent / "moe_chunk_sort.cu").read_text(encoding="utf-8")
+    assert "out_row[e] = -1;" in cu_src and "out_row[E + e] = -1;" in cu_src
+    py_src = Path(mcs.__file__).read_text(encoding="utf-8")
+    assert "self.config.moe_router_padding_for_quantization" in py_src
+    assert "torch.full((num_tokens, num_experts * 2 + 1), -1" in py_src
+
+
+def test_p0_05_qsa_host_offload_snbytes_refcount_and_default_off(monkeypatch):
+    from miles.kernels import qsa_host_offload as qho
+
+    py_src = Path(qho.__file__).read_text(encoding="utf-8")
+    assert "rec.nbytes" not in py_src
+    assert "rec.snbytes" in py_src
+    assert "rec.d2h_evt.synchronize()" in py_src
+
+    slab = qho._PinnedBumpSlab(max_bytes=1024 * 1024, prealloc=False)
+    assert slab.chunk_bytes == 1024 * 1024
+    slab.active_records = 1
+    assert slab.reset() is False
+    slab.active_records = 0
+    assert slab.reset() is True
+
+    monkeypatch.delenv("MILES_QSA_HOST_OFFLOAD", raising=False)
+    ar_src = (Path(qho.__file__).resolve().parent / "adaptive_recompute.py").read_text(encoding="utf-8")
+    assert 'os.environ.get("MILES_QSA_HOST_OFFLOAD", "0")' in ar_src
+
+
+def test_p0_06_p0_07_adaptive_recompute_dp_sync_cp_scale_and_pp_guard():
+    from miles.kernels import adaptive_recompute as ar
+
+    assert ar._GROUP_ORDER == ("ep", "tp", "cp", "dp")
+    assert ar._GROUP_GETTERS["dp"] == "get_data_parallel_group"
+    src = Path(ar.__file__).read_text(encoding="utf-8")
+    assert "* cp_size" in src
+    assert "layer_offset != 0" in src
+    assert "if enable_qsa_offload and _pp_ok and offload_min_tokens <= group_max <= offload_max_tokens:" in src
+    assert 'elif layer_idx in offload_attn_set and hasattr(layer, "_forward_attention") and hasattr(layer, "_forward_mlp") and hasattr(layer, "_mhc_recompute_manager"):' in src
+
+
+def test_p0_08_chunked_lm_head_r0_never_returns_uninitialized():
+    from miles.backends.training_utils.loss.hub import chunked_lm_head as clh
+
+    w = torch.randn(16, 8, dtype=torch.bfloat16)
+    w.main_grad = torch.zeros(16, 8, dtype=torch.float32)
+    w.grad_added_to_main_grad = False
+    w.zero_out_wgrad = False
+
+    with mock.patch.dict("sys.modules", {"megatron.core.extensions.transformer_engine": None}):
+        gw = clh._finalize_dummy_wgrad(w, True, w.main_grad, torch.bfloat16, force_zero=True)
+    assert gw is not None
+    assert torch.equal(gw, torch.zeros(16, 8, dtype=torch.bfloat16))
+    assert w.grad_added_to_main_grad is True
+
+
+def test_p0_09_qsa_gqa_tp_world_consensus_prevents_asymmetric_deadlock(monkeypatch):
+    from miles.kernels.qsa_gqa_tp import qsa_gqa_tp_cuda as gqa
+
+    monkeypatch.setattr(gqa, "_INSTALLED", False)
+    monkeypatch.setattr(gqa, "is_enabled", lambda: True)
+    monkeypatch.setattr(gqa, "_get_lib", lambda: object())
+    monkeypatch.setattr(gqa, "_world_consensus_all_ok", lambda local_ok: False)
+    called_subgroup = []
+    monkeypatch.setattr(gqa, "get_or_create_gqa_subgroup", lambda *a, **kw: called_subgroup.append(1))
+    assert gqa.maybe_install(num_query_groups=2) is False
+    assert called_subgroup == []
+
+
+def test_p0_10_p1_01_arch_manifest_hash_abi_and_none_disable(tmp_path, monkeypatch):
+    _arch.reset_kernel_so_cache()
+
+    fake_local = tmp_path / "lib_qsa_mark_v2.so"
+    monkeypatch.setenv("MILES_PREBUILT_KERNELS_DIR", "none")
+    assert _arch.resolve_kernel_so(fake_local) is None
+
+    monkeypatch.setenv("MILES_PREBUILT_KERNELS_DIR", str(tmp_path / "does_not_exist"))
+    assert _arch.resolve_kernel_so(fake_local) is None
+
+    monkeypatch.setattr(_arch, "is_sm103a", lambda: False)
+    assert _arch.load_kernel_so(fake_local) is None
+
+    monkeypatch.setattr(_arch, "is_sm103a", lambda: True)
+    env_dir = tmp_path / "prebuilt"
+    env_dir.mkdir()
+    monkeypatch.setenv("MILES_PREBUILT_KERNELS_DIR", str(env_dir))
+    so_file = env_dir / "lib_qsa_mark_v2.so"
+    cu_file = tmp_path / "qsa_mark_v2.cu"
+    cu_file.write_text("// live cu v2\n", encoding="utf-8")
+
+    so_file.write_bytes(b"")
+    _arch.reset_kernel_so_cache()
+    monkeypatch.setattr(_arch, "is_sm103a", lambda: True)
+    assert _arch.load_kernel_so(fake_local, cu_source_path=cu_file) is None
+
+    so_bytes = b"\x7fELFtruncated"
+    so_file.write_bytes(so_bytes)
+    manifest = {
+        "schema_version": 1,
+        "arch": "sm_103a",
+        "cuda_major": 13,
+        "kernels": {
+            "lib_qsa_mark_v2.so": {
+                "cu_sha256": "0" * 64,
+                "so_sha256": hashlib.sha256(so_bytes).hexdigest(),
+            }
+        },
+    }
+    (env_dir / "MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
+    _arch.reset_kernel_so_cache()
+    monkeypatch.setattr(_arch, "is_sm103a", lambda: True)
+    assert _arch.load_kernel_so(fake_local, cu_source_path=cu_file) is None
+
+    manifest["kernels"]["lib_qsa_mark_v2.so"]["cu_sha256"] = _arch.sha256_file(cu_file)
+    (env_dir / "MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
+    _arch.reset_kernel_so_cache()
+    monkeypatch.setattr(_arch, "is_sm103a", lambda: True)
+    assert _arch.load_kernel_so(fake_local, cu_source_path=cu_file) is None
+
+    so_file.write_bytes(b"tampered")
+    _arch.reset_kernel_so_cache()
+    monkeypatch.setattr(_arch, "is_sm103a", lambda: True)
+    assert _arch.load_kernel_so(fake_local, cu_source_path=cu_file) is None
+
+    so_file.chmod(0)
+    try:
+        _arch.reset_kernel_so_cache()
+        monkeypatch.setattr(_arch, "is_sm103a", lambda: True)
+        assert _arch.load_kernel_so(fake_local, cu_source_path=cu_file) is None
+    finally:
+        so_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
+
+    _arch.reset_kernel_so_cache()
+
+
+def test_p1_05_qsa_indexer_trailing_pad_no_oob_and_no_pollution():
+    from miles_plugins.models.qwen3_8_next.ops.qsa_indexer import (
+        PackedBlockLayout,
+        compress_keys_by_mean_packed,
+    )
+
+    cu = torch.tensor([0, 4, 8], dtype=torch.int32)
+    pos_clean = torch.tensor([0, 1, 2, 3, 0, 1, 2, 3], dtype=torch.long)
+    pos_padded = torch.tensor([0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 8], dtype=torch.long)
+
+    layout_clean = PackedBlockLayout(cu, pos_clean, compress_ratio=4)
+    layout_padded = PackedBlockLayout(cu, pos_padded, compress_ratio=4)
+
+    k_clean = torch.randn(8, 16, dtype=torch.float32)
+    k_padded = torch.cat([k_clean, torch.full((5, 16), 1e6, dtype=torch.float32)], dim=0)
+
+    out_clean = compress_keys_by_mean_packed(k_clean, layout_clean)
+    out_padded = compress_keys_by_mean_packed(k_padded, layout_padded)
+    assert out_padded.shape == out_clean.shape == (2, 16)
+    assert torch.equal(out_padded, out_clean)
+
+
+def test_p1_06_vmm_prewarm_barrier_and_210g_cap(monkeypatch):
+    import ast
+    import logging
+    import torch.distributed as dist
+
+    root = Path(_arch.__file__).resolve().parents[2]
+    model_path = root / "miles/backends/megatron_utils/model.py"
+    src = model_path.read_text(encoding="utf-8")
+    assert "min(210.0, total_gib - 55.0)" in src
+    assert 'os.environ.get("MILES_QSA_HOST_OFFLOAD", "0") == "1"' in src
+    assert 'getattr(args, "loss_fn", None)' in src
+
+    # Compile and execute the exact _maybe_prewarm_vmm_pool function from model.py
+    # without needing optional rollout sglang.chat_encoding in CPU dev pods.
+    tree = ast.parse(src, filename=str(model_path))
+    fn_node = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_maybe_prewarm_vmm_pool"
+    )
+    ns = {
+        "os": os,
+        "torch": torch,
+        "dist": dist,
+        "logger": logging.getLogger("test_vmm_prewarm"),
+        "_VMM_PREWARMED": False,
+    }
+    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), str(model_path), "exec"), ns)
+    fn = ns["_maybe_prewarm_vmm_pool"]
+
+    monkeypatch.setenv("MILES_PREWARM_VMM_GIB", "0")
+    monkeypatch.setenv("MILES_QSA_HOST_OFFLOAD", "0")
+    barriers = []
+    with mock.patch("torch.cuda.current_device", return_value=0),          mock.patch("torch.cuda.memory_reserved", return_value=0),          mock.patch("torch.cuda.mem_get_info", return_value=(250 * (1 << 30), 268 * (1 << 30))),          mock.patch("torch.distributed.is_initialized", return_value=True),          mock.patch("torch.distributed.barrier", side_effect=lambda: barriers.append(1)):
+        fn(None)
+    assert barriers == [1], "Step-0 early return must still execute dist.barrier()"
+
+    # Also test auto target calculation caps at <=210 GiB (below Q38 218 GiB empty_cache threshold).
+    ns["_VMM_PREWARMED"] = False
+    monkeypatch.delenv("MILES_PREWARM_VMM_GIB", raising=False)
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:true")
+    alloc_bytes = []
+    def _fake_empty(n, dtype=None, device=None):
+        alloc_bytes.append(n)
+        return None
+    barriers.clear()
+    with mock.patch("torch.cuda.current_device", return_value=0), \
+         mock.patch("torch.cuda.memory_reserved", return_value=0), \
+         mock.patch("torch.cuda.mem_get_info", return_value=(260 * (1 << 30), 275 * (1 << 30))), \
+         mock.patch("torch.cuda.synchronize", return_value=None), \
+         mock.patch("torch.empty", side_effect=_fake_empty), \
+         mock.patch("torch.distributed.is_initialized", return_value=True), \
+         mock.patch("torch.distributed.barrier", side_effect=lambda: barriers.append(1)):
+        fn(None)
+    assert barriers == [1]
+    assert sum(alloc_bytes) == int(210.0 * (1 << 30))
+
+
+def test_p1_02_03_04_08_qsa_cu_guards_and_block_attention():
+    root = Path(_arch.__file__).resolve().parents[2]
+    dq_src = (root / "miles/kernels/attention/qsa/cuda/qsa_bwd_dq.cu").read_text(encoding="utf-8")
+    assert "fmaf(qk, scale, neg_inf)" not in dq_src
+    assert "(allow & (1u <<" in dq_src
+
+    for rel in (
+        "miles/kernels/attention/qsa/cuda/qsa_bwd_dkdv.cu",
+        "miles/kernels/attention/qsa/cuda/qsa_bwd_dkdv_v3.cu",
+        "miles/kernels/attention/qsa/cuda/qsa_bwd_dkdv_splitq.cu",
+    ):
+        s = (root / rel).read_text(encoding="utf-8")
+        assert "isfinite(lse_eff[u])" in s, f"Missing NaN guard in {rel}"
+        assert "fence.proxy.async.shared::cta" in s, f"Missing proxy.async fence in {rel}"
+        assert "tcgen05.wait::st.sync.aligned" in s, f"Missing tcgen05 wait in {rel}"
+        assert "tcgen05.fence::before_thread_sync" in s, f"Missing tcgen05 fence in {rel}"
+
+    fwd_src = (root / "miles/kernels/attention/qsa/cuda/qsa_fwd_tcgen05.cu").read_text(encoding="utf-8")
+    assert "if (n_queries <= 0) return 0;" in fwd_src
+    assert "if (grid <= 0 || n_keys <= 0) return -2;" in fwd_src
+
+    ba_src = (root / "miles/kernels/attention/qsa/block_attention.py").read_text(encoding="utf-8")
+    assert "if _query_rows(index, group) >= 128" in ba_src
+    assert "if k.shape[0] == 0:" in ba_src
+
+
+def test_p1_07_09_misc_wrappers_and_bias_preservation():
+    from miles.kernels.moe_router import moe_router_fast as mrf
+    from miles.kernels.moe_router import tp_last_dim_pack as tlp
+    from miles.kernels.moe_router import shared_expert_gate_cuda as seg
+
+    # P1-09: thread-local topk depth instead of mutating global torch.topk
+    assert hasattr(mrf, "_TLS_TOPK")
+    # P1-09: tp_last_dim_pack accepts group=None and falls back on 1D tensors
+    tlp_src = Path(tlp.__file__).read_text(encoding="utf-8")
+    assert "def _fast_gather_along_last_dim(input_, group=None):" in tlp_src
+    assert "def _fast_reduce_scatter_along_last_dim(input_, group=None):" in tlp_src
+    assert "input_.ndim < 2" in tlp_src
+
+    # P1-09: shared_expert_gate _fast_forward preserves output_bias when not None
+    seg_src = Path(seg.__file__).read_text(encoding="utf-8")
+    assert "if output_bias is not None:" in seg_src
+
+    # P1-07: qsa_gqa_tp checks bias & weight dtype before linear_qkv
+    root = Path(_arch.__file__).resolve().parents[2]
+    gqa_src = (root / "miles/kernels/qsa_gqa_tp/qsa_gqa_tp_cuda.py").read_text(encoding="utf-8")
+    assert 'getattr(self.linear_qkv, "bias", None)' in gqa_src
+
+
+def test_p1_10_high_risk_opt_ins_default_off():
+    root = Path(_arch.__file__).resolve().parents[2]
+    checks = [
+        ("miles/kernels/gdn_norm/gdn_rms_norm_gated_cuda.py", 'os.environ.get("MILES_GDN_NORM_CUDA", "0")'),
+        ("miles/kernels/moe_router/moe_chunk_sort.py", 'os.environ.get("MILES_MOE_PINNED_DTOH", "0")'),
+        ("miles/kernels/adaptive_recompute.py", 'os.environ.get("MILES_QSA_HOST_OFFLOAD", "0")'),
+        ("miles_plugins/models/qwen3_8_next/ops/attention.py", 'os.environ.get("MILES_QSA_INDEXER_RECOMPUTE_CACHE", "0")'),
+        ("miles/backends/megatron_utils/model_provider.py", '_os.environ.get("MILES_OVERLAP_DISPATCH_BWD_WGRAD", "0")'),
+        ("miles/backends/megatron_utils/model.py", '_os.environ.get("MILES_SKIP_LOAD_CKPT", "0")'),
+    ]
+    for rel, needle in checks:
+        assert needle in (root / rel).read_text(encoding="utf-8"), f"Missing default-OFF {needle} in {rel}"

@@ -1,8 +1,7 @@
-from miles.kernels._arch import find_kernel_so, is_sm103a
 """P13B: Zero-spill 128-bit Half-Warp CUDA FusedRMSNormGated (D=128, bf16, sigmoid/silu, strict IEEE).
 
 Hooks both FusedRMSNormGated.forward and rms_norm_gated() (including miles_plugins.models.linear_attn.rms_norm_gated)
-when MILES_GDN_NORM_CUDA=1. Replaces FLA Triton layer_norm_gated_{fwd,bwd}_kernel (0.85-1.67 TB/s) with 2.1-5.6x faster CUDA.
+when MILES_GDN_NORM_CUDA=1 (default OFF per P1-10).
 """
 
 import ctypes
@@ -11,31 +10,42 @@ from pathlib import Path
 
 import torch
 
+from miles.kernels._arch import is_sm103a, load_kernel_so
+
 _LIB = None
+_LIB_TRIED = False
 _INSTALLED = False
-_SO_PATH = find_kernel_so(Path(__file__).resolve().parent / "lib_gdn_rms_norm_gated.so")
+_LOCAL_SO = Path(__file__).resolve().parent / "lib_gdn_rms_norm_gated.so"
+_LOCAL_CU = Path(__file__).resolve().parent / "gdn_rms_norm_gated_cuda.cu"
 
 
 def is_enabled() -> bool:
-    return is_sm103a() and (os.environ.get("MILES_GDN_NORM_CUDA", "0") == "1" and _SO_PATH.is_file())
+    return is_sm103a() and os.environ.get("MILES_GDN_NORM_CUDA", "0") == "1" and _get_lib() is not None
 
 
 def _get_lib():
-    global _LIB
-    if _LIB is None:
-        lib = ctypes.CDLL(str(_SO_PATH))
-        lib.launch_gdn_rms_norm_gated_fwd_d128_bf16.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_int64, ctypes.c_float, ctypes.c_int, ctypes.c_void_p,
-        ]
-        lib.launch_gdn_rms_norm_gated_fwd_d128_bf16.restype = ctypes.c_int
-        lib.launch_gdn_rms_norm_gated_bwd_d128_bf16.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_int64, ctypes.c_int, ctypes.c_void_p,
-        ]
-        lib.launch_gdn_rms_norm_gated_bwd_d128_bf16.restype = ctypes.c_int
-        _LIB = lib
+    global _LIB, _LIB_TRIED
+    if not _LIB_TRIED:
+        _LIB_TRIED = True
+        lib = load_kernel_so(
+            _LOCAL_SO,
+            cu_source_path=_LOCAL_CU,
+            required_symbols=("launch_gdn_rms_norm_gated_fwd_d128_bf16", "launch_gdn_rms_norm_gated_bwd_d128_bf16"),
+            tag="GDN-NORM-CUDA",
+        )
+        if lib is not None:
+            lib.launch_gdn_rms_norm_gated_fwd_d128_bf16.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int64, ctypes.c_float, ctypes.c_int, ctypes.c_void_p,
+            ]
+            lib.launch_gdn_rms_norm_gated_fwd_d128_bf16.restype = ctypes.c_int
+            lib.launch_gdn_rms_norm_gated_bwd_d128_bf16.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int64, ctypes.c_int, ctypes.c_void_p,
+            ]
+            lib.launch_gdn_rms_norm_gated_bwd_d128_bf16.restype = ctypes.c_int
+            _LIB = lib
     return _LIB
 
 
@@ -118,7 +128,8 @@ def maybe_install() -> bool:
     except Exception as exc:
         print(f"[GDN-NORM-CUDA] Install failed: {exc!r}", flush=True)
         return False
-    _get_lib()
+    if _get_lib() is None:
+        return False
 
     orig_fn = fng.rms_norm_gated
     orig_mod_fwd = FusedRMSNormGated.forward
@@ -150,5 +161,5 @@ def maybe_install() -> bool:
         print(f"[GDN-NORM-CUDA] Note: linear_attn rebind skipped: {exc!r}", flush=True)
 
     _INSTALLED = True
-    print(f"[GDN-NORM-CUDA] Installed sm_103a zero-spill 128-bit GDN RMSNormGated (fn+mod+linear_attn) ({_SO_PATH}) (pid={os.getpid()})", flush=True)
+    print(f"[GDN-NORM-CUDA] Installed sm_103a zero-spill 128-bit GDN RMSNormGated (fn+mod+linear_attn) (pid={os.getpid()})", flush=True)
     return True

@@ -1,4 +1,3 @@
-from miles.kernels._arch import find_kernel_so
 """QSA attention over the selected key blocks, forward and backward (Triton).
 
 QSA lets every query attend up to ``indexer_budget / compress_ratio`` whole blocks of ``compress_ratio``
@@ -23,6 +22,8 @@ from pathlib import Path
 
 import torch
 import triton
+
+from miles.kernels._arch import is_sm103a, load_kernel_so
 import triton.language as tl
 from torch import Tensor
 
@@ -347,40 +348,40 @@ _HW_STATE: dict[str, object] = {"loaded": False, "kernels": None}
 
 
 def _load_hw_kernels():
-    if os.environ.get("MILES_QSA_HW_KERNELS", "1") != "1":
+    # P1-02: gate on is_sm103a() before touching any .so; use verified centralized load_kernel_so
+    if not is_sm103a() or os.environ.get("MILES_QSA_HW_KERNELS", "1") != "1":
         return None
     if _HW_STATE["loaded"]:
         return _HW_STATE["kernels"]
     _HW_STATE["loaded"] = True
     cuda_dir = Path(__file__).resolve().parent / "cuda"
-    p_fwd = find_kernel_so(cuda_dir / "lib_qsa_fwd.so")
-    p_dq = find_kernel_so(cuda_dir / "lib_qsa_dq.so")
-    p_dkdv = find_kernel_so(cuda_dir / "lib_qsa_dkdv.so")
-    if not (p_fwd.is_file() and p_dq.is_file() and p_dkdv.is_file()):
-        print(f"[QSA-HW] Missing .so files under {cuda_dir}, falling back to Triton", flush=True)
+    lib_fwd = load_kernel_so(cuda_dir / "lib_qsa_fwd.so", cu_source_path=cuda_dir / "qsa_fwd_tcgen05.cu", required_symbols=("launch_fwd",), tag="QSA-HW")
+    lib_dq = load_kernel_so(cuda_dir / "lib_qsa_dq.so", cu_source_path=cuda_dir / "qsa_bwd_dq.cu", required_symbols=("launch_dq",), tag="QSA-HW")
+    lib_dkdv = load_kernel_so(cuda_dir / "lib_qsa_dkdv.so", cu_source_path=cuda_dir / "qsa_bwd_dkdv.cu", required_symbols=("launch_dkdv",), tag="QSA-HW")
+    dkdv_v3_fn = _load_dkdv_v3_kernel()
+    if lib_fwd is None or lib_dq is None or (lib_dkdv is None and dkdv_v3_fn is None):
+        _HW_STATE["kernels"] = None
         return None
-    try:
-        lib_fwd = ctypes.CDLL(str(p_fwd))
-        lib_dq = ctypes.CDLL(str(p_dq))
-        lib_dkdv = ctypes.CDLL(str(p_dkdv))
-        lib_fwd.launch_fwd.restype = ctypes.c_int
-        lib_fwd.launch_fwd.argtypes = (
-            [ctypes.c_void_p] * 10
-            + [ctypes.c_int64] * 8
-            + [ctypes.c_int] * 2
-            + [ctypes.c_float]
-            + [ctypes.c_int] * 5
-            + [ctypes.c_void_p]
-        )
-        lib_dq.launch_dq.restype = ctypes.c_int
-        lib_dq.launch_dq.argtypes = (
-            [ctypes.c_void_p] * 12
-            + [ctypes.c_int64] * 10
-            + [ctypes.c_int] * 2
-            + [ctypes.c_float] * 2
-            + [ctypes.c_int] * 5
-            + [ctypes.c_void_p]
-        )
+    lib_fwd.launch_fwd.restype = ctypes.c_int
+    lib_fwd.launch_fwd.argtypes = (
+        [ctypes.c_void_p] * 10
+        + [ctypes.c_int64] * 8
+        + [ctypes.c_int] * 2
+        + [ctypes.c_float]
+        + [ctypes.c_int] * 5
+        + [ctypes.c_void_p]
+    )
+    lib_dq.launch_dq.restype = ctypes.c_int
+    lib_dq.launch_dq.argtypes = (
+        [ctypes.c_void_p] * 12
+        + [ctypes.c_int64] * 10
+        + [ctypes.c_int] * 2
+        + [ctypes.c_float] * 2
+        + [ctypes.c_int] * 5
+        + [ctypes.c_void_p]
+    )
+    dkdv_fallback = None
+    if lib_dkdv is not None:
         lib_dkdv.launch_dkdv.restype = ctypes.c_int
         lib_dkdv.launch_dkdv.argtypes = (
             [ctypes.c_void_p] * 15
@@ -390,12 +391,14 @@ def _load_hw_kernels():
             + [ctypes.c_int] * 5
             + [ctypes.c_void_p]
         )
-        _HW_STATE["kernels"] = (lib_fwd.launch_fwd, lib_dq.launch_dq, lib_dkdv.launch_dkdv)
-        print(f"[QSA-HW] Loaded sm_103a CUDA kernels (fwd+dq+dkdv) from {cuda_dir} (pid={os.getpid()})", flush=True)
-    except Exception as exc:
-        print(f"[QSA-HW] Failed to load CUDA kernels ({exc!r}), falling back to Triton", flush=True)
-        _HW_STATE["kernels"] = None
+        dkdv_fallback = lib_dkdv.launch_dkdv
+    _HW_STATE["kernels"] = (lib_fwd.launch_fwd, lib_dq.launch_dq, dkdv_fallback or dkdv_v3_fn)
     return _HW_STATE["kernels"]
+
+
+def hw_kernels_available() -> bool:
+    """Single source of truth for block_index.py & block_attention.py (P1-02)."""
+    return _load_hw_kernels() is not None
 
 
 
@@ -407,49 +410,55 @@ _DKDV_V3_STATE: dict[str, object] = {"loaded": False, "fn": None}
 
 
 def _load_dkdv_v3_kernel():
-    if os.environ.get("MILES_QSA_DKDV_V3", "1") != "1":
+    if not is_sm103a() or os.environ.get("MILES_QSA_DKDV_V3", "1") != "1":
         return None
     if _DKDV_V3_STATE["loaded"]:
         return _DKDV_V3_STATE["fn"]
     _DKDV_V3_STATE["loaded"] = True
-    p_so = find_kernel_so(Path(__file__).resolve().parent / "cuda" / "lib_qsa_dkdv_v3.so")
-    if not p_so.is_file():
-        return None
-    try:
-        lib = ctypes.CDLL(str(p_so))
-        fn = lib.launch_dkdv_v3
-        fn.restype = ctypes.c_int
-        fn.argtypes = (
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
-            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
-            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float,
-            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            ctypes.c_void_p,
-        )
-        _DKDV_V3_STATE["lib"] = lib
-        _DKDV_V3_STATE["fn"] = fn
-        print(f"[QSA-HW] Loaded dkdv_v3 (6-warp cp.async, 0B stack) sm_103a CUDA kernel ({p_so}) (pid={os.getpid()})", flush=True)
-    except Exception as exc:
-        print(f"[QSA-HW] Failed to load dkdv_v3 ({exc!r})", flush=True)
+    cuda_dir = Path(__file__).resolve().parent / "cuda"
+    lib = load_kernel_so(
+        cuda_dir / "lib_qsa_dkdv_v3.so",
+        cu_source_path=cuda_dir / "qsa_bwd_dkdv_v3.cu",
+        required_symbols=("launch_dkdv_v3",),
+        tag="QSA-HW",
+    )
+    if lib is None:
         _DKDV_V3_STATE["fn"] = None
+        return None
+    fn = lib.launch_dkdv_v3
+    fn.restype = ctypes.c_int
+    fn.argtypes = (
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+        ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p,
+    )
+    _DKDV_V3_STATE["lib"] = lib
+    _DKDV_V3_STATE["fn"] = fn
     return _DKDV_V3_STATE["fn"]
 
 
 def _load_dkdv_splitq_kernel():
-    if os.environ.get("MILES_QSA_DKDV_SPLIT_Q", "0") != "1":
+    if not is_sm103a() or os.environ.get("MILES_QSA_DKDV_SPLIT_Q", "0") != "1":
         return None
     if _SPLITQ_STATE["loaded"]:
         return _SPLITQ_STATE["fn"]
     _SPLITQ_STATE["loaded"] = True
-    p_so = find_kernel_so(Path(__file__).resolve().parent / "cuda" / "lib_qsa_dkdv_splitq.so")
-    if not p_so.is_file():
+    cuda_dir = Path(__file__).resolve().parent / "cuda"
+    lib = load_kernel_so(
+        cuda_dir / "lib_qsa_dkdv_splitq.so",
+        cu_source_path=cuda_dir / "qsa_bwd_dkdv_splitq.cu",
+        required_symbols=("launch_dkdv_splitq",),
+        tag="QSA-HW",
+    )
+    if lib is None:
         return None
     try:
-        lib = ctypes.CDLL(str(p_so))
         fn = lib.launch_dkdv_splitq
         fn.restype = ctypes.c_int
         fn.argtypes = (
@@ -490,14 +499,20 @@ def _get_splitq_scratch(device: torch.device, num_kv_heads: int, max_partials: i
 
 
 def _hw_supported(q: Tensor, k: Tensor, v: Tensor, index: QSABlockIndex, group: int) -> bool:
+    # P1-08: require 16B pointer alignment for TMA / uint4* accesses
     return (
         q.is_cuda
+        and k.is_cuda
+        and v.is_cuda
         and q.dtype == torch.bfloat16
         and k.dtype == torch.bfloat16
         and v.dtype == torch.bfloat16
         and q.shape[-1] == 256
         and index.ratio == 4
         and group in (6, 12)
+        and (q.data_ptr() & 15) == 0
+        and (k.data_ptr() & 15) == 0
+        and (v.data_ptr() & 15) == 0
         and torch.cuda.get_device_capability(q.device) == (10, 3)
     )
 
@@ -510,12 +525,18 @@ def _forward(q: Tensor, k: Tensor, v: Tensor, index: QSABlockIndex, scale: float
     n_queries, num_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
     group = num_heads // num_kv_heads
+    # P1-08: explicit empty-keys handling so n_queries>0, n_keys==0 never returns uninitialized out/lse
+    if k.shape[0] == 0:
+        out = torch.zeros_like(q)
+        lse = torch.full((n_queries, num_heads), float("-inf"), device=q.device, dtype=torch.float32)
+        return out, lse
     out = torch.empty_like(q)
     lse = torch.empty(n_queries, num_heads, device=q.device, dtype=torch.float32)
     hw = _load_hw_kernels()
     if (
         hw is not None
         and _hw_supported(q, k, v, index, group)
+        and (out.data_ptr() & 15) == 0
         and index.query_tile <= 32
         and index.query_tile * group <= 128
         and (k.stride(1) * 2) % 16 == 0
@@ -616,7 +637,10 @@ def _backward_dq(q, k, v, grad_out, lse, delta, index: QSABlockIndex, scale: flo
     if (
         hw is not None
         and _hw_supported(q, k, v, index, group)
+        and grad_out.is_cuda
         and grad_out.dtype == torch.bfloat16
+        and (grad_out.data_ptr() & 15) == 0
+        and (grad_q.data_ptr() & 15) == 0
         and index.query_tile <= 32
         and index.query_tile * group <= 128
     ):
@@ -688,7 +712,11 @@ def _backward_dq(q, k, v, grad_out, lse, delta, index: QSABlockIndex, scale: flo
         D=head_dim,
         BLOCK_M=_query_rows(index, group),
         RATIO=index.ratio,
-        **_launch(q.device).dq,
+        **(
+            {**_launch(q.device).dq, "NU": min(_launch(q.device).dq.get("NU", 8), 8), "num_stages": 1}
+            if _query_rows(index, group) >= 128
+            else _launch(q.device).dq
+        ),
     )
     return grad_q
 
@@ -704,7 +732,9 @@ def _backward_dkdv(q, k, v, grad_out, lse, delta, index: QSABlockIndex, scale: f
     if (
         hw is not None
         and _hw_supported(q, k, v, index, group)
+        and grad_out.is_cuda
         and grad_out.dtype == torch.bfloat16
+        and (grad_out.data_ptr() & 15) == 0
         and index.key_tile == 16
     ):
         q_c = q if (q.stride(1) == 256 and q.stride(0) == num_heads * 256) else q.contiguous()

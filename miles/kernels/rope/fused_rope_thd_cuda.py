@@ -1,4 +1,3 @@
-from miles.kernels._arch import find_kernel_so, is_sm103a
 """P17B: Full 128-bit uint4 vectorized sm_103a THD RoPE (MILES_ROPE_THD_CUDA=1).
 
 Bit-exact (rel=0.00e+00) replacement for TE fused_apply_rotary_pos_emb_thd on D=256, D_rot=64, bf16, cp=1.
@@ -12,31 +11,38 @@ from pathlib import Path
 
 import torch
 
+from miles.kernels._arch import is_sm103a, load_kernel_so
+
 _LIB = None
-_LOGGED = False
+_LIB_TRIED = False
 _PATCHED = False
-_SO_PATH = find_kernel_so(Path(__file__).resolve().parent / "lib_fused_rope_thd_cuda.so")
+_LOCAL_SO = Path(__file__).resolve().parent / "lib_fused_rope_thd_cuda.so"
+_LOCAL_CU = Path(__file__).resolve().parent / "fused_rope_thd_cuda.cu"
 
 
 def is_enabled() -> bool:
-    return is_sm103a() and (os.environ.get("MILES_ROPE_THD_CUDA", "1") == "1" and _SO_PATH.is_file())
+    return is_sm103a() and os.environ.get("MILES_ROPE_THD_CUDA", "1") == "1" and _get_lib() is not None
 
 
 def _get_lib():
-    global _LIB, _LOGGED
-    if _LIB is None:
-        lib = ctypes.CDLL(str(_SO_PATH))
-        lib.launch_fused_rope_thd_v2.argtypes = (
-            [ctypes.c_void_p] * 4
-            + [ctypes.c_int] * 3
-            + [ctypes.c_int64] * 4
-            + [ctypes.c_int, ctypes.c_void_p]
+    global _LIB, _LIB_TRIED
+    if not _LIB_TRIED:
+        _LIB_TRIED = True
+        lib = load_kernel_so(
+            _LOCAL_SO,
+            cu_source_path=_LOCAL_CU,
+            required_symbols=("launch_fused_rope_thd_v2",),
+            tag="ROPE-THD-CUDA",
         )
-        lib.launch_fused_rope_thd_v2.restype = ctypes.c_int
-        _LIB = lib
-        if not _LOGGED:
-            _LOGGED = True
-            print(f"[ROPE-THD-CUDA] Loaded sm_103a 128-bit THD RoPE kernel ({_SO_PATH}) (pid={os.getpid()})", flush=True)
+        if lib is not None:
+            lib.launch_fused_rope_thd_v2.argtypes = (
+                [ctypes.c_void_p] * 4
+                + [ctypes.c_int] * 3
+                + [ctypes.c_int64] * 4
+                + [ctypes.c_int, ctypes.c_void_p]
+            )
+            lib.launch_fused_rope_thd_v2.restype = ctypes.c_int
+            _LIB = lib
     return _LIB
 
 
@@ -105,17 +111,22 @@ def maybe_install():
             cp_size: int = 1,
             cp_rank: int = 0,
             interleaved: bool = False,
+            **kwargs,
         ) -> torch.Tensor:
             if (
-                cp_size == 1
+                not kwargs
+                and cp_size == 1
                 and not interleaved
+                and _get_lib() is not None
                 and t.is_cuda
                 and t.dtype == torch.bfloat16
                 and t.ndim == 3
                 and t.shape[2] == 256
                 and t.stride(2) == 1
+                and (t.data_ptr() & 15) == 0
                 and cu_seqlens is not None
                 and cu_seqlens.is_cuda
+                and cu_seqlens.numel() >= 2
                 and freqs.is_cuda
                 and freqs.ndim == 4
                 and freqs.shape[1] == 1
@@ -123,7 +134,7 @@ def maybe_install():
                 and freqs.shape[3] == 64
             ):
                 return _apply_fast_rope_thd(t, cu_seqlens, freqs)
-            return orig_fn(t, cu_seqlens, freqs, cp_size=cp_size, cp_rank=cp_rank, interleaved=interleaved)
+            return orig_fn(t, cu_seqlens, freqs, cp_size=cp_size, cp_rank=cp_rank, interleaved=interleaved, **kwargs)
 
         mte.fused_apply_rotary_pos_emb_thd = _fast_fused_apply_rotary_pos_emb_thd
         ru.fused_apply_rotary_pos_emb_thd = _fast_fused_apply_rotary_pos_emb_thd
