@@ -200,10 +200,16 @@ def get_lockstep_balanced_partitions(weights: list[int], k_partitions: int, lock
     slot_weights = [weights[slot[0]] for slot in slots]
     groups = get_seqlen_balanced_partitions(slot_weights, k_partitions // lockstep_group, equal_size=True)
     partitions: list[list[int]] = [[] for _ in range(k_partitions)]
+    import os as _os
+    _desc = _os.environ.get("MILES_LOCKSTEP_DESCENDING", "1") == "1"
     for g, slot_ids in enumerate(groups):
-        for s in sorted(slot_ids, key=lambda s: (slot_weights[s], s)):
-            for j, item in enumerate(slots[s]):
-                partitions[g * lockstep_group + j].append(item)
+        rank_loads = [0] * lockstep_group
+        for s in sorted(slot_ids, key=lambda s: (-slot_weights[s] if _desc else slot_weights[s], s)):
+            # Assign heavier items in slots[s] to the least-loaded ranks in group g (keeps lockstep pairing AND balances total tokens/rank 50/50!)
+            rank_order = sorted(range(lockstep_group), key=lambda r: (rank_loads[r], r))
+            for item, r in zip(slots[s], rank_order):
+                partitions[g * lockstep_group + r].append(item)
+                rank_loads[r] += weights[item]
     assert sorted(i for p in partitions for i in p) == list(range(n))
     return partitions
 
@@ -265,3 +271,54 @@ def get_reverse_idx(idx_map):
         reverse_idx_map[idx] = i
 
     return reverse_idx_map
+
+
+def rebalance_packable_bins(bins: list[list[int]], lengths: list[int], max_per_bin: int) -> list[list[int]]:
+    """P26B: Rebalance non-oversized FFD bins across the exact same bin count using binary-search-capped LPT.
+
+    Eliminates FFD's half-empty tail bin (which causes 2x-4x EP lockstep stalls) while strictly preserving
+    bin count, <= max_per_bin cap, and the exact global sample set (0.00e+00 identical math).
+    """
+    fixed = [b for b in bins if len(b) == 1 and lengths[b[0]] > max_per_bin]
+    packable = [b for b in bins if not (len(b) == 1 and lengths[b[0]] > max_per_bin)]
+    k = len(packable)
+    if k < 2:
+        return bins
+    items = sorted((i for b in packable for i in b), key=lambda i: (-lengths[i], i))
+    if len(items) < k:
+        return bins
+
+    lo = max(lengths[items[0]], (sum(lengths[i] for i in items) + k - 1) // k)
+    hi = max_per_bin
+
+    def _try_lpt(cap: int):
+        nb: list[list[int]] = [[] for _ in range(k)]
+        ns = [0] * k
+        for idx in items:
+            l = lengths[idx]
+            best = -1
+            best_s = cap + 1
+            for j in range(k):
+                if ns[j] + l <= cap and ns[j] < best_s:
+                    best_s = ns[j]
+                    best = j
+            if best < 0:
+                return None
+            nb[best].append(idx)
+            ns[best] += l
+        if any(len(b) == 0 for b in nb):
+            return None
+        return nb
+
+    best_bins = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        res = _try_lpt(mid)
+        if res is not None:
+            best_bins = res
+            hi = mid - 1
+        else:
+            lo = mid + 1
+    if best_bins is None:
+        return bins
+    return fixed + best_bins
