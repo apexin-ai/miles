@@ -470,7 +470,7 @@ def _load_dkdv_splitq_kernel():
             + [ctypes.c_void_p]
         )
         _SPLITQ_STATE["fn"] = fn
-        print(f"[QSA-HW] Loaded deterministic Split-Q dkdv sm_103a CUDA kernel ({p_so}) (pid={os.getpid()})", flush=True)
+        print(f"[QSA-HW] Loaded deterministic Split-Q dkdv sm_103a CUDA kernel (pid={os.getpid()})", flush=True)
     except Exception as exc:
         print(f"[QSA-HW] Failed to load Split-Q dkdv ({exc!r})", flush=True)
         _SPLITQ_STATE["fn"] = None
