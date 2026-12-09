@@ -97,7 +97,8 @@ __device__ __forceinline__ void mbar_expect_tx(uint32_t mbar_smem, uint32_t tx_b
 }
 
 __device__ __forceinline__ void cp_async_mbar_arrive(uint32_t mbar_smem) {
-  asm volatile("cp.async.mbarrier.arrive.shared::cta.b64 [%0];" :: "r"(mbar_smem) : "memory");
+  // Tier-1 synccheck fix: use .noinc so each loader thread performs exactly 1 deferred arrive (no double-arrive race)
+  asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" :: "r"(mbar_smem) : "memory");
 }
 
 __device__ __forceinline__ void tma_3d(
@@ -790,7 +791,6 @@ __global__ void __launch_bounds__(512, 1) qsa_fwd_kernel(
             cp16(dst_K + sw_odd  + t8, K_base + (int64_t)(ok_o ? kid_o : 0) * ks_stride, ok_o);
           }
           cp_async_mbar_arrive(mb_k);
-          mbar_arrive(mb_k);
 
           // V SECOND: blocks j=0..9 (10 cp16s/thr, blocks 10..15 loaded in parallel by warps 13..15!)
           #pragma unroll
@@ -806,7 +806,6 @@ __global__ void __launch_bounds__(512, 1) qsa_fwd_kernel(
             cp16(dst_V + sw_odd  + t8, V_base + (int64_t)(ok_o ? kid_o : 0) * vs_stride, ok_o);
           }
           cp_async_mbar_arrive(mb_v);
-          mbar_arrive(mb_v);
         }
 
         ++g_iter;
@@ -960,7 +959,6 @@ __global__ void __launch_bounds__(512, 1) qsa_fwd_kernel(
             cp16(dst_K + sw_o2, K_base + (int64_t)(o12 ? (k1 + 2) : 0) * ks_stride, o12);
             cp16(dst_K + sw_o3, K_base + (int64_t)(o13 ? (k1 + 3) : 0) * ks_stride, o13);
             cp_async_mbar_arrive(mb_k);
-            mbar_arrive(mb_k);
 
             // V SECOND (8 cp16s) -> mb_v_ready!
             cp16(dst_V + sw_e0, V_base + (int64_t)(o00 ? (k0 + 0) : 0) * vs_stride, o00);
@@ -972,7 +970,6 @@ __global__ void __launch_bounds__(512, 1) qsa_fwd_kernel(
             cp16(dst_V + sw_o2, V_base + (int64_t)(o12 ? (k1 + 2) : 0) * vs_stride, o12);
             cp16(dst_V + sw_o3, V_base + (int64_t)(o13 ? (k1 + 3) : 0) * vs_stride, o13);
             cp_async_mbar_arrive(mb_v);
-            mbar_arrive(mb_v);
           }
 
           ++g_iter;
