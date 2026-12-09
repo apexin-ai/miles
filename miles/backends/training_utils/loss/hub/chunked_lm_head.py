@@ -1,0 +1,409 @@
+"""P20B: Chunked LM-Head + Fused SFT Log-Probs (MILES_CHUNKED_LM_HEAD=1).
+
+Eliminates the 30.3 GiB [T, V/TP] BF16 logits peak on T=262,144 (peak logits <= 3.8 GiB at
+chunk_size=32768) and skips LM-head GEMM (fwd + dgrad + wgrad) on all unscored prompt rows.
+100% mathematically equivalent to ColumnParallelLinear + fused_log_probs_and_entropy, with
+exact Megatron FP32 main_grad accumulation and DDP grad_added_to_main_grad hook support.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch import Tensor
+
+from miles.backends.training_utils.loss.hub.fused_log_probs import (
+    _FusedOptions,
+    _combine_over_tp,
+    _contiguous_or_none,
+    _vocab_range,
+)
+from miles.kernels.softmax import token_log_softmax as kernels
+
+
+def is_enabled() -> bool:
+    return os.environ.get("MILES_CHUNKED_LM_HEAD", "1") == "1"
+
+
+def get_chunk_size() -> int:
+    return max(1024, int(os.environ.get("MILES_CHUNKED_LM_HEAD_CHUNK", "16384")))
+
+
+@dataclass
+class DeferredLMHeadOutput:
+    """Lightweight carrier returned by GPTModel._postprocess when output_processor is set."""
+
+    hidden_states: Tensor  # [T/TP, 1, H] (SP) or [T, 1, H] (non-SP)
+    output_layer: torch.nn.Module
+    output_weight: Tensor | None
+    sequence_parallel: bool
+    tp_group: dist.ProcessGroup | None
+    total_tokens: int
+    vocab_local: int
+
+    @property
+    def device(self) -> torch.device:
+        return self.hidden_states.device
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.hidden_states.dtype
+
+    @property
+    def shape(self) -> torch.Size:
+        return torch.Size([1, self.total_tokens, self.vocab_local])
+
+    def sum(self, dtype=None) -> Tensor:
+        w = self.output_weight if self.output_weight is not None else self.output_layer.weight
+        return self.hidden_states.sum(dtype=dtype) + w.sum(dtype=dtype)
+
+
+_LOGGED = False
+
+
+def capture_hidden_for_chunked_lm_head(
+    *,
+    hidden_states: Tensor,
+    output_layer: torch.nn.Module,
+    output_weight: Tensor | None,
+    labels=None,
+    runtime_gather_output=None,
+    config=None,
+    **kwargs,
+):
+    """GPTModel._postprocess output_processor hook for chunked LM-head + fused SFT loss."""
+    global _LOGGED
+    if not _LOGGED:
+        _LOGGED = True
+        print(
+            f"[CHUNKED-LM-HEAD] Active (chunk_size={get_chunk_size()}, sp={getattr(output_layer, 'sequence_parallel', False)}) (pid={os.getpid()})",
+            flush=True,
+        )
+    weight = output_weight if output_weight is not None else output_layer.weight
+    sp = bool(getattr(output_layer, "sequence_parallel", False))
+    tp_group = getattr(output_layer, "tp_group", None)
+    if tp_group is None:
+        from miles.backends.training_utils.parallel import get_parallel_state
+        tp_group = get_parallel_state().tp.group
+    tp_size = dist.get_world_size(tp_group) if tp_group is not None else 1
+    # hidden_states is [S_local, B=1, H]
+    assert hidden_states.dim() == 3 and hidden_states.size(1) == 1, (
+        f"chunked_lm_head expects thd [S, 1, H], got {tuple(hidden_states.shape)}"
+    )
+    total_tokens = int(hidden_states.size(0)) * (tp_size if sp else 1)
+    vocab_local = int(weight.size(0))
+    return DeferredLMHeadOutput(
+        hidden_states=hidden_states,
+        output_layer=output_layer,
+        output_weight=weight,
+        sequence_parallel=sp,
+        tp_group=tp_group,
+        total_tokens=total_tokens,
+        vocab_local=vocab_local,
+    )
+
+
+class _ChunkedLMHeadFusedLogProbs(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: Tensor,
+        weight: Tensor,
+        bias: Tensor | None,
+        rows: Tensor,
+        targets: Tensor,
+        options: _FusedOptions,
+        sequence_parallel: bool,
+        gradient_accumulation_fusion: bool,
+        chunk_size: int,
+    ):
+        tp_group = options.tp_group
+        tp_size = dist.get_world_size(tp_group) if tp_group is not None else 1
+
+        # 1. Gather hidden states from SP if needed ([T, H] BF16 <= 1.25 GiB at T=262k)
+        h_in = hidden_states.squeeze(1).contiguous()  # [T/TP, H] or [T, H]
+        if sequence_parallel and tp_size > 1:
+            T_full = h_in.size(0) * tp_size
+            h_full = torch.empty((T_full, h_in.size(1)), dtype=h_in.dtype, device=h_in.device)
+            dist.all_gather_into_tensor(h_full, h_in, group=tp_group)
+        else:
+            T_full = h_in.size(0)
+            h_full = h_in
+
+        # 2. Extract only scored response rows ([R, H] <= 1.25 GiB)
+        R = int(rows.numel())
+        if R == 0:
+            empty = torch.empty((0,), dtype=torch.float32, device=h_in.device)
+            ctx.T_full = T_full
+            ctx.R = 0
+            ctx.hidden_shape = hidden_states.shape
+            ctx.sequence_parallel = sequence_parallel
+            ctx.gradient_accumulation_fusion = gradient_accumulation_fusion
+            ctx.has_bias = bias is not None
+            ctx.options = options
+            ctx.chunk_size = chunk_size
+            ctx.main_grad = getattr(weight, "main_grad", None) if gradient_accumulation_fusion else None
+            ctx.save_for_backward(weight)
+            return empty, empty
+
+        # Extract only scored response rows (zero host sync)
+        h_resp = h_full.index_select(0, rows)
+        del h_full
+
+        # 3. Chunked LM-head forward + per-chunk row statistics (peak logits <= 3.8 GiB)
+        lmax_parts = []
+        sexp_parts = []
+        sexl_parts = [] if options.with_entropy else None
+        tlog_parts = []
+
+        # If R <= chunk_size, save logits directly to avoid recompute in backward!
+        saved_logits = None
+        for s in range(0, R, chunk_size):
+            e = min(s + chunk_size, R)
+            h_c = h_resp[s:e]
+            logits_c = F.linear(h_c, weight, bias)  # [chunk, V_local] BF16
+            local_rows = torch.arange(e - s, device=h_c.device, dtype=torch.long)
+            shard = kernels.row_statistics(
+                logits_c,
+                local_rows,
+                targets[s:e],
+                vocab=options.vocab,
+                temperature=options.temperature,
+                with_entropy=options.with_entropy,
+            )
+            lmax_parts.append(shard.logit_max)
+            sexp_parts.append(shard.sum_exp)
+            if options.with_entropy:
+                sexl_parts.append(shard.sum_exp_logit)
+            tlog_parts.append(shard.target_logit)
+            if R <= chunk_size:
+                saved_logits = logits_c
+            else:
+                del logits_c
+
+        full_shard = kernels.ShardStats(
+            logit_max=torch.cat(lmax_parts, dim=0) if len(lmax_parts) > 1 else lmax_parts[0],
+            sum_exp=torch.cat(sexp_parts, dim=0) if len(sexp_parts) > 1 else sexp_parts[0],
+            sum_exp_logit=(
+                (torch.cat(sexl_parts, dim=0) if len(sexl_parts) > 1 else sexl_parts[0])
+                if options.with_entropy
+                else None
+            ),
+            target_logit=torch.cat(tlog_parts, dim=0) if len(tlog_parts) > 1 else tlog_parts[0],
+        )
+        in_shard = (targets >= options.vocab.start) & (targets < options.vocab.start + options.vocab.n_unpadded)
+        stats = _combine_over_tp(full_shard, in_shard, tp_group, options.temperature).as_softmax_stats()
+
+        log_probs = stats.target_logit - stats.log_sum_exp
+        entropy = stats.log_sum_exp - stats.expected_mean_logit if options.with_entropy else log_probs.new_empty(0)
+        if not options.entropy_requires_grad:
+            ctx.mark_non_differentiable(entropy)
+            stats = stats._replace(expected_mean_logit=None)
+
+        ctx.T_full = T_full
+        ctx.R = R
+        ctx.hidden_shape = hidden_states.shape
+        ctx.sequence_parallel = sequence_parallel
+        ctx.gradient_accumulation_fusion = gradient_accumulation_fusion
+        ctx.has_bias = bias is not None
+        ctx.options = options
+        ctx.chunk_size = chunk_size
+        ctx.main_grad = getattr(weight, "main_grad", None) if gradient_accumulation_fusion else None
+        ctx.has_saved_logits = saved_logits is not None
+        to_save = [h_resp, weight, rows, targets, stats.logit_max, stats.log_sum_exp, stats.target_logit]
+        if stats.expected_mean_logit is not None:
+            to_save.append(stats.expected_mean_logit)
+        if bias is not None:
+            to_save.append(bias)
+        if saved_logits is not None:
+            to_save.append(saved_logits)
+        ctx.save_for_backward(*to_save)
+        return log_probs, entropy
+
+    @staticmethod
+    def backward(ctx, grad_log_probs: Tensor, grad_entropy: Tensor):
+        options: _FusedOptions = ctx.options
+        tp_group = options.tp_group
+        tp_size = dist.get_world_size(tp_group) if tp_group is not None else 1
+
+        if ctx.R == 0:
+            (weight,) = ctx.saved_tensors
+            dh = torch.zeros(ctx.hidden_shape, dtype=weight.dtype, device=weight.device)
+            dw = _finalize_dummy_wgrad(weight, ctx.gradient_accumulation_fusion, ctx.main_grad, weight.dtype)
+            db = torch.zeros((weight.size(0),), dtype=weight.dtype, device=weight.device) if ctx.has_bias else None
+            return dh, dw, db, None, None, None, None, None, None
+
+        saved = list(ctx.saved_tensors)
+        h_resp = saved.pop(0)
+        weight = saved.pop(0)
+        rows = saved.pop(0)
+        targets = saved.pop(0)
+        s_lmax = saved.pop(0)
+        s_lse = saved.pop(0)
+        s_tlog = saved.pop(0)
+        s_emean = saved.pop(0) if options.entropy_requires_grad else None
+        bias = saved.pop(0) if ctx.has_bias else None
+        saved_logits = saved.pop(0) if ctx.has_saved_logits else None
+
+        if ctx.gradient_accumulation_fusion and ctx.main_grad is not None:
+            weight.main_grad = ctx.main_grad
+
+        grad_lp = _contiguous_or_none(grad_log_probs)
+        grad_ent = _contiguous_or_none(grad_entropy) if options.entropy_requires_grad else None
+
+        R = ctx.R
+        chunk_size = ctx.chunk_size
+        dh_resp = torch.empty_like(h_resp)
+        dw_accum = None if ctx.gradient_accumulation_fusion else torch.zeros_like(weight)
+        db_accum = torch.zeros((weight.size(0),), dtype=torch.float32, device=weight.device) if ctx.has_bias else None
+
+        wgrad_fn = None
+        if ctx.gradient_accumulation_fusion:
+            import fused_weight_gradient_mlp_cuda
+            if weight.main_grad.dtype == torch.float32:
+                wgrad_fn = fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32
+            elif weight.main_grad.dtype in (torch.float16, torch.bfloat16):
+                wgrad_fn = fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp16
+            else:
+                raise RuntimeError(f"Unsupported main_grad dtype: {weight.main_grad.dtype}")
+
+        for s in range(0, R, chunk_size):
+            e = min(s + chunk_size, R)
+            h_c = h_resp[s:e].contiguous()
+            if saved_logits is not None and s == 0 and e == R:
+                logits_c = saved_logits
+                saved_logits = None
+            else:
+                logits_c = F.linear(h_c, weight, bias)
+            local_rows = torch.arange(e - s, device=h_c.device, dtype=torch.long)
+            chunk_stats = kernels.SoftmaxStats(
+                s_lmax[s:e],
+                s_lse[s:e],
+                s_tlog[s:e],
+                s_emean[s:e] if s_emean is not None else None,
+            )
+            # Write dlogits in-place into logits_c!
+            kernels.write_logits_grad(
+                logits_c,
+                logits_c,
+                rows=local_rows,
+                targets=targets[s:e],
+                stats=chunk_stats,
+                grad_log_probs=grad_lp[s:e] if grad_lp is not None else None,
+                grad_entropy=grad_ent[s:e] if grad_ent is not None else None,
+                vocab=options.vocab,
+                temperature=options.temperature,
+            )
+            # dgrad: [chunk, V_local] @ [V_local, H] -> [chunk, H]
+            torch.matmul(logits_c, weight, out=dh_resp[s:e])
+            # wgrad: accumulate directly into weight.main_grad (FP32) or dw_accum
+            if wgrad_fn is not None:
+                wgrad_fn(h_c, logits_c, weight.main_grad)
+            else:
+                dw_accum.addmm_(logits_c.t(), h_c)
+            if db_accum is not None:
+                db_accum.add_(logits_c.sum(dim=0, dtype=torch.float32))
+            del logits_c
+
+        # Free h_resp before allocating dh_full to minimize peak HBM
+        H_dim = h_resp.size(1)
+        h_dtype = h_resp.dtype
+        h_device = h_resp.device
+        del h_resp
+
+        # Scatter dh_resp back into [T_full, H]
+        dh_full = torch.zeros((ctx.T_full, H_dim), dtype=h_dtype, device=h_device)
+        dh_full.index_copy_(0, rows, dh_resp)
+        del dh_resp
+
+        # TP communication on dhidden
+        if ctx.sequence_parallel and tp_size > 1:
+            sub_dh = torch.empty(
+                (ctx.T_full // tp_size, H_dim),
+                dtype=h_dtype,
+                device=h_device,
+            )
+            dist.reduce_scatter_tensor(sub_dh, dh_full, group=tp_group)
+            del dh_full
+            dh_out = sub_dh.unsqueeze(1)
+        else:
+            if tp_size > 1:
+                dist.all_reduce(dh_full, group=tp_group)
+            dh_out = dh_full.unsqueeze(1)
+
+        if ctx.gradient_accumulation_fusion:
+            dw_out = _finalize_dummy_wgrad(weight, True, ctx.main_grad, h_dtype)
+        else:
+            dw_out = dw_accum
+        db_out = db_accum.to(weight.dtype) if db_accum is not None else None
+
+        return dh_out, dw_out, db_out, None, None, None, None, None, None
+
+
+def _finalize_dummy_wgrad(weight: Tensor, grad_accum_fusion: bool, main_grad, dtype: torch.dtype):
+    if not grad_accum_fusion:
+        return torch.zeros_like(weight)
+    if hasattr(weight, "grad_added_to_main_grad"):
+        try:
+            from megatron.core.extensions.transformer_engine import get_dummy_wgrad
+            zero = getattr(weight, "zero_out_wgrad", False)
+            grad_weight = get_dummy_wgrad(list(weight.main_grad.shape), dtype, zero=zero)
+        except Exception:
+            if getattr(weight, "zero_out_wgrad", False):
+                grad_weight = torch.zeros(weight.main_grad.shape, dtype=dtype, device=weight.device)
+            else:
+                grad_weight = torch.empty(weight.main_grad.shape, dtype=dtype, device=weight.device)
+        weight.grad_added_to_main_grad = True
+        return grad_weight
+    return None
+
+
+def chunked_lm_head_fused_log_probs(
+    deferred: DeferredLMHeadOutput,
+    rows: Tensor,
+    targets: Tensor,
+    *,
+    tp_group: dist.ProcessGroup | None,
+    vocab_size: int | None = None,
+    temperature: float = 1.0,
+    with_entropy: bool = False,
+    entropy_requires_grad: bool = True,
+) -> tuple[Tensor, Tensor | None]:
+    weight = deferred.output_weight if deferred.output_weight is not None else deferred.output_layer.weight
+    bias = getattr(deferred.output_layer, "bias", None)
+    if getattr(deferred.output_layer, "skip_bias_add", False):
+        bias = None
+    grad_accum_fusion = bool(getattr(deferred.output_layer, "gradient_accumulation_fusion", False)) and hasattr(
+        weight, "main_grad"
+    )
+    # Build dummy [1, V_local] view metadata for _vocab_range
+    start = dist.get_rank(tp_group) * deferred.vocab_local if tp_group is not None else 0
+    n_unpadded = (
+        deferred.vocab_local
+        if vocab_size is None
+        else min(max(vocab_size - start, 0), deferred.vocab_local)
+    )
+    options = _FusedOptions(
+        tp_group=tp_group,
+        vocab=kernels.VocabRange(start, n_unpadded),
+        temperature=float(temperature) if temperature > 0 else 1.0,
+        with_entropy=with_entropy,
+        entropy_requires_grad=with_entropy and entropy_requires_grad,
+        inplace_backward=True,
+    )
+    log_probs, entropy = _ChunkedLMHeadFusedLogProbs.apply(
+        deferred.hidden_states,
+        weight,
+        bias,
+        rows.long(),
+        targets.long(),
+        options,
+        deferred.sequence_parallel,
+        grad_accum_fusion,
+        get_chunk_size(),
+    )
+    return log_probs, (entropy if with_entropy else None)
