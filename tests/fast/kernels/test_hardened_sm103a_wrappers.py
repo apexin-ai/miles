@@ -206,7 +206,7 @@ def test_p1_05_qsa_indexer_trailing_pad_no_oob_and_no_pollution():
     layout_padded = PackedBlockLayout(cu, pos_padded, compress_ratio=4)
 
     k_clean = torch.randn(8, 16, dtype=torch.float32)
-    k_padded = torch.cat([k_clean, torch.full((5, 16), 1e6, dtype=torch.float32)], dim=0)
+    k_padded = torch.cat([k_clean, torch.full((3, 16), 1e6, dtype=torch.float32), torch.full((2, 16), float("nan"), dtype=torch.float32)], dim=0)
 
     out_clean = compress_keys_by_mean_packed(k_clean, layout_clean)
     out_padded = compress_keys_by_mean_packed(k_padded, layout_padded)
@@ -331,3 +331,88 @@ def test_p1_10_high_risk_opt_ins_default_off():
     ]
     for rel, needle in checks:
         assert needle in (root / rel).read_text(encoding="utf-8"), f"Missing default-OFF {needle} in {rel}"
+
+
+def test_p0_r2_01_p1_r2_03_model_unwrap_import_and_chunked_lm_head_guards():
+    import ast
+
+    root = Path(_arch.__file__).resolve().parents[2]
+    src = (root / "miles/backends/megatron_utils/model.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    imported_names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                imported_names.add(alias.asname or alias.name)
+    assert "unwrap_model" in imported_names, "unwrap_model must be imported in model.py (P0-R2-01)"
+    assert 'batch.get("loss_fn") is None' in src
+    assert 'not getattr(dumper_phase_util, "enabled", False)' in src
+    assert '"forward" not in _out_layer.__dict__' in src
+    # Verify unwrap_model is only called inside the chunked_lm_head guard, not unconditionally before it
+    idx_if = src.index("and batch.get(\"loss_fn\") is None")
+    idx_unwrap = src.index("_unwrapped_m = unwrap_model(model)")
+    assert idx_unwrap > idx_if
+
+
+def test_p1_r2_01_moe_router_fast_topk_fallback_no_recursion(monkeypatch):
+    from miles.kernels.moe_router import moe_router_fast as mrf
+
+    # Simulate patched torch.topk with active TLS depth and CUDA topk returning None (fallback path)
+    called_recursive = []
+
+    def _trapping_topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
+        if getattr(mrf._TLS_TOPK, "depth", 0) > 0:
+            called_recursive.append(1)
+            return mrf._FastTopK512Function.apply(input, k)
+        return mrf._ORIG_TORCH_TOPK(input, k, dim=dim, largest=largest, sorted=sorted, out=out)
+
+    monkeypatch.setattr(torch, "topk", _trapping_topk)
+    monkeypatch.setattr(mrf, "_cuda_topk512_fwd", lambda scores, k: None)
+    scores = torch.randn(4, 16, dtype=torch.float32, requires_grad=True)
+    mrf._TLS_TOPK.depth = 1
+    try:
+        vals, idx = mrf._FastTopK512Function.apply(scores, 4)
+    finally:
+        mrf._TLS_TOPK.depth = 0
+    assert called_recursive == [], "_FastTopK512Function fallback must call _ORIG_TORCH_TOPK, not torch.topk"
+    ref_vals, ref_idx = mrf._ORIG_TORCH_TOPK(scores.detach(), k=4, dim=1)
+    assert torch.equal(vals, ref_vals)
+    assert torch.equal(idx, ref_idx)
+
+
+def test_p1_r2_02_moe_router_fast_hilo_inf_no_nan():
+    from miles.kernels.moe_router import moe_router_fast as mrf
+
+    go = torch.tensor([[float("inf"), float("-inf"), 1.2345678, -0.12345678]], dtype=torch.float32)
+    g_hi, g_lo = mrf._split_fp32_to_bf16_hilo(go)
+    assert not torch.isnan(g_lo).any(), f"Inf - Inf produced NaN in g_lo: {g_lo}"
+    assert g_lo[0, 0].item() == 0.0 and g_lo[0, 1].item() == 0.0
+    assert torch.allclose(g_hi[0, 2:].float() + g_lo[0, 2:].float(), go[0, 2:], atol=1e-4)
+
+
+def test_p1_r2_04_qsa_host_offload_idempotent_release_and_gc_cleanup():
+    import gc
+    from miles.kernels import qsa_host_offload as qho
+
+    slab = qho._PinnedBumpSlab(max_bytes=0, prealloc=False)
+    r1 = qho._StorageRecord(torch.empty(0), 16, torch.device("cpu"), None, slab=slab)
+    r2 = qho._StorageRecord(torch.empty(0), 16, torch.device("cpu"), None, slab=slab)
+    slab.active_records = 2
+    # Repeated release() (e.g., retain_graph=True) must decrement active_records at most once
+    r1.release()
+    r1.release()
+    assert slab.active_records == 1
+    assert slab.reset() is False
+    # Dropping un-released record r2 triggers __del__ -> release() so active_records never permanently leaks
+    del r2
+    gc.collect()
+    assert slab.active_records == 0
+    assert slab.reset() is True
+
+
+def test_p1_r2_05_build_script_mv_nT_and_inplace_manifest():
+    root = Path(_arch.__file__).resolve().parents[2]
+    sh = (root / "miles/kernels/build_sm103a_kernels.sh").read_text(encoding="utf-8")
+    assert 'mv -nT "${STAGE_DIR}" "${FINAL_DIR}"' in sh
+    assert 'Failed to atomically publish ${FINAL_DIR}' in sh
+    assert 'PYM_INPLACE' in sh

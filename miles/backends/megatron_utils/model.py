@@ -21,7 +21,7 @@ from megatron.core.optimizer.muon import get_megatron_muon_optimizer
 from megatron.core.optimizer.optimizer import MegatronOptimizer
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.core.pipeline_parallel import get_forward_backward_func
-from megatron.core.utils import get_model_config
+from megatron.core.utils import get_model_config, unwrap_model
 from megatron.training.training import get_model
 
 from miles.backends.megatron_utils import ddp_trace, f8_guard, grad_ready_check, ple_provenance
@@ -758,20 +758,10 @@ def run_forward_backward_pass(
                 or getattr(args.backend, "multi_lora", False)
                 or getattr(args, "enable_multi_lora", False)
             )
-            _unwrapped_m = unwrap_model(model)
-            _out_layer = getattr(_unwrapped_m, "output_layer", None)
-            _is_std_gpt_output = (
-                _out_layer is not None
-                and type(_out_layer).__name__ == "ColumnParallelLinear"
-                and not getattr(_out_layer, "_forward_hooks", None)
-                and hasattr(_unwrapped_m, "_postprocess")
-                and "GPTModel" in [c.__name__ for c in type(_unwrapped_m).__mro__]
-                and not getattr(model, "lora_attached", False)
-            )
             if (
                 not forward_only
-                and _is_std_gpt_output
                 and args.loss_type == "sft_loss"
+                and batch.get("loss_fn") is None
                 and getattr(args, "loss_fn", None) is None
                 and args.log_probs_backend == "fused"
                 and not args.enable_mtp_training
@@ -782,18 +772,31 @@ def run_forward_backward_pass(
                 and getattr(args.backend, "context_parallel_size", 1) == 1
                 and not _lora_on
                 and not _multi_lora_on
+                and not getattr(dumper_phase_util, "enabled", False)
                 and not getattr(args, "dump_dir", None)
                 and not getattr(args.backend, "fp8", None)
                 and not getattr(args.backend, "fp4", None)
                 and not getattr(args.backend, "use_mup", False)
                 and not getattr(args.backend, "use_megatron_fsdp", False)
             ):
-                from miles.backends.training_utils.loss.hub.chunked_lm_head import (
-                    capture_hidden_for_chunked_lm_head,
-                    is_enabled as _chunked_lm_head_enabled,
+                _unwrapped_m = unwrap_model(model)
+                _out_layer = getattr(_unwrapped_m, "output_layer", None)
+                _is_std_gpt_output = (
+                    _out_layer is not None
+                    and type(_out_layer).__name__ == "ColumnParallelLinear"
+                    and "forward" not in _out_layer.__dict__
+                    and not getattr(_out_layer, "_forward_hooks", None)
+                    and hasattr(_unwrapped_m, "_postprocess")
+                    and "GPTModel" in [c.__name__ for c in type(_unwrapped_m).__mro__]
+                    and not getattr(model, "lora_attached", False)
                 )
-                if _chunked_lm_head_enabled():
-                    forward_kwargs["output_processor"] = capture_hidden_for_chunked_lm_head
+                if _is_std_gpt_output:
+                    from miles.backends.training_utils.loss.hub.chunked_lm_head import (
+                        capture_hidden_for_chunked_lm_head,
+                        is_enabled as _chunked_lm_head_enabled,
+                    )
+                    if _chunked_lm_head_enabled():
+                        forward_kwargs["output_processor"] = capture_hidden_for_chunked_lm_head
 
             output_tensor = model(
                 **forward_kwargs, fp32_output=args.loss_type not in ("policy_loss", "sft_loss", "score_centering")

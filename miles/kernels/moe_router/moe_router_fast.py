@@ -62,7 +62,7 @@ def _split_fp32_to_bf16_hilo(go_2d: torch.Tensor):
         if rc == 0:
             return g_hi, g_lo
     g_hi = go_2d.bfloat16()
-    g_lo = (go_2d - g_hi.float()).bfloat16()
+    g_lo = torch.where(torch.isfinite(g_hi), go_2d - g_hi.float(), 0.0).bfloat16()
     return g_hi, g_lo
 
 
@@ -118,7 +118,7 @@ class _FastTopK512Function(torch.autograd.Function):
     def forward(ctx, scores: torch.Tensor, k: int):
         res = _cuda_topk512_fwd(scores, k)
         if res is None:
-            vals, idx = torch.topk(scores, k=k, dim=1)
+            vals, idx = _ORIG_TORCH_TOPK(scores, k=k, dim=1)
         else:
             vals, idx = res
         ctx.save_for_backward(idx)
@@ -208,6 +208,7 @@ class _FastRouterGatingLinearFunction(torch.autograd.Function):
         return grad_input.reshape(*inp_shape), grad_weight, grad_bias, None, None
 
 
+_ORIG_TORCH_TOPK = torch.topk
 _TLS_TOPK = threading.local()
 
 
@@ -229,9 +230,10 @@ def maybe_install_moe_router_fast():
         if hasattr(router_mod, "router_gating_linear"):
             router_mod.router_gating_linear = _fast_router_gating_linear
 
-        # P3B: Thread-safe persistent topk dispatcher scoped via threading.local() (P1-09)
+        # P3B: Thread-safe persistent topk dispatcher scoped via threading.local() (P1-09, P1-R2-01)
+        global _ORIG_TORCH_TOPK
         orig_topk_routing = mu.topk_routing_with_score_function
-        orig_torch_topk = torch.topk
+        orig_torch_topk = _ORIG_TORCH_TOPK
 
         def _tls_scoped_topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
             if (

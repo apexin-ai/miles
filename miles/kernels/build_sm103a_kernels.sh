@@ -135,12 +135,77 @@ for p in stage.iterdir():
 PYM
 
   chmod 0555 "${STAGE_DIR}"
-  if mv -n "${STAGE_DIR}" "${FINAL_DIR}" 2>/dev/null && [[ -d "${FINAL_DIR}" && ! -d "${STAGE_DIR}" ]]; then
+  if mv -nT "${STAGE_DIR}" "${FINAL_DIR}" 2>/dev/null && [[ -d "${FINAL_DIR}" && -f "${FINAL_DIR}/MANIFEST.json" && ! -d "${STAGE_DIR}" ]]; then
     echo "[BUILD] Atomically published immutable sm_103a kernels to: ${FINAL_DIR}"
   else
-    chmod 0755 "${STAGE_DIR}" && rm -rf "${STAGE_DIR}"
-    echo "[BUILD] Target ${FINAL_DIR} already published concurrently; cleaned stage dir."
+    chmod 0755 "${STAGE_DIR}" 2>/dev/null || true
+    rm -rf "${STAGE_DIR}"
+    if [[ -d "${FINAL_DIR}" && -f "${FINAL_DIR}/MANIFEST.json" ]]; then
+      echo "[BUILD] Target ${FINAL_DIR} already published concurrently; cleaned stage dir."
+    else
+      echo "[BUILD] ERROR: Failed to atomically publish ${FINAL_DIR} (missing MANIFEST.json)" >&2
+      exit 1
+    fi
   fi
 else
-  echo "[BUILD] All 19 sm_103a CUDA kernels built in-place!"
+  "${PYTHON}" - "${SCRIPT_DIR}" "${CU_TREE_SHA256}" "${SRC_COMMIT}" "${NVCC_VER}" "${CUDA_MAJOR}" << 'PYM_INPLACE'
+import hashlib, json, os, sys
+from collections import defaultdict
+from pathlib import Path
+
+script_dir = Path(sys.argv[1])
+tree_sha = sys.argv[2]
+commit = sys.argv[3]
+nvcc_ver = sys.argv[4]
+cuda_major = sys.argv[5]
+
+sys.path.insert(0, str(script_dir.parent.parent))
+from miles.kernels._arch import KERNEL_CU_SOURCES
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+by_dir = defaultdict(dict)
+sums_by_dir = defaultdict(list)
+for so_name, rel_cu in sorted(KERNEL_CU_SOURCES.items()):
+    cu_path = script_dir / rel_cu
+    so_path = cu_path.parent / so_name
+    if not so_path.is_file():
+        raise SystemExit(f"Missing built in-place kernel: {so_path}")
+    so_sha = sha256_file(so_path)
+    cu_sha = sha256_file(cu_path)
+    by_dir[so_path.parent][so_name] = {
+        "cu_relpath": rel_cu,
+        "cu_sha256": cu_sha,
+        "so_sha256": so_sha,
+        "size_bytes": so_path.stat().st_size,
+    }
+    sums_by_dir[so_path.parent].append(f"{so_sha}  {so_name}")
+
+for d, kernels in by_dir.items():
+    manifest = {
+        "schema_version": 1,
+        "arch": "sm_103a",
+        "cuda_version": nvcc_ver,
+        "cuda_major": int(cuda_major) if cuda_major.isdigit() else None,
+        "source_commit": commit,
+        "cu_tree_sha256": tree_sha,
+        "cu_tree_sha16": tree_sha[:16],
+        "kernels": kernels,
+    }
+    m_tmp = d / f"MANIFEST.json.tmp.{os.getpid()}"
+    m_tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "
+", encoding="utf-8")
+    os.replace(m_tmp, d / "MANIFEST.json")
+    s_tmp = d / f"SHA256SUMS.tmp.{os.getpid()}"
+    s_tmp.write_text("
+".join(sums_by_dir[d]) + "
+", encoding="utf-8")
+    os.replace(s_tmp, d / "SHA256SUMS")
+PYM_INPLACE
+  echo "[BUILD] All 19 sm_103a CUDA kernels built in-place with per-directory MANIFEST.json!"
 fi

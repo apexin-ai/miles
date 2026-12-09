@@ -253,9 +253,10 @@ def compress_keys_by_mean_packed(token_k: Tensor, layout: PackedBlockLayout) -> 
     if layout.num_blocks == 0:
         return torch.empty(0, dim, dtype=token_k.dtype, device=token_k.device)
     # P1-05: exclude trailing pad tokens (idx >= cu[-1]) from last document block mean
-    valid = layout.valid_token_mask.to(device=token_k.device, dtype=acc).unsqueeze(-1)
+    valid_bool = layout.valid_token_mask.to(device=token_k.device).unsqueeze(-1)
+    valid = valid_bool.to(dtype=acc)
     summed = torch.zeros(layout.num_blocks, dim, dtype=acc, device=token_k.device)
-    summed.index_add_(0, layout.token_block, token_k.to(acc) * valid)
+    summed.index_add_(0, layout.token_block, torch.where(valid_bool, token_k.to(acc), 0.0))
     counts = torch.zeros(layout.num_blocks, 1, dtype=acc, device=token_k.device)
     counts.index_add_(0, layout.token_block, valid)
     return (summed / counts.clamp_min(1)).to(token_k.dtype)

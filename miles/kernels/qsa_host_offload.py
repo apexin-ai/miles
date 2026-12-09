@@ -119,15 +119,38 @@ def reset_microbatch_slab() -> bool:
 
 
 class _StorageRecord:
-    __slots__ = ("cpu_view", "snbytes", "device", "d2h_evt", "gpu_u8", "refcount")
+    __slots__ = ("cpu_view", "snbytes", "device", "d2h_evt", "gpu_u8", "refcount", "released", "_slab")
 
-    def __init__(self, cpu_view: torch.Tensor, snbytes: int, device: torch.device, d2h_evt: torch.cuda.Event):
+    def __init__(
+        self,
+        cpu_view: torch.Tensor,
+        snbytes: int,
+        device: torch.device,
+        d2h_evt: torch.cuda.Event,
+        slab: Optional[_PinnedBumpSlab] = None,
+    ):
         self.cpu_view = cpu_view
         self.snbytes = snbytes
         self.device = device
         self.d2h_evt = d2h_evt
         self.gpu_u8: Optional[torch.Tensor] = None
         self.refcount: int = 1
+        self.released: bool = False
+        self._slab: Optional[_PinnedBumpSlab] = slab
+
+    def release(self) -> None:
+        """Idempotently release this record from its owning slab (P1-R2-04)."""
+        if not self.released:
+            self.released = True
+            self.gpu_u8 = None
+            slab = self._slab
+            self._slab = None
+            if slab is not None:
+                slab.active_records = max(0, slab.active_records - 1)
+
+    def __del__(self) -> None:
+        # Ensure abandoned/un-unpacked records (e.g. forward exception or dropped graph) never permanently leak active_records.
+        self.release()
 
 
 class _ViewHandle:
@@ -268,7 +291,7 @@ def offload_attention_context(
         if os.environ.get("MILES_QSA_HOST_OFFLOAD_SYNC_D2H", "1") == "1":
             cur_s_pack.wait_event(done_evt)
 
-        rec = _StorageRecord(cpu_view, snbytes, t.device, done_evt)
+        rec = _StorageRecord(cpu_view, snbytes, t.device, done_evt, slab=slab)
         slab.active_records += 1
         seen_storages[key] = rec
         keep_storages.append(st)
@@ -299,14 +322,17 @@ def offload_attention_context(
         )
         out.record_stream(cur_s)
         rec.refcount -= 1
-        if rec.refcount <= 0:
-            rec.gpu_u8 = None
-            slab.active_records = max(0, slab.active_records - 1)
+        if rec.refcount == 0:
+            rec.release()
         return out
 
     try:
         with torch.autograd.graph.saved_tensors_hooks(pack_hook, unpack_hook):
             yield state
+    except BaseException:
+        for _rec in state.records:
+            _rec.release()
+        raise
     finally:
         # Immediately drop strong refs so GPU storages free as soon as d2h_stream finishes (~150 ms)
         keep_storages.clear()
