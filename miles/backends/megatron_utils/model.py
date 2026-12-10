@@ -1113,17 +1113,36 @@ def run_forward_backward_pass(
             cuda_graph_warmup_steps=int(getattr(args.backend, 'cuda_graph_warmup_steps', 3) or 3),
             use_single_mempool=bool(getattr(args.backend, 'cuda_graph_use_single_mempool', False)),
         )
-    with torch.no_grad() if forward_only else nullcontext():
-        return forward_backward_func(
-            forward_step_func=forward_step,
-            data_iterator=data_iterator,
-            model=model,
-            num_microbatches=num_microbatches,
-            seq_length=args.backend.seq_length,
-            micro_batch_size=args.backend.micro_batch_size,
-            decoder_seq_length=args.backend.decoder_seq_length,
-            forward_only=forward_only,
-        )
+    _ar_mod = None
+    if not forward_only:
+        try:
+            from miles.kernels import adaptive_recompute as _ar_mod
+        except ImportError:
+            _ar_mod = None
+        if _ar_mod is not None and _ar_mod.is_enabled():
+            _ar_mod.prepare_step_schedule(
+                data_iterator=data_iterator,
+                num_microbatches=num_microbatches,
+                model=model,
+                args=args,
+            )
+        else:
+            _ar_mod = None
+    try:
+        with torch.no_grad() if forward_only else nullcontext():
+            return forward_backward_func(
+                forward_step_func=forward_step,
+                data_iterator=data_iterator,
+                model=model,
+                num_microbatches=num_microbatches,
+                seq_length=args.backend.seq_length,
+                micro_batch_size=args.backend.micro_batch_size,
+                decoder_seq_length=args.backend.decoder_seq_length,
+                forward_only=forward_only,
+            )
+    finally:
+        if _ar_mod is not None:
+            _ar_mod.clear_step_schedule()
 
 
 def train_one_step(

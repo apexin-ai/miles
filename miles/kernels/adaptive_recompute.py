@@ -20,9 +20,16 @@ import torch.distributed as dist
 
 _PATCHED = False
 _LOGGED = False
-# P0-06: sync across DP as well as EP/TP/CP so every DP rank chooses an identical recompute
-# tier (preserves F8 --overlap-grad-reduce & vision_grad_sync isomorphic backward graph).
-_GROUP_ORDER = ("ep", "tp", "cp", "dp")
+_STEP_CTX = None
+# T2-PERF-01: Dual-path sync:
+# - Path A (NO-F8, overlap_grad_reduce=False): intra-node _GROUP_ORDER_LOCAL = ("ep", "tp", "cp")
+#   eliminates per-microbatch cross-DP lockstep bubbles & preserves real-time HBM sensing.
+# - Path B (F8, overlap_grad_reduce=True): single step-start vectorized DP all_reduce(MAX)
+#   (with M_min == M_max fail-closed check) preserves P0-06 isomorphic backward graphs with 0 per-mb DP barriers.
+# - Standalone callers outside prepare_step_schedule() remain fail-closed (_GROUP_ORDER = _GROUP_ORDER_DP).
+_GROUP_ORDER_LOCAL = ("ep", "tp", "cp")
+_GROUP_ORDER_DP = ("ep", "tp", "cp", "dp")
+_GROUP_ORDER = _GROUP_ORDER_DP
 _GROUP_GETTERS = {
     "ep": "get_expert_model_parallel_group",
     "tp": "get_tensor_model_parallel_group",
@@ -35,9 +42,38 @@ def is_enabled() -> bool:
     return os.environ.get("MILES_ADAPTIVE_RECOMPUTE", "1") == "1"
 
 
-def _compute_group_max_tokens_and_used_mib(hidden_states: torch.Tensor, cfg) -> Tuple[int, float, float]:
+def clear_step_schedule() -> None:
+    global _STEP_CTX
+    _STEP_CTX = None
+
+
+def _all_reduce_max_groups(x: torch.Tensor, group_order: Tuple[str, ...]) -> None:
+    if not dist.is_initialized():
+        return
     from megatron.core import parallel_state as ps
 
+    for name in group_order:
+        g = getattr(ps, _GROUP_GETTERS[name])()
+        if g is not None and dist.get_world_size(g) > 1:
+            dist.all_reduce(x, op=dist.ReduceOp.MAX, group=g)
+
+
+def _measure_true_used_mib_and_total_gib(dev: torch.device) -> Tuple[int, float]:
+    if dev.type != "cuda":
+        return 0, 0.0
+    # True physical HBM occupied excluding PyTorch reusable free pool:
+    # true_used = memory_allocated + non_pytorch_driver_used
+    alloc_b = torch.cuda.memory_allocated(dev)
+    res_b = torch.cuda.memory_reserved(dev)
+    free_b, total_b = torch.cuda.mem_get_info(dev)
+    non_torch_b = max(0, (total_b - free_b) - res_b)
+    true_used_mib = int((alloc_b + non_torch_b + (1 << 20) - 1) >> 20)
+    return true_used_mib, float(total_b) / float(1 << 30)
+
+
+def _compute_group_max_tokens_and_used_mib(
+    hidden_states: torch.Tensor, cfg, group_order: Tuple[str, ...] = _GROUP_ORDER
+) -> Tuple[int, float, float]:
     dev = hidden_states.device
     cp_size = int(getattr(cfg, "context_parallel_size", 1) or 1)
     n = (
@@ -46,19 +82,170 @@ def _compute_group_max_tokens_and_used_mib(hidden_states: torch.Tensor, cfg) -> 
         * (cfg.tensor_model_parallel_size if cfg.sequence_parallel else 1)
         * cp_size
     )
-    # True physical HBM occupied excluding PyTorch reusable free pool:
-    # true_used = memory_allocated + non_pytorch_driver_used
-    alloc_b = torch.cuda.memory_allocated(dev)
-    res_b = torch.cuda.memory_reserved(dev)
-    free_b, total_b = torch.cuda.mem_get_info(dev)
-    non_torch_b = max(0, (total_b - free_b) - res_b)
-    true_used_mib = int((alloc_b + non_torch_b + (1 << 20) - 1) >> 20)
+    true_used_mib, total_gib = _measure_true_used_mib_and_total_gib(dev)
     x = torch.tensor([n, true_used_mib], dtype=torch.int64, device=dev)
-    for name in _GROUP_ORDER:
-        g = getattr(ps, _GROUP_GETTERS[name])()
-        if dist.get_world_size(g) > 1:
-            dist.all_reduce(x, op=dist.ReduceOp.MAX, group=g)
-    return int(x[0].item()), float(x[1].item()) / 1024.0, float(total_b) / float(1 << 30)
+    _all_reduce_max_groups(x, group_order)
+    return int(x[0].item()), float(x[1].item()) / 1024.0, total_gib
+
+
+def _extract_local_mb_tokens(data_iterator, num_microbatches: int, model, args):
+    """Pure local extraction of padded per-microbatch token counts (never calls collectives)."""
+    try:
+        m_count = int(num_microbatches)
+        if m_count <= 0 or os.environ.get("Q38_CG_STATIC") == "1":
+            return None, 1
+        qkv_format = getattr(args, "qkv_format", "thd") if args is not None else "thd"
+        if qkv_format != "thd":
+            return None, 1
+        if isinstance(data_iterator, (list, tuple)):
+            if len(data_iterator) != 1:
+                return None, 1
+            di = data_iterator[0]
+        else:
+            di = data_iterator
+        if di is None:
+            return None, 1
+        rollout_data = getattr(di, "rollout_data", None)
+        if not isinstance(rollout_data, dict):
+            return None, 1
+        tokens_list = rollout_data.get("tokens")
+        if not isinstance(tokens_list, (list, tuple)):
+            return None, 1
+
+        model_list = model if isinstance(model, (list, tuple)) else ([model] if model is not None else [])
+        cfg = None
+        for m in model_list:
+            cfg = getattr(m, "config", None) or getattr(getattr(m, "module", None), "config", None)
+            if cfg is not None:
+                break
+        pp_size = int(getattr(cfg, "pipeline_model_parallel_size", 1) or 1)
+        vpp_size = int(getattr(cfg, "virtual_pipeline_model_parallel_size", None) or 1)
+        if pp_size > 1 or vpp_size > 1:
+            return None, 1
+
+        tp_size = int(getattr(cfg, "tensor_model_parallel_size", 1) or 1)
+        cp_size = int(getattr(cfg, "context_parallel_size", 1) or 1)
+        pad_mult = int(getattr(args, "data_pad_size_multiplier", 128) or 128) if args is not None else 128
+        pad_size = tp_size * pad_mult
+        allgather_cp = bool(getattr(args, "allgather_cp", False)) if args is not None else False
+
+        mb_indices = getattr(di, "micro_batch_indices", None)
+        mbs = getattr(di, "micro_batch_size", None)
+        offset = int(getattr(di, "offset", 0))
+        if mb_indices is None and (mbs is None or int(mbs) <= 0):
+            return None, 1
+
+        lens = []
+        for mb in range(m_count):
+            if mb_indices is not None:
+                if offset + mb >= len(mb_indices):
+                    return None, 1
+                idxs = mb_indices[offset + mb]
+            else:
+                step = int(mbs)
+                start = offset + mb * step
+                if start + step > len(tokens_list):
+                    return None, 1
+                idxs = range(start, start + step)
+
+            sample_lens = []
+            for idx in idxs:
+                t = tokens_list[idx]
+                sample_lens.append(int(t.size(0)) if isinstance(t, torch.Tensor) else len(t))
+
+            if allgather_cp:
+                raw_sum = sum(sample_lens)
+                global_pad = cp_size * pad_size
+                mb_tok = ((raw_sum + global_pad - 1) // global_pad) * global_pad if raw_sum > 0 else 0
+            else:
+                if cp_size > 1:
+                    cp_unit = 2 * cp_size
+                    local_sum = sum((((sl + cp_unit - 1) // cp_unit) * cp_unit) // cp_size for sl in sample_lens)
+                else:
+                    local_sum = sum(sample_lens)
+                local_pad = ((local_sum + pad_size - 1) // pad_size) * pad_size if local_sum > 0 else 0
+                mb_tok = local_pad * cp_size
+            lens.append(int(mb_tok))
+        return lens, 0
+    except Exception:
+        return None, 1
+
+
+def prepare_step_schedule(
+    data_iterator,
+    num_microbatches: int,
+    model,
+    args=None,
+    *,
+    overlap_grad_reduce: bool | None = None,
+):
+    """Prepare per-step adaptive recompute sync context before forward_backward_func."""
+    global _STEP_CTX
+    _STEP_CTX = None
+    if not is_enabled():
+        return {"mode": "disabled"}
+
+    env_sync = os.environ.get("MILES_ADAPTIVE_RECOMPUTE_SYNC_DP", "auto").strip().lower()
+    if env_sync == "0":
+        sync_dp = False
+    elif env_sync == "1":
+        sync_dp = True
+    elif env_sync not in ("", "auto"):
+        # Fail-closed on unrecognized env value
+        sync_dp = True
+    elif overlap_grad_reduce is not None:
+        sync_dp = bool(overlap_grad_reduce)
+    else:
+        model_list = model if isinstance(model, (list, tuple)) else ([model] if model is not None else [])
+        has_ddp_cfg = any(getattr(m, "ddp_config", None) is not None for m in model_list)
+        if has_ddp_cfg:
+            sync_dp = any(
+                bool(getattr(getattr(m, "ddp_config", None), "overlap_grad_reduce", False))
+                for m in model_list
+            )
+        else:
+            sync_dp = bool(getattr(getattr(args, "backend", None), "overlap_grad_reduce", False))
+
+    if not sync_dp:
+        _STEP_CTX = {"mode": "ep_local"}
+        return _STEP_CTX
+
+    if os.environ.get("MILES_ADAPTIVE_RECOMPUTE_PRESYNC", "1") != "1":
+        _STEP_CTX = {"mode": "dp_per_mb"}
+        return _STEP_CTX
+
+    local_lens, bad_flag = _extract_local_mb_tokens(data_iterator, num_microbatches, model, args)
+    m_val = int(num_microbatches or 0)
+    dev = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
+    true_used_mib, total_gib = _measure_true_used_mib_and_total_gib(dev)
+    total_mib = int(round(total_gib * 1024.0))
+
+    hdr = torch.tensor([m_val, -m_val, int(bad_flag), int(true_used_mib), -total_mib], dtype=torch.int64, device=dev)
+    _all_reduce_max_groups(hdr, _GROUP_ORDER_DP)
+    m_max = int(hdr[0].item())
+    m_min = -int(hdr[1].item())
+    any_bad = int(hdr[2].item())
+    max_used_gib = float(hdr[3].item()) / 1024.0
+    min_total_gib = float(-int(hdr[4].item())) / 1024.0
+
+    if m_min != m_max or m_max <= 0:
+        _STEP_CTX = {"mode": "fail_closed_full_recompute", "m_min": m_min, "m_max": m_max}
+        return _STEP_CTX
+
+    if any_bad != 0:
+        _STEP_CTX = {"mode": "dp_per_mb"}
+        return _STEP_CTX
+
+    vec = torch.tensor(local_lens, dtype=torch.int64, device=dev)
+    _all_reduce_max_groups(vec, _GROUP_ORDER_DP)
+    _STEP_CTX = {
+        "mode": "dp_presynced",
+        "mb_max_tokens": [int(v) for v in vec.tolist()],
+        "max_used_gib": max_used_gib,
+        "total_gib": min_total_gib,
+        "cursor": 0,
+    }
+    return _STEP_CTX
 
 
 def _plan_layers(
@@ -147,8 +334,12 @@ def maybe_install():
 
         budget_env = os.environ.get("MILES_ADAPTIVE_RECOMPUTE_BUDGET_GIB")
         headroom_env = os.environ.get("MILES_ADAPTIVE_RECOMPUTE_HEADROOM_GIB")
-        budget_gib = float(budget_env) if budget_env is not None else 124.0
-        headroom_gib = float(headroom_env) if headroom_env is not None else 24.0
+        # T2-MEM-01: tighten default budget (114G) & MTP cap (88G / 46G headroom) so >=200K (incl. 205K+VL & 259K)
+        # retains 0 layers -> 0 alloc_retries even with empty_cache=null.
+        budget_gib = float(budget_env) if budget_env is not None else 114.0
+        headroom_gib = float(headroom_env) if headroom_env is not None else 28.0
+        mtp_budget_gib = float(os.environ.get("MILES_ADAPTIVE_RECOMPUTE_MTP_BUDGET_GIB", "88.0"))
+        mtp_headroom_gib = float(os.environ.get("MILES_ADAPTIVE_RECOMPUTE_MTP_HEADROOM_GIB", "46.0"))
         transient_per_k = float(os.environ.get("MILES_ADAPTIVE_RECOMPUTE_TRANSIENT_PER_K", "0.42"))
         attn_per_k = float(os.environ.get("MILES_ADAPTIVE_RECOMPUTE_ATTN_PER_K", "0.022"))
         mlp_per_k = float(os.environ.get("MILES_ADAPTIVE_RECOMPUTE_MLP_PER_K", "0.040"))
@@ -213,16 +404,51 @@ def maybe_install():
                     "[ADAPTIVE-RECOMPUTE] P0-V13-INT-01 runtime guard: qwen38_nrc_wrapped detected on TransformerBlock.forward; "
                     "set no_recompute_max_tokens=null or MILES_ADAPTIVE_RECOMPUTE=0."
                 )
-            group_max, max_used_gib, total_gib = _compute_group_max_tokens_and_used_mib(hidden_states, cfg)
+            ctx = _STEP_CTX
+            sync_mode = ctx["mode"] if isinstance(ctx, dict) else None
+            if sync_mode == "fail_closed_full_recompute":
+                return orig_ckpt_fwd(
+                    self, hidden_states, attention_mask, context, context_mask,
+                    rotary_pos_emb, attention_bias, packed_seq_params,
+                    use_inner_quantization_context, padding_mask=padding_mask,
+                    extract_layer_indices=extract_layer_indices,
+                    layer_offset=layer_offset, input_ids=input_ids,
+                )
+            if sync_mode == "dp_presynced":
+                mb_idx = ctx["cursor"]
+                ctx["cursor"] = mb_idx + 1
+                mb_list = ctx["mb_max_tokens"]
+                if mb_idx >= len(mb_list):
+                    return orig_ckpt_fwd(
+                        self, hidden_states, attention_mask, context, context_mask,
+                        rotary_pos_emb, attention_bias, packed_seq_params,
+                        use_inner_quantization_context, padding_mask=padding_mask,
+                        extract_layer_indices=extract_layer_indices,
+                        layer_offset=layer_offset, input_ids=input_ids,
+                    )
+                group_max = int(mb_list[mb_idx])
+                max_used_gib = float(ctx["max_used_gib"])
+                total_gib = float(ctx["total_gib"])
+            elif sync_mode == "ep_local" or (
+                sync_mode is None
+                and os.environ.get("MILES_ADAPTIVE_RECOMPUTE_SYNC_DP", "auto").strip().lower() == "0"
+            ):
+                group_max, max_used_gib, total_gib = _compute_group_max_tokens_and_used_mib(
+                    hidden_states, cfg, group_order=_GROUP_ORDER_LOCAL
+                )
+            else:
+                group_max, max_used_gib, total_gib = _compute_group_max_tokens_and_used_mib(
+                    hidden_states, cfg, group_order=_GROUP_ORDER_DP
+                )
             t_k = group_max / 1000.0
             eff_budget = budget_gib
             eff_headroom = headroom_gib
             # When MTP is active, chunked_lm_head is bypassed; reserve extra headroom for full logits.
             if getattr(cfg, "mtp_num_layers", None):
                 if budget_env is None:
-                    eff_budget = min(eff_budget, 108.0)
+                    eff_budget = min(eff_budget, mtp_budget_gib)
                 if headroom_env is None and eff_headroom > 0.0:
-                    eff_headroom = max(eff_headroom, 34.0)
+                    eff_headroom = max(eff_headroom, mtp_headroom_gib)
             if eff_headroom > 0.0:
                 dyn_cap = max(0.0, (total_gib - max_used_gib) - eff_headroom)
                 eff_budget = min(eff_budget, dyn_cap)
@@ -313,12 +539,13 @@ def maybe_install():
                             rem_off -= c_og
 
             has_offload = bool(offload_attn_set or offload_mlp_set or offload_full_set)
-            if not _LOGGED or (group_max not in seen_t and dist.get_rank() == 0):
+            _is_r0 = (not dist.is_initialized()) or dist.get_rank() == 0
+            if not _LOGGED or (group_max not in seen_t and _is_r0):
                 _LOGGED = True
                 seen_t.add(group_max)
-                if dist.get_rank() == 0:
+                if _is_r0:
                     print(
-                        f"[ADAPTIVE-RECOMPUTE] group_max={group_max} -> full={len(full_set)}/{num_layers}, "
+                        f"[ADAPTIVE-RECOMPUTE] mode={sync_mode or 'standalone'} group_max={group_max} -> full={len(full_set)}/{num_layers}, "
                         f"attn_only={len(attn_set)}/{num_layers}, off_full={len(offload_full_set)}, "
                         f"off_mlp={len(offload_mlp_set)}, off_attn={len(offload_attn_set)} "
                         f"(budget={budget_gib}G, eff={eff_budget:.1f}G, used={max_used_gib:.1f}G/{total_gib:.1f}G, est_avail={avail:.1f}G)",
@@ -498,7 +725,7 @@ def maybe_install():
         cls._checkpointed_forward = _adaptive_checkpointed_forward
         print(
             f"[ADAPTIVE-RECOMPUTE] Hooked 2-tier sublayer TransformerBlock._checkpointed_forward "
-            f"(budget={budget_gib}G, trans={transient_per_k}G/k, attn={attn_per_k}G/k, mlp={mlp_per_k}G/k, sublayer={enable_sublayer}) (pid={os.getpid()})",
+            f"(budget={budget_gib}G, mtp_budget={mtp_budget_gib}G, headroom={headroom_gib}G/{mtp_headroom_gib}G, trans={transient_per_k}G/k, attn={attn_per_k}G/k, mlp={mlp_per_k}G/k, sublayer={enable_sublayer}) (pid={os.getpid()})",
             flush=True,
         )
     except RuntimeError:

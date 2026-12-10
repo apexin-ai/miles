@@ -492,3 +492,298 @@ def test_p2_r3_01_build_script_python_snippets_parse():
     blocks = [b for _, b in blocks]
     for b in blocks:
         ast.parse(b)
+
+
+def test_t2_perf_01_dual_path_no_f8_ep_only_and_f8_step_presync(monkeypatch):
+    """T2-PERF-01: NO-F8 uses intra-node (ep,tp,cp) only; F8 uses single step-start vectorized DP presync with fail-closed guards."""
+    import sys, types
+    import miles.kernels.adaptive_recompute as ar
+
+    calls = []
+    fake_groups = {"ep": "G_EP", "tp": "G_TP", "cp": "G_CP", "dp": "G_DP"}
+    fake_ps = types.ModuleType("megatron.core.parallel_state")
+    fake_ps.get_expert_model_parallel_group = lambda: fake_groups["ep"]
+    fake_ps.get_tensor_model_parallel_group = lambda: fake_groups["tp"]
+    fake_ps.get_context_parallel_group = lambda: fake_groups["cp"]
+    fake_ps.get_data_parallel_group = lambda: fake_groups["dp"]
+
+    class _FakeLayer:
+        def __init__(self, is_qsa):
+            self.self_attention = types.SimpleNamespace(indexer=object()) if is_qsa else types.SimpleNamespace()
+            self._mhc_recompute_manager = None
+        def __call__(self, hidden_states, **kw):
+            return hidden_states, None
+
+    orig_calls = []
+
+    class _FakeBlock:
+        num_layers_per_pipeline_rank = 4
+        training = True
+        def __init__(self, cfg):
+            self.config = cfg
+            self._layers = [_FakeLayer(i % 2 == 0) for i in range(4)]
+        def _get_layer(self, i):
+            return self._layers[i]
+        def forward(self, *a, **kw):
+            pass
+        def _checkpointed_forward(self, hidden_states, *a, **kw):
+            orig_calls.append(tuple(hidden_states.shape))
+            return hidden_states
+
+    fake_tb = types.ModuleType("megatron.core.transformer.transformer_block")
+    fake_tb.TransformerBlock = _FakeBlock
+    fake_tp = types.ModuleType("megatron.core.tensor_parallel")
+    fake_tp.checkpoint = lambda fn, _dist, *a: fn(*a)
+    fake_mc = types.ModuleType("megatron.core")
+    fake_mc.parallel_state = fake_ps
+    fake_mc.tensor_parallel = fake_tp
+    fake_tr = types.ModuleType("megatron.core.transformer")
+    fake_tr.transformer_block = fake_tb
+
+    monkeypatch.setitem(sys.modules, "megatron", types.ModuleType("megatron"))
+    monkeypatch.setitem(sys.modules, "megatron.core", fake_mc)
+    monkeypatch.setitem(sys.modules, "megatron.core.parallel_state", fake_ps)
+    monkeypatch.setitem(sys.modules, "megatron.core.tensor_parallel", fake_tp)
+    monkeypatch.setitem(sys.modules, "megatron.core.transformer", fake_tr)
+    monkeypatch.setitem(sys.modules, "megatron.core.transformer.transformer_block", fake_tb)
+    monkeypatch.setenv("MILES_ADAPTIVE_RECOMPUTE", "1")
+    monkeypatch.delenv("MILES_ADAPTIVE_RECOMPUTE_SYNC_DP", raising=False)
+    monkeypatch.delenv("MILES_ADAPTIVE_RECOMPUTE_PRESYNC", raising=False)
+    monkeypatch.delenv("MILES_ADAPTIVE_RECOMPUTE_BUDGET_GIB", raising=False)
+    monkeypatch.delenv("MILES_ADAPTIVE_RECOMPUTE_HEADROOM_GIB", raising=False)
+    monkeypatch.setattr(ar.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(ar.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(ar.dist, "get_world_size", lambda g: 2)
+    monkeypatch.setattr(ar, "_measure_true_used_mib_and_total_gib", lambda dev: (120 * 1024, 268.2))
+
+    override_fn = [None]
+    def _fake_all_reduce(x, op=None, group=None):
+        calls.append((group, x.tolist()))
+        if override_fn[0] is not None:
+            override_fn[0](x, group)
+
+    monkeypatch.setattr(ar.dist, "all_reduce", _fake_all_reduce)
+
+    ar._PATCHED = False
+    ar.clear_step_schedule()
+    try:
+        ar.maybe_install()
+        cfg = types.SimpleNamespace(
+            num_moe_experts=256, fp8=None, fp4=None,
+            recompute_method="uniform", recompute_num_layers=1,
+            tensor_model_parallel_size=4, sequence_parallel=True,
+            context_parallel_size=1, pipeline_model_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            distribute_saved_activations=False, mtp_num_layers=1,
+        )
+        blk = _FakeBlock(cfg)
+        hs = torch.zeros(128, 1, 8, requires_grad=True)
+        args = types.SimpleNamespace(qkv_format="thd", data_pad_size_multiplier=128, allgather_cp=False)
+        di = types.SimpleNamespace(
+            rollout_data={"tokens": [torch.zeros(400), torch.zeros(700), torch.zeros(1600)]},
+            micro_batch_indices=[[0], [1], [2]],
+            micro_batch_size=None,
+            offset=0,
+        )
+
+        # 1) Path A: overlap_grad_reduce=False -> 0 collectives at step start, intra-node only in forward (NO G_DP)
+        m_nof8 = [types.SimpleNamespace(config=cfg, ddp_config=types.SimpleNamespace(overlap_grad_reduce=False))]
+        calls.clear()
+        ctx = ar.prepare_step_schedule([di], 3, m_nof8, args)
+        assert ctx["mode"] == "ep_local"
+        assert calls == []
+        blk._checkpointed_forward(hs, None, None, None, None, None, None, False)
+        assert [g for g, _ in calls] == ["G_EP", "G_TP", "G_CP"]
+        ar.clear_step_schedule()
+
+        # 2) Path B: overlap_grad_reduce=True -> 1 header + 1 vectorized DP sync; 0 collectives inside 3 forwards
+        m_f8 = [types.SimpleNamespace(config=cfg, ddp_config=types.SimpleNamespace(overlap_grad_reduce=True))]
+        calls.clear()
+        orig_calls.clear()
+        ctx = ar.prepare_step_schedule([di], 3, m_f8, args)
+        assert ctx["mode"] == "dp_presynced"
+        assert ctx["mb_max_tokens"] == [512, 1024, 2048]
+        assert sum(1 for g, _ in calls if g == "G_DP") == 2
+        calls.clear()
+        for _ in range(3):
+            blk._checkpointed_forward(hs, None, None, None, None, None, None, False)
+        assert calls == [], "dp_presynced must perform ZERO collectives inside forward"
+        assert orig_calls == [], "short 512/1024/2048 batches should keep layers without falling back"
+        # 4th overflow call must fail-closed to orig_ckpt_fwd without IndexError
+        blk._checkpointed_forward(hs, None, None, None, None, None, None, False)
+        assert len(orig_calls) == 1
+        ar.clear_step_schedule()
+
+        # 3) Path B M_min != M_max -> fail_closed_full_recompute (0 collectives in forward, always orig_ckpt_fwd)
+        def _inject_m_mismatch(x, group):
+            if group == "G_DP" and x.numel() == 5:
+                x[0] = 4
+        override_fn[0] = _inject_m_mismatch
+        calls.clear()
+        orig_calls.clear()
+        ctx = ar.prepare_step_schedule([di], 3, m_f8, args)
+        override_fn[0] = None
+        assert ctx["mode"] == "fail_closed_full_recompute"
+        calls.clear()
+        blk._checkpointed_forward(hs, None, None, None, None, None, None, False)
+        assert calls == [] and len(orig_calls) == 1
+        ar.clear_step_schedule()
+
+        # 4) Path B any_bad=1 (e.g. PP=2) -> synchronous fallback to dp_per_mb
+        cfg_pp2 = types.SimpleNamespace(**{**cfg.__dict__, "pipeline_model_parallel_size": 2})
+        m_pp2 = [types.SimpleNamespace(config=cfg_pp2, ddp_config=types.SimpleNamespace(overlap_grad_reduce=True))]
+        ctx = ar.prepare_step_schedule([di], 3, m_pp2, args)
+        assert ctx["mode"] == "dp_per_mb"
+        calls.clear()
+        blk._checkpointed_forward(hs, None, None, None, None, None, None, False)
+        assert [g for g, _ in calls] == ["G_EP", "G_TP", "G_CP", "G_DP"]
+        ar.clear_step_schedule()
+
+        # 5) Standalone caller (no prepare_step_schedule) -> fail-closed to DP; env=0 forces ep_local
+        calls.clear()
+        blk._checkpointed_forward(hs, None, None, None, None, None, None, False)
+        assert [g for g, _ in calls] == ["G_EP", "G_TP", "G_CP", "G_DP"]
+        monkeypatch.setenv("MILES_ADAPTIVE_RECOMPUTE_SYNC_DP", "0")
+        calls.clear()
+        blk._checkpointed_forward(hs, None, None, None, None, None, None, False)
+        assert [g for g, _ in calls] == ["G_EP", "G_TP", "G_CP"]
+        # Env override SYNC_DP=0 overrides overlap_grad_reduce=True
+        assert ar.prepare_step_schedule([di], 3, m_f8, args)["mode"] == "ep_local"
+        # Env override SYNC_DP=1 overrides overlap_grad_reduce=False
+        monkeypatch.setenv("MILES_ADAPTIVE_RECOMPUTE_SYNC_DP", "1")
+        assert ar.prepare_step_schedule([di], 3, m_nof8, args)["mode"] == "dp_presynced"
+    finally:
+        ar.clear_step_schedule()
+        ar._PATCHED = False
+
+
+def test_t2_mem_01_budget_tightening_zero_retain_above_200k(monkeypatch):
+    """T2-MEM-01: under B300 268.2G & used=119.5G with MTP=1, >=200K (205K/224K/243K/259K) retains 0 layers while 32K/64K/131K retain high ROI."""
+    import sys, types
+    import miles.kernels.adaptive_recompute as ar
+
+    class _FakeLayer:
+        def __init__(self, is_qsa):
+            self.self_attention = types.SimpleNamespace(indexer=object()) if is_qsa else types.SimpleNamespace()
+            self._mhc_recompute_manager = None
+        def __call__(self, hidden_states, **kw):
+            return hidden_states, None
+        def _forward_attention(self, hidden_states, **kw):
+            return hidden_states, None
+        def _forward_mlp(self, hidden_states, *a, **kw):
+            return hidden_states
+
+    orig_calls = []
+    class _Fake48Block:
+        num_layers_per_pipeline_rank = 48
+        training = True
+        def __init__(self, cfg):
+            self.config = cfg
+            self._layers = [_FakeLayer((i + 1) % 4 == 0) for i in range(48)]
+        def _get_layer(self, i):
+            return self._layers[i]
+        def forward(self, *a, **kw):
+            pass
+        def _checkpointed_forward(self, hidden_states, *a, **kw):
+            orig_calls.append(1)
+            return hidden_states
+
+    fake_tb = types.ModuleType("megatron.core.transformer.transformer_block")
+    fake_tb.TransformerBlock = _Fake48Block
+    fake_tp = types.ModuleType("megatron.core.tensor_parallel")
+    fake_tp.checkpoint = lambda fn, _dist, *a: fn(*a)
+    fake_mc = types.ModuleType("megatron.core")
+    fake_mc.tensor_parallel = fake_tp
+    fake_tr = types.ModuleType("megatron.core.transformer")
+    fake_tr.transformer_block = fake_tb
+
+    monkeypatch.setitem(sys.modules, "megatron", types.ModuleType("megatron"))
+    monkeypatch.setitem(sys.modules, "megatron.core", fake_mc)
+    monkeypatch.setitem(sys.modules, "megatron.core.tensor_parallel", fake_tp)
+    monkeypatch.setitem(sys.modules, "megatron.core.transformer", fake_tr)
+    monkeypatch.setitem(sys.modules, "megatron.core.transformer.transformer_block", fake_tb)
+    monkeypatch.setenv("MILES_ADAPTIVE_RECOMPUTE", "1")
+    for k in (
+        "MILES_ADAPTIVE_RECOMPUTE_BUDGET_GIB",
+        "MILES_ADAPTIVE_RECOMPUTE_HEADROOM_GIB",
+        "MILES_ADAPTIVE_RECOMPUTE_MTP_BUDGET_GIB",
+        "MILES_ADAPTIVE_RECOMPUTE_MTP_HEADROOM_GIB",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(ar.dist, "is_initialized", lambda: False)
+
+    ar._PATCHED = False
+    ar.clear_step_schedule()
+    try:
+        ar.maybe_install()
+        cfg = types.SimpleNamespace(
+            num_moe_experts=256, fp8=None, fp4=None,
+            recompute_method="uniform", recompute_num_layers=1,
+            tensor_model_parallel_size=4, sequence_parallel=True,
+            context_parallel_size=1, pipeline_model_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            distribute_saved_activations=False, mtp_num_layers=1,
+        )
+        blk = _Fake48Block(cfg)
+        hs = torch.zeros(16, 1, 4, requires_grad=True)
+
+        # >=200K must all hit orig_ckpt_fwd (0 retained layers)
+        for tok in (200000, 205000, 224000, 243000, 259584):
+            orig_calls.clear()
+            ar._STEP_CTX = {
+                "mode": "dp_presynced",
+                "mb_max_tokens": [tok],
+                "max_used_gib": 119.5,
+                "total_gib": 268.2,
+                "cursor": 0,
+            }
+            blk._checkpointed_forward(hs, None, None, None, None, None, None, False)
+            assert len(orig_calls) == 1, f"MTP=1 tok={tok} must retain 0 layers (fall back to orig_ckpt_fwd)"
+
+        # Short & medium sequences still retain high ROI via _plan_layers
+        f32, a32 = ar._plan_layers(blk, 88.0 - 0.42 * 32.0, 32.0, 0.022, 0.040, True)
+        assert len(f32) >= 37
+        f64, a64 = ar._plan_layers(blk, 88.0 - 0.42 * 64.0, 64.0, 0.022, 0.040, True)
+        assert len(f64) >= 15
+        f131, a131 = ar._plan_layers(blk, 88.0 - 0.42 * 131.0, 131.0, 0.022, 0.040, True)
+        assert len(a131) >= 11
+
+        # Non-MTP (budget=114.0, headroom=28.0) at 259.584K also retains 0 layers
+        cfg_nomtp = types.SimpleNamespace(**{**cfg.__dict__, "mtp_num_layers": 0})
+        blk_nomtp = _Fake48Block(cfg_nomtp)
+        orig_calls.clear()
+        ar._STEP_CTX = {
+            "mode": "dp_presynced",
+            "mb_max_tokens": [259584],
+            "max_used_gib": 119.5,
+            "total_gib": 268.2,
+            "cursor": 0,
+        }
+        blk_nomtp._checkpointed_forward(hs, None, None, None, None, None, None, False)
+        assert len(orig_calls) == 1
+    finally:
+        ar.clear_step_schedule()
+        ar._PATCHED = False
+
+
+def test_t2_perf_01_model_py_presync_wiring_and_finally_cleanup():
+    """Verify run_forward_backward_pass calls prepare_step_schedule and clears in finally."""
+    import ast
+    root = Path(_arch.__file__).resolve().parents[2]
+    src = (root / "miles/backends/megatron_utils/model.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    fn = next(
+        n for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "run_forward_backward_pass"
+    )
+    fn_src = ast.get_source_segment(src, fn)
+    assert "prepare_step_schedule(" in fn_src
+    assert "clear_step_schedule()" in fn_src
+    found_finally = False
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Try) and node.finalbody:
+            seg = "".join(ast.get_source_segment(src, s) or "" for s in node.finalbody)
+            if "clear_step_schedule()" in seg:
+                found_finally = True
+                break
+    assert found_finally, "clear_step_schedule() must be inside a finally block in run_forward_backward_pass"
