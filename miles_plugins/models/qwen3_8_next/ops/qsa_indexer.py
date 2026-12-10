@@ -130,13 +130,17 @@ class PackedBlockLayout:
         seq_token_start = cu[:-1]
 
         total = positions.numel()
-        seg = torch.zeros(total, dtype=torch.long, device=device)
-        seg[seq_token_start[1:]] = 1
-        seg = seg.cumsum(0)
+        # sequence index per token, without an index write (not capture-safe)
+        tok_idx = torch.arange(total, device=device)
+        seg = (
+            torch.searchsorted(cu[:-1].long(), tok_idx, right=True) - 1
+        ).clamp_(0, max(0, cu.numel() - 2))
 
-        # per token
+        # P1-05: track valid tokens (< cu[-1]) and clamp token_block so trailing pads never OOB index_add_
+        self.valid_token_mask = tok_idx < cu[-1]
         self.token_seq = seg
-        self.token_block = seq_block_start[seg] + positions // compress_ratio
+        raw_block = seq_block_start[seg] + positions // compress_ratio
+        self.token_block = raw_block.clamp(0, max(0, self.num_blocks - 1)) if self.num_blocks > 0 else raw_block
         self.token_block_start = seq_block_start[seg]
         self.token_start = seq_token_start[seg]
         # per block
@@ -246,10 +250,15 @@ def compress_keys_by_mean_packed(token_k: Tensor, layout: PackedBlockLayout) -> 
     """``[T, head_dim] -> [layout.num_blocks, head_dim]``, averaging inside each sequence."""
     acc = _indexer_acc_dtype(token_k)
     dim = token_k.shape[-1]
+    if layout.num_blocks == 0:
+        return torch.empty(0, dim, dtype=token_k.dtype, device=token_k.device)
+    # P1-05: exclude trailing pad tokens (idx >= cu[-1]) from last document block mean
+    valid_bool = layout.valid_token_mask.to(device=token_k.device).unsqueeze(-1)
+    valid = valid_bool.to(dtype=acc)
     summed = torch.zeros(layout.num_blocks, dim, dtype=acc, device=token_k.device)
-    summed.index_add_(0, layout.token_block, token_k.to(acc))
+    summed.index_add_(0, layout.token_block, torch.where(valid_bool, token_k.to(acc), 0.0))
     counts = torch.zeros(layout.num_blocks, 1, dtype=acc, device=token_k.device)
-    counts.index_add_(0, layout.token_block, torch.ones(token_k.shape[0], 1, dtype=acc, device=token_k.device))
+    counts.index_add_(0, layout.token_block, valid)
     return (summed / counts.clamp_min(1)).to(token_k.dtype)
 
 
@@ -325,7 +334,8 @@ def select_topk_blocks(logits: Tensor, k: int) -> tuple[Tensor, Tensor]:
         return values, idx
     kth = values[:, -1:]
     tied = ((logits >= kth).sum(dim=-1) > k) & torch.isfinite(kth.squeeze(-1))
-    if bool(tied.any()):
+    # capture cannot branch on device values, and the tie path below allocates by nonzero()
+    if not torch.cuda.is_current_stream_capturing() and bool(tied.any()):
         rows = tied.nonzero().squeeze(-1)
         sub = logits[rows]
         sub_kth = kth[rows]
@@ -443,6 +453,7 @@ class Qwen38NextQSAIndexer(MegatronModule):
         row_shard: tuple[int, int] | None = None,
         row_stop: int | None = None,
         cu_seqlens_host: tuple[int, ...] | None = None,
+        unordered_ok: bool = False,
     ):
         """Yield ``(start, end, block_idx)`` per query tile; ``block_idx`` is ``[end - start, k]``.
 
@@ -496,9 +507,42 @@ class Qwen38NextQSAIndexer(MegatronModule):
         # temporaries and the yielded ids
         row_bytes = row_bytes + 4 * self.n_heads * self.head_dim + 40 * k
         tiles = plan_query_tiles(lo_list, hi_list, self.tile_bytes, tile_bytes_per_cell(self.n_heads), row_bytes)
+        use_cuda_topk = False
+        if unordered_ok and q.is_cuda:
+            from miles.kernels.attention.qsa import indexer_topk as _idx_topk
+
+            use_cuda_topk = _idx_topk.is_enabled()
+        if use_cuda_topk:
+            row_lo_i64 = row_lo.to(torch.int64).contiguous()
+            row_hi_i64 = row_hi.to(torch.int64).contiguous()
         for start, end in tiles:
             col_lo, col_hi = lo_list[start], hi_list[end - 1]
             width = col_hi - col_lo
+            if use_cuda_topk:
+                if width > 0 and k > 0:
+                    if width <= k:
+                        block_idx = _idx_topk.select_topk_blocks_cuda(
+                            None, row_lo_i64[start:end], row_hi_i64[start:end], col_lo, k, width_override=width
+                        )
+                    else:
+                        logits = score_blocks(
+                            q[start:end],
+                            block_k[col_lo:col_hi],
+                            row_lo[start:end],
+                            row_hi[start:end],
+                            col_lo,
+                            scale,
+                            self.score_dtype,
+                            k_skip=k,
+                        )
+                        block_idx = _idx_topk.select_topk_blocks_cuda(
+                            logits, row_lo_i64[start:end], row_hi_i64[start:end], col_lo, k
+                        )
+                        del logits
+                else:
+                    block_idx = torch.full((end - start, k), -1, dtype=torch.int32, device=q.device)
+                yield start, end, block_idx
+                continue
             block_idx = torch.full((end - start, k), -1, dtype=torch.long, device=q.device)
             if width > 0 and k > 0:
                 logits = score_blocks(

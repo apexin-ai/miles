@@ -255,6 +255,47 @@ def get_model_provider_func(
         # Experimental loading arguments from yaml
         assert config is None, "miles builds the config from args, so it expects config to be None"
         config = core_transformer_config_from_args(args.backend)
+        import os as _os
+        _flex_be = _os.environ.get("MILES_MOE_FLEX_BACKEND", "").strip()
+        if _flex_be:
+            config.moe_token_dispatcher_type = "flex"
+            config.moe_flex_dispatcher_backend = _flex_be
+            _num_sms = int(_os.environ.get("MILES_MOE_FLEX_NUM_SMS", "0"))
+            if _num_sms > 0:
+                config.moe_flex_dispatcher_num_sms = _num_sms
+            if _flex_be == "deepepv2":
+                from megatron.core.transformer.moe.token_dispatcher import _DeepepV2Manager
+                from megatron.core.transformer.moe.fused_a2a import get_elastic_buffer
+                if not getattr(_DeepepV2Manager, "_p23a_patched", False):
+                    _max_tok_hint = int(_os.environ.get("MILES_DEEPEPV2_MAX_TOKENS", "65536"))
+                    def _fixed_get_buffer(self_mgr, hidden_states):
+                        grp = getattr(self_mgr.group, "group", self_mgr.group)
+                        self_mgr.buffer = get_elastic_buffer(
+                            grp,
+                            num_max_tokens_per_rank=max(int(hidden_states.shape[0]), _max_tok_hint),
+                            hidden=int(hidden_states.shape[1]),
+                            num_topk=int(self_mgr.token_indices.shape[1]),
+                        )
+                        return self_mgr.buffer
+                    _DeepepV2Manager._get_buffer = _fixed_get_buffer
+                    _DeepepV2Manager._p23a_patched = True
+            print(f"[P23A] Enabled moe_token_dispatcher_type=flex backend={_flex_be} (pid={_os.getpid()})", flush=True)
+        if _os.environ.get("MILES_OVERLAP_DISPATCH_BWD_WGRAD", "0") == "1":
+            config.overlap_dispatch_backward_with_experts_wgrad = True
+            from megatron.core.transformer.moe.moe_layer import MoELayer as _MoELayer
+            if not getattr(_MoELayer, "_p21b_shared_stream_patched", False):
+                _MoELayer._p21b_shared_stream = None
+                def _shared_setup_delayed_wgrad(self_moe):
+                    self_moe._delayed_wgrad_event = None
+                    self_moe._delayed_wgrad_stream = None
+                    if self_moe.config.overlap_dispatch_backward_with_experts_wgrad:
+                        self_moe._delayed_wgrad_event = torch.cuda.Event()
+                        if _MoELayer._p21b_shared_stream is None:
+                            _MoELayer._p21b_shared_stream = torch.cuda.Stream(device="cuda")
+                        self_moe._delayed_wgrad_stream = _MoELayer._p21b_shared_stream
+                _MoELayer.setup_delayed_wgrad_for_dispatch_backward_overlap = _shared_setup_delayed_wgrad
+                _MoELayer._p21b_shared_stream_patched = True
+            print(f"[P21B-v2] Enabled shared-stream overlap_dispatch_backward_with_experts_wgrad=True (pid={_os.getpid()})", flush=True)
 
         if args.backend.spec is not None:
             transformer_layer_spec = import_module(args.backend.spec)

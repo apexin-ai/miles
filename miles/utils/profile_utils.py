@@ -68,8 +68,27 @@ def _profile_simple_loop(iterator, args: "TrainerConfig", name: str):
         torch_profiler.step()
 
 
+def _light_profiler_kwargs() -> dict:
+    """Opt-in reductions for the trace size / export cost.
+
+    MILES_PROFILE_CUDA_ONLY=1 -> collect only CUDA activity. On the v9.3 production trace,
+    15.3M of 17.5M events were CPU-side (cpu_op 6.1M, ac2g 5.5M, cuda_runtime 3.7M); dropping
+    them keeps kernel/memcpy and removes most of the event volume.
+    MILES_PROFILE_TRACE_ONLY=1 -> kineto writes only the trace, skipping table building.
+    """
+    import os
+
+    kw = {}
+    if os.environ.get("MILES_PROFILE_CUDA_ONLY") == "1":
+        kw["activities"] = [torch.profiler.ProfilerActivity.CUDA]
+    if os.environ.get("MILES_PROFILE_TRACE_ONLY") == "1":
+        kw["experimental_config"] = torch.profiler._ExperimentalConfig(trace_only=True)
+    return kw
+
+
 def _create_torch_profiler(args: "TrainerConfig", name: str) -> torch.profiler.profile:
     return torch.profiler.profile(
+        **_light_profiler_kwargs(),
         schedule=torch.profiler.schedule(
             # TODO the train_actor and train_log_probs ones may need to have different args to control step
             wait=max(args.backend.profile_step_start - 1, 0),

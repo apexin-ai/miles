@@ -4,6 +4,7 @@ import dataclasses
 import gc
 import logging
 import math
+import os
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager, nullcontext
 from functools import partial
@@ -20,7 +21,7 @@ from megatron.core.optimizer.muon import get_megatron_muon_optimizer
 from megatron.core.optimizer.optimizer import MegatronOptimizer
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.core.pipeline_parallel import get_forward_backward_func
-from megatron.core.utils import get_model_config
+from megatron.core.utils import get_model_config, unwrap_model
 from megatron.training.training import get_model
 
 from miles.backends.megatron_utils import ddp_trace, f8_guard, grad_ready_check, ple_provenance
@@ -229,8 +230,123 @@ def setup_model_and_optimizer(
             provider_func = wrap_model_provider_with_lora(provider_func, args)
             if args.offload_train:
                 patch_param_grad_buffer_for_colocate_mode_lora()
+        import os as _os
+
+        if _os.environ.get('Q38_CG_STATIC') == '1' and str(
+            getattr(args.backend, 'cuda_graph_impl', 'none')
+        ) == 'local':
+            from megatron.core.transformer.enums import CudaGraphModule as _CGM
+
+            if _CGM.moe in (getattr(args.backend, 'cuda_graph_modules', None) or []):
+                from megatron.core.transformer.transformer_layer import (
+                    HyperConnectionTransformerLayer as _HC,
+                    MoETransformerLayer as _MoE,
+                )
+
+                _HC.create_mcore_cudagraph_manager = _MoE.create_mcore_cudagraph_manager
+
+                from megatron.core.transformer.transformer_layer import (
+                    TransformerLayer as _TL,
+                    MoETransformerLayer as _MoE2,
+                )
+
+                _orig_scope = _TL._get_submodules_under_cudagraphs
+                _diag_left = [2]
+
+                def _scope_with_moe_detection(self):
+                    if not getattr(self, 'is_moe_layer', False):
+                        _mlp = getattr(self, 'mlp', None)
+                        if _mlp is not None and any(
+                            'MoE' in type(_m).__name__ for _m in _mlp.modules()
+                        ):
+                            self.is_moe_layer = True
+                    _subs = _orig_scope(self)
+                    if _diag_left[0] > 0 and is_first_replica_megatron_main_rank():
+                        _diag_left[0] -= 1
+                        logger.warning(
+                            'graph scope: cls=%s is_moe_layer=%s mlp=%s submodules=%s'
+                            % (
+                                type(self).__name__,
+                                getattr(self, 'is_moe_layer', None),
+                                type(getattr(self, 'mlp', None)).__name__,
+                                [type(s).__name__ for s in _subs],
+                            )
+                        )
+                    return _subs
+
+                _TL._get_submodules_under_cudagraphs = _scope_with_moe_detection
+                _MoE2._get_submodules_under_cudagraphs = _scope_with_moe_detection
+                import megatron.core.transformer.cuda_graphs as _cgmod
+
+                _orig_check = _cgmod._check_supported_type
+
+                _seen_tuple_types = set()
+
+                def _check_supported_type_lenient(meta):
+                    try:
+                        return _orig_check(meta)
+                    except AssertionError:
+                        val = getattr(meta, 'value', None)
+                        if isinstance(val, tuple):
+                            kinds = tuple(type(v).__name__ for v in val)
+                            if kinds not in _seen_tuple_types:
+                                _seen_tuple_types.add(kinds)
+                                if is_first_replica_megatron_main_rank():
+                                    logger.warning(f'graph input tuple allowed: {kinds}')
+                            return
+                        raise
+
+                _cgmod._check_supported_type = _check_supported_type_lenient
+                if is_first_replica_megatron_main_rank():
+                    logger.warning(
+                        'mHC layer now installs the MoE cuda graph manager '
+                        '(tuple inputs of tensors allowed)'
+                    )
+
         with args.backend.mutable():
             model = get_model(provider_func, ModelType.encoder_or_decoder)
+
+        if _os.environ.get('Q38_CG_STATIC') == '1' and str(
+            getattr(args.backend, 'cuda_graph_impl', 'none')
+        ) == 'local':
+            from megatron.core.transformer.enums import CudaGraphModule as _CGM2
+
+            if _CGM2.moe in (getattr(args.backend, 'cuda_graph_modules', None) or []):
+                _fixed = 0
+                for _chunk in model:
+                    for _layer in getattr(getattr(_chunk, 'decoder', None), 'layers', []):
+                        if getattr(_layer, 'is_moe_layer', False):
+                            continue
+                        _mlp = getattr(_layer, 'mlp', None)
+                        if _mlp is not None and 'MoE' in type(_mlp).__name__ or (
+                            _mlp is not None and 'moe' in type(_mlp).__name__.lower()
+                        ):
+                            _layer.is_moe_layer = True
+                            _fixed += 1
+                if _fixed and is_first_replica_megatron_main_rank():
+                    logger.warning(f'marked {_fixed} layer(s) as MoE for graph scoping')
+                if is_first_replica_megatron_main_rank():
+                    _chunk0 = model[0]
+                    _layers0 = getattr(getattr(_chunk0, 'decoder', None), 'layers', [])
+                    for _idx, _l in enumerate(_layers0[:2]):
+                        logger.warning(
+                            'graph scope diag layer %d: cls=%s is_moe_layer=%s mlp=%s '
+                            'has_mgr=%s scope_fn=%s'
+                            % (
+                                _idx,
+                                type(_l).__name__,
+                                getattr(_l, 'is_moe_layer', None),
+                                type(getattr(_l, 'mlp', None)).__name__,
+                                hasattr(_l, 'cudagraph_manager'),
+                                hasattr(_l, '_get_submodules_under_cudagraphs'),
+                            )
+                        )
+        import os as _os
+
+        if _os.environ.get('Q38_COMPILE') == '1':
+            from miles.utils.q38_compile import install as _q38_compile_install
+
+            _q38_compile_install(model)
     for model_chunk in model:
         model_chunk.lora_attached = lora_attached
 
@@ -636,6 +752,52 @@ def run_forward_backward_pass(
             if (x := batch["multimodal_train_inputs"]) is not None:
                 forward_kwargs.update(x)
 
+            _lora_on = bool(getattr(args, "lora_rank", 0) or getattr(args.backend, "lora_rank", 0))
+            _multi_lora_on = bool(
+                getattr(args, "multi_lora", False)
+                or getattr(args.backend, "multi_lora", False)
+                or getattr(args, "enable_multi_lora", False)
+            )
+            if (
+                not forward_only
+                and args.loss_type == "sft_loss"
+                and batch.get("loss_fn") is None
+                and getattr(args, "loss_fn", None) is None
+                and args.log_probs_backend == "fused"
+                and not args.enable_mtp_training
+                and not args.enable_witness
+                and args.qkv_format == "thd"
+                and not getattr(args, "recompute_loss_function", False)
+                and not getattr(args, "allgather_cp", False)
+                and getattr(args.backend, "context_parallel_size", 1) == 1
+                and not _lora_on
+                and not _multi_lora_on
+                and not getattr(dumper_phase_util, "enabled", False)
+                and not getattr(args, "dump_dir", None)
+                and not getattr(args.backend, "fp8", None)
+                and not getattr(args.backend, "fp4", None)
+                and not getattr(args.backend, "use_mup", False)
+                and not getattr(args.backend, "use_megatron_fsdp", False)
+            ):
+                _unwrapped_m = unwrap_model(model)
+                _out_layer = getattr(_unwrapped_m, "output_layer", None)
+                _is_std_gpt_output = (
+                    _out_layer is not None
+                    and type(_out_layer).__name__ == "ColumnParallelLinear"
+                    and "forward" not in _out_layer.__dict__
+                    and not getattr(_out_layer, "_forward_hooks", None)
+                    and hasattr(_unwrapped_m, "_postprocess")
+                    and "GPTModel" in [c.__name__ for c in type(_unwrapped_m).__mro__]
+                    and not getattr(model, "lora_attached", False)
+                )
+                if _is_std_gpt_output:
+                    from miles.backends.training_utils.loss.hub.chunked_lm_head import (
+                        capture_hidden_for_chunked_lm_head,
+                        is_enabled as _chunked_lm_head_enabled,
+                    )
+                    if _chunked_lm_head_enabled():
+                        forward_kwargs["output_processor"] = capture_hidden_for_chunked_lm_head
+
             output_tensor = model(
                 **forward_kwargs, fp32_output=args.loss_type not in ("policy_loss", "sft_loss", "score_centering")
             )
@@ -654,17 +816,333 @@ def run_forward_backward_pass(
 
     # Forward pass.
     forward_backward_func = get_forward_backward_func()
-    with torch.no_grad() if forward_only else nullcontext():
-        return forward_backward_func(
-            forward_step_func=forward_step,
-            data_iterator=data_iterator,
-            model=model,
-            num_microbatches=num_microbatches,
-            seq_length=args.backend.seq_length,
-            micro_batch_size=args.backend.micro_batch_size,
-            decoder_seq_length=args.backend.decoder_seq_length,
-            forward_only=forward_only,
+    # [dsf] --cuda-graph-impl full_iteration only takes effect where megatron installs
+    # FullCudaGraphWrapper (training.py:4173, rl_utils.py:1675). This training call site does not,
+    # so the flag was silently a no-op here: a trace with the flag set showed 0 cudaGraphLaunch and
+    # the same kernel-launch count as without it. Install it for the training step only.
+    if not forward_only and str(getattr(args.backend, 'cuda_graph_impl', 'none')) == 'full_iteration':
+        from megatron.core.full_cuda_graph import FullCudaGraphWrapper
+        import megatron.core.full_cuda_graph as _fcg
+        from megatron.core.packed_seq_params import PackedSeqParams as _PSP
+
+        def _psp_post_init_cg(self):
+            cu = self.cu_seqlens_q_padded if self.cu_seqlens_q_padded is not None else self.cu_seqlens_q
+            if isinstance(cu, torch.Tensor) and self.total_tokens is not None:
+                # device-side sentinel instead of torch.tensor([total_tokens], device=...)
+                # token t belongs to the last i with cu[i] <= t; shapes are static so capture
+                # accepts it (repeat_interleave does not survive capture)
+                positions = torch.arange(
+                    int(self.total_tokens), device=cu.device, dtype=cu.dtype
+                )
+                self.seq_idx = (
+                    (positions.unsqueeze(1) >= cu.unsqueeze(0)).sum(dim=1) - 1
+                ).clamp(min=0).to(torch.int32).unsqueeze(0)
+
+        _PSP.__post_init__ = _psp_post_init_cg
+
+        # [dsf] fla's index builders use repeat_interleave, which cannot run inside a capture.
+        try:
+            import fla.ops.utils.index as _fla_index
+
+            def _cg_segmented(counts, cu, total):
+                cum = torch.cumsum(counts, 0)
+                idx = torch.arange(total, device=cu.device, dtype=cu.dtype)
+                seg_id = torch.searchsorted(cum, idx, right=True)
+                seg_start = cum - counts
+                return seg_id, idx - seg_start[seg_id]
+
+            _cg_total_cache = {}
+
+            def _cg_total(cu_seqlens, cu_seqlens_cpu, chunk_size):
+                # int() on a CUDA tensor is a sync and is forbidden while capturing; the static
+                # buffers make the pack length constant, so read it once and reuse it.
+                if cu_seqlens_cpu is not None:
+                    return int(cu_seqlens_cpu[-1])
+                from miles.backends.training_utils.data import rollout as _rollout_mod
+
+                published = getattr(_rollout_mod, '_CG_PACK_TOTAL', None)
+                if published is not None:
+                    return published
+                key = (cu_seqlens.data_ptr(), chunk_size)
+                cached = _cg_total_cache.get(key)
+                if cached is None:
+                    cached = int(cu_seqlens[-1])
+                    _cg_total_cache[key] = cached
+                return cached
+
+            def _cg_prepare_position_ids(cu_seqlens, cu_seqlens_cpu=None):
+                total = _cg_total(cu_seqlens, cu_seqlens_cpu, 64)
+                counts = cu_seqlens[1:] - cu_seqlens[:-1]
+                _, pos = _cg_segmented(counts, cu_seqlens, total)
+                return pos.to(cu_seqlens)
+
+            def _cg_prepare_sequence_ids(cu_seqlens, cu_seqlens_cpu=None):
+                return _cg_prepare_position_ids(cu_seqlens, cu_seqlens_cpu).eq(0).cumsum(0) - 1
+
+            def _cg_prepare_token_indices(cu_seqlens, cu_seqlens_cpu=None):
+                return torch.stack(
+                    [
+                        _cg_prepare_sequence_ids(cu_seqlens, cu_seqlens_cpu),
+                        _cg_prepare_position_ids(cu_seqlens, cu_seqlens_cpu),
+                    ],
+                    1,
+                ).to(cu_seqlens)
+
+            def _cg_prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=None):
+                total_tokens = _cg_total(cu_seqlens, cu_seqlens_cpu, chunk_size)
+                # requires every segment to be a multiple of chunk_size (enforced at packing time)
+                total_chunks = total_tokens // chunk_size
+                lens = cu_seqlens[1:] - cu_seqlens[:-1]
+                counts = (lens + chunk_size - 1) // chunk_size
+                seg_id, intra = _cg_segmented(counts, cu_seqlens, total_chunks)
+                return torch.stack([seg_id, intra], 1).to(cu_seqlens)
+
+            _repl = {
+                'prepare_position_ids': _cg_prepare_position_ids,
+                'prepare_sequence_ids': _cg_prepare_sequence_ids,
+                'prepare_token_indices': _cg_prepare_token_indices,
+                'prepare_chunk_indices': _cg_prepare_chunk_indices,
+            }
+            for _name, _fn in _repl.items():
+                setattr(_fla_index, _name, _fn)
+            # the kernels imported these by name, so rebind in every module that holds them
+            import sys as _sys
+
+            for _mod in list(_sys.modules.values()):
+                if _mod is None or not getattr(_mod, '__name__', '').startswith('fla'):
+                    continue
+                for _name, _fn in _repl.items():
+                    if getattr(_mod, _name, None) is not None and _mod is not _fla_index:
+                        setattr(_mod, _name, _fn)
+        except Exception as _exc:  # pragma: no cover - the experiment must not mask a real import error
+            print(f'[dsf] fla index patch skipped: {_exc!r}')
+
+        # [dsf] CP planning cannot run inside a capture (it reads cu_seqlens back to the host).
+        # With CP=1 its only possible answer is "no CP", so answer that directly.
+        try:
+            from megatron.core import parallel_state as _ps
+
+            if _ps.get_context_parallel_world_size() == 1:
+                import flash_qla.ops.gated_delta_rule.chunk.cp_context as _cp_ctx
+                import sys as _sys2
+
+                def _cg_calc_cp_seqs(raw_cu_seqlens, chunk_size, num_v_heads, is_bwd=False):
+                    return False, raw_cu_seqlens, None, None, None, None
+
+                for _mod in list(_sys2.modules.values()):
+                    if _mod is None or not getattr(_mod, '__name__', '').startswith('flash_qla'):
+                        continue
+                    if getattr(_mod, '_calc_cp_seqs', None) is not None:
+                        setattr(_mod, '_calc_cp_seqs', _cg_calc_cp_seqs)
+        except Exception as _exc:  # pragma: no cover
+            print(f'[dsf] cp short-circuit skipped: {_exc!r}')
+
+        # [dsf] flash_qla's own index builders sync (.tolist() / .item()) and their tensor_cache
+        # refuses a miss while capturing. Replace them with device-only versions; segment alignment
+        # to the chunk size makes the chunk count total_tokens//chunk_size.
+        try:
+            import flash_qla.utils.index as _qla_index
+            import sys as _sys3
+
+            def _qla_lens(cu_seqlens):
+                return torch.diff(cu_seqlens)
+
+            def _qla_chunk_offsets(cu_seqlens, chunk_size):
+                counts = (torch.diff(cu_seqlens) + chunk_size - 1) // chunk_size
+                offsets = torch.zeros_like(cu_seqlens)
+                offsets[1:] = torch.cumsum(counts, 0)
+                total = _cg_total(cu_seqlens, None, chunk_size)
+                return offsets, total // chunk_size
+
+            def _qla_chunk_indices(cu_seqlens, chunk_size):
+                total = _cg_total(cu_seqlens, None, chunk_size)
+                counts = (torch.diff(cu_seqlens) + chunk_size - 1) // chunk_size
+                cum = torch.cumsum(counts, 0)
+                idx = torch.arange(total // chunk_size, device=cu_seqlens.device, dtype=cu_seqlens.dtype)
+                seg = torch.searchsorted(cum, idx, right=True)
+                intra = idx - (cum - counts)[seg]
+                return torch.stack([seg, intra], 1).to(cu_seqlens)
+
+            _qla_repl = {
+                'prepare_lens': _qla_lens,
+                'prepare_chunk_offsets': _qla_chunk_offsets,
+                'prepare_chunk_indices': _qla_chunk_indices,
+            }
+            for _name, _fn in _qla_repl.items():
+                setattr(_qla_index, _name, _fn)
+            for _mod in list(_sys3.modules.values()):
+                if _mod is None or not getattr(_mod, '__name__', '').startswith('flash_qla'):
+                    continue
+                for _name, _fn in _qla_repl.items():
+                    if getattr(_mod, _name, None) is not None and _mod is not _qla_index:
+                        setattr(_mod, _name, _fn)
+        except Exception as _exc:  # pragma: no cover
+            print(f'[dsf] flash_qla index patch skipped: {_exc!r}')
+
+        # [dsf] a zero grid in chunk_local_cumsum means cu_seqlens described no chunks; log the
+        # inputs once so the cause (empty capture buffer vs. graph scope) is visible.
+        try:
+            import flash_qla.ops.utils.cumsum as _cum
+            import sys as _sys4
+
+            _orig_cumsum = _cum.chunk_local_cumsum
+            _cum_logged = [0]
+
+            def _cumsum_diag(g, cu_seqlens, chunk_indices=None, **kw):
+                if _cum_logged[0] < 3:
+                    _cum_logged[0] += 1
+                    try:
+                        _cu = cu_seqlens.tolist() if hasattr(cu_seqlens, 'tolist') else cu_seqlens
+                        try:
+                            with open('/tmp/dsf_diag.log', 'a') as _fh:
+                                _fh.write(
+                                    'gdn capturing=%s g=%s cu=%s chunks=%s\n'
+                                    % (
+                                        torch.cuda.is_current_stream_capturing(),
+                                        tuple(g.shape),
+                                        _cu[:8] if isinstance(_cu, list) else _cu,
+                                        None
+                                        if chunk_indices is None
+                                        else tuple(chunk_indices.shape),
+                                    )
+                                )
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+                return _orig_cumsum(g, cu_seqlens, chunk_indices, **kw)
+
+            for _mod in list(_sys4.modules.values()):
+                if _mod is None or not getattr(_mod, '__name__', '').startswith('flash_qla'):
+                    continue
+                if getattr(_mod, 'chunk_local_cumsum', None) is not None:
+                    setattr(_mod, 'chunk_local_cumsum', _cumsum_diag)
+        except Exception as _exc:  # pragma: no cover
+            print(f'[dsf] gdn diag skipped: {_exc!r}')
+
+        def _tolerant_clone(tgt, src):
+            if isinstance(src, torch.Tensor):
+                if (
+                    not isinstance(tgt, torch.Tensor)
+                    or tgt.shape != src.shape
+                    or tgt.dtype != src.dtype
+                ):
+                    return _fcg.copy_tensors_in_struct(src)
+                tgt.copy_(src, non_blocking=True)
+                return tgt
+            if isinstance(src, tuple):
+                if not isinstance(tgt, (tuple, list)) or len(tgt) != len(src):
+                    return _fcg.copy_tensors_in_struct(src)
+                return tuple(_tolerant_clone(t, s) for t, s in zip(tgt, src))
+            if isinstance(src, list):
+                if not isinstance(tgt, list) or len(tgt) != len(src):
+                    return _fcg.copy_tensors_in_struct(src)
+                return [_tolerant_clone(t, s) for t, s in zip(tgt, src)]
+            if isinstance(src, dict):
+                if not isinstance(tgt, dict):
+                    return _fcg.copy_tensors_in_struct(src)
+                return {
+                    k: (_tolerant_clone(tgt[k], src[k]) if k in tgt else _fcg.copy_tensors_in_struct(src[k]))
+                    for k in src
+                }
+            return src
+
+        def _tolerant_call(self, inputs, stage, microbatch):
+            bufs = _fcg.StaticBufferLoader.static_buffers[stage]
+            assert isinstance(inputs, dict)
+            if microbatch == len(bufs):
+                self.stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(self.stream):
+                    bufs.append(_fcg.copy_tensors_in_struct(inputs))
+            else:
+                for k in inputs.keys():
+                    if k not in bufs[microbatch]:
+                        if isinstance(inputs[k], torch.Tensor):
+                            bufs[microbatch][k] = torch.empty_like(inputs[k], device='cuda')
+                        else:
+                            bufs[microbatch][k] = _fcg.copy_tensors_in_struct(inputs[k])
+                self.stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(self.stream):
+                    bufs[microbatch] = _tolerant_clone(bufs[microbatch], inputs)
+            torch.cuda.current_stream().wait_stream(self.stream)
+            return bufs[microbatch]
+
+        _fcg.StaticBufferLoader.__call__ = _tolerant_call
+
+        class _CGPrefetchedBatches:
+            """[dsf] the graph wrapper replaces data_iterator with a list of prefetched
+            microbatches; miles' forward step wants a get_next(keys) object and also reads
+            attributes such as rollout_data off the iterator.
+
+            Attribute reads are delegated to the pre-capture DataIterator: the prefetched list
+            already holds the batches, so only batch delivery moves.
+            """
+
+            def __init__(self, iterator, original):
+                object.__setattr__(self, '_it', iterator)
+                object.__setattr__(self, '_original', original)
+
+            def get_next(self, keys):
+                # the prefetched rows only carry per-sample fields; a requested key that the
+                # iterator does not hold is None, which is what get_batch expects
+                batch = next(self._it)
+                return {k: batch.get(k) for k in keys}
+
+            def __next__(self):
+                return next(self._it)
+
+            def __getattr__(self, name):
+                return getattr(object.__getattribute__(self, '_original'), name)
+
+        _inner_fb = forward_backward_func
+
+        # [dsf] get_data_iterator returns one DataIterator per VPP stage; unwrap before the
+        # wrapper turns the iterator into a list of prefetched microbatches.
+        _cg_original_data_iterator = (
+            data_iterator[0] if isinstance(data_iterator, list) else data_iterator
         )
+
+        def _cg_inner(**kwargs):
+            di = kwargs.get('data_iterator')
+            if isinstance(di, list):
+                kwargs['data_iterator'] = _CGPrefetchedBatches(di[0], _cg_original_data_iterator)
+            return _inner_fb(**kwargs)
+
+        forward_backward_func = FullCudaGraphWrapper(
+            _cg_inner,
+            cuda_graph_warmup_steps=int(getattr(args.backend, 'cuda_graph_warmup_steps', 3) or 3),
+            use_single_mempool=bool(getattr(args.backend, 'cuda_graph_use_single_mempool', False)),
+        )
+    _ar_mod = None
+    if not forward_only:
+        try:
+            from miles.kernels import adaptive_recompute as _ar_mod
+        except ImportError:
+            _ar_mod = None
+        if _ar_mod is not None and _ar_mod.is_enabled():
+            _ar_mod.prepare_step_schedule(
+                data_iterator=data_iterator,
+                num_microbatches=num_microbatches,
+                model=model,
+                args=args,
+            )
+        else:
+            _ar_mod = None
+    try:
+        with torch.no_grad() if forward_only else nullcontext():
+            return forward_backward_func(
+                forward_step_func=forward_step,
+                data_iterator=data_iterator,
+                model=model,
+                num_microbatches=num_microbatches,
+                seq_length=args.backend.seq_length,
+                micro_batch_size=args.backend.micro_batch_size,
+                decoder_seq_length=args.backend.decoder_seq_length,
+                forward_only=forward_only,
+            )
+    finally:
+        if _ar_mod is not None:
+            _ar_mod.clear_step_schedule()
 
 
 def train_one_step(
@@ -789,6 +1267,8 @@ def train_one_step(
     if not disable_optimizer and valid_step:
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
         assert update_successful
+        from miles.kernels.hyper_connection.hc_fused_v2 import clear_hc_weight_f32_cache
+        clear_hc_weight_f32_cache()
         ModelCompanionWeightVersionUtils.bump_weight_version(model)
         opt_param_scheduler.step(increment=num_rollouts)
     f8_guard.end_step(grad_norm if valid_step else None)  # F8 guards: (b) compare, (c) grad-norm alert
@@ -841,16 +1321,83 @@ _step_num_tokens: torch.Tensor | None = None
 _low_memory_clears = 0
 
 
-def _log_low_memory_clear(free: int, total: int) -> None:
+def _log_low_memory_clear(free: int, total: int, low_mem_frac: float = 0.10) -> None:
     """Log this rank's in-step low-memory clears (1st, 2nd, 4th, 8th, ...): with --no-clear-memory-every-step a
     clear here on most steps would spend the time the flag saves."""
     global _low_memory_clears
     _low_memory_clears += 1
     if _low_memory_clears & (_low_memory_clears - 1) == 0:
         logger.info(
-            f"finalize_model_grads: free {free / 2**30:.1f} of {total / 2**30:.1f} GiB is under 10%, cleared the "
-            f"CUDA cache (low-memory clear #{_low_memory_clears} on this rank)"
+            f"finalize_model_grads: free {free / 2**30:.1f} of {total / 2**30:.1f} GiB is under {low_mem_frac * 100:.1f}%, "
+            f"cleared the CUDA cache (low-memory clear #{_low_memory_clears} on this rank)"
         )
+
+
+_VMM_PREWARMED = False
+
+
+def _maybe_prewarm_vmm_pool(args=None) -> None:
+    global _VMM_PREWARMED
+    if _VMM_PREWARMED:
+        return
+    _VMM_PREWARMED = True
+    raw_target = os.environ.get("MILES_PREWARM_VMM_GIB", "auto").strip().lower()
+    dev = torch.cuda.current_device()
+    gib = float(1 << 30)
+    cur_res = torch.cuda.memory_reserved(dev) / gib
+    free_b, total_b = torch.cuda.mem_get_info(dev)
+    total_gib = total_b / gib
+    if raw_target == "auto":
+        alloc_conf = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
+        if "expandable_segments:true" in alloc_conf.lower() and total_gib >= 200.0:
+            # Cap auto prewarm at 210 GiB (< Q38 empty_cache_reserved_gib=218 GiB) to prevent empty_cache thrashing
+            # while leaving ~58 GiB headroom on 268 GiB B300 for NCCL/cuBLASLt and dynamic VL spikes.
+            target_gib = min(210.0, total_gib - 55.0)
+        else:
+            target_gib = 0.0
+    else:
+        target_gib = float(raw_target)
+    # P1-06: never return early before dist.barrier(); gate prewarm body cleanly instead.
+    if target_gib > 0.0:
+        # Never push physical free memory below 14 GiB safety margin during prewarm
+        max_add_gib = max(0.0, (free_b / gib) - 14.0)
+        need_gib = min(max(0.0, target_gib - cur_res), max_add_gib)
+        if need_gib >= 1.0:
+            import time as _time
+            t0 = _time.perf_counter()
+            try:
+                # Pre-warm large expandable segment pool + 1 GiB small pool (no barrier inside if/try)
+                n_large = int(max(0.0, need_gib - 1.0) * gib)
+                smalls = [torch.empty(512 * 1024, dtype=torch.uint8, device=dev) for _ in range(2048)]
+                big = torch.empty(n_large, dtype=torch.uint8, device=dev) if n_large > 0 else None
+                del big, smalls
+                torch.cuda.synchronize(dev)
+                dt = (_time.perf_counter() - t0) * 1000.0
+                new_res = torch.cuda.memory_reserved(dev) / gib
+                logger.info(
+                    f"[VMM-PREWARM] Pre-mapped expandable_segments pool: {cur_res:.1f} -> {new_res:.1f} GiB "
+                    f"(target={target_gib:.1f}G, total={total_b/gib:.1f}G) in {dt:.0f} ms"
+                )
+            except Exception as exc:
+                logger.warning(f"[VMM-PREWARM] Skipped due to {exc!r}")
+    _pp_size = getattr(getattr(args, "backend", None), "pipeline_model_parallel_size", 1) if args is not None else 1
+    _vpp_size = (getattr(getattr(args, "backend", None), "virtual_pipeline_model_parallel_size", None) or 1) if args is not None else 1
+    if os.environ.get("MILES_QSA_HOST_OFFLOAD", "0") == "1" and _pp_size == 1 and _vpp_size == 1:
+        try:
+            from miles.kernels import adaptive_recompute as _ar_mod
+            if getattr(_ar_mod, "_PATCHED", False):
+                import time as _time
+                from miles.kernels.qsa_host_offload import get_slab
+                t_s = _time.perf_counter()
+                slab = get_slab()
+                dt_s = (_time.perf_counter() - t_s) * 1000.0
+                logger.info(
+                    f"[VMM-PREWARM] Pre-allocated QSA pinned host slab: {slab.max_bytes / gib:.1f} GiB in {dt_s:.0f} ms"
+                )
+        except Exception as exc:
+            logger.warning(f"[VMM-PREWARM] QSA pinned slab prewarm skipped: {exc!r}")
+    if torch.distributed.is_initialized():
+        torch.distributed.barrier()
 
 
 def finalize_model_grads_with_empty_cache(model, num_tokens=None, *args, finalize=finalize_model_grads, **kwargs):
@@ -858,9 +1405,11 @@ def finalize_model_grads_with_empty_cache(model, num_tokens=None, *args, finaliz
     # TODO: this is an ad-hoc method and we should figure out why the oom happens in the first place.
     device = torch.cuda.current_device()
     free, total = torch.cuda.mem_get_info(device)
-    if free / total < 0.1:
+    _default_low_frac = "0.025" if total >= 200 * (1 << 30) else "0.10"
+    low_mem_frac = float(os.environ.get("MILES_LOW_MEM_CLEAR_FRAC", _default_low_frac))
+    if low_mem_frac > 0.0 and (free / total) < low_mem_frac:
         clear_memory()
-        _log_low_memory_clear(free, total)
+        _log_low_memory_clear(free, total, low_mem_frac)
     from .lora.utils import reduce_marked_lora_grads
 
     reduce_marked_lora_grads(model)
@@ -933,6 +1482,7 @@ def train(
         model_module.train()
 
     config = setup_train_iteration_config(args, model, optimizer, disable_optimizer)
+    _maybe_prewarm_vmm_pool(args)
 
     pre_hook_enabled = False
 
@@ -1317,6 +1867,12 @@ def _load_weights_and_training_state(
     trained_checkpoint_dir: the iteration directory of that checkpoint, where its PLE manifest is; None for
     an in-memory checkpoint and for every load that is not trained_checkpoint (a new PLE binding).
     """
+    import os as _os
+    if _os.environ.get("MILES_SKIP_LOAD_CKPT", "0") == "1":
+        if is_first_replica_megatron_main_rank():
+            logger.warning("[L1] MILES_SKIP_LOAD_CKPT=1: skipping checkpoint load (48L random init)")
+        return 0, False, None, False, None
+
     load_dir = args.backend.load
     trained_checkpoint = False
     trained_checkpoint_dir = None

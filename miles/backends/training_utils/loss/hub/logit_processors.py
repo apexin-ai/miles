@@ -420,6 +420,51 @@ def _fused_log_probs_and_entropy(
 ) -> dict[str, list[torch.Tensor]]:
     """All samples' response rows through one ``fused_log_probs_and_entropy`` call."""
     # imported here: the op needs triton, which not every host that imports the losses has
+    from miles.backends.training_utils.loss.hub.chunked_lm_head import (
+        DeferredLMHeadOutput,
+        chunked_lm_head_fused_log_probs,
+    )
+    if isinstance(logits, DeferredLMHeadOutput):
+        layout = iter_local_response_rows(
+            logits.total_tokens,
+            qkv_format=args.qkv_format,
+            allgather_cp=args.allgather_cp,
+            unconcat_tokens=unconcat_tokens,
+            total_lengths=total_lengths,
+            response_lengths=response_lengths,
+            max_seq_lens=max_seq_lens,
+            include_response_indices=False,
+        )
+        row_ranges, targets, lengths = [], [], []
+        for sample_ranges, tokens_chunk, _ in layout:
+            row_ranges.extend(sample_ranges)
+            targets.append(tokens_chunk)
+            lengths.append(tokens_chunk.size(0))
+        device = logits.device
+        rows = (
+            torch.cat([torch.arange(row_start, row_end) for row_start, row_end in row_ranges])
+            if row_ranges
+            else torch.empty(0, dtype=torch.long)
+        )
+        rows = rows.pin_memory().to(device, non_blocking=True)
+        targets_gpu = (
+            torch.cat(targets).to(device) if targets else torch.empty(0, dtype=torch.long, device=device)
+        )
+        log_probs, entropy = chunked_lm_head_fused_log_probs(
+            logits,
+            rows,
+            targets_gpu,
+            tp_group=get_parallel_state().tp.group,
+            vocab_size=args.backend.vocab_size if args.train_backend == "megatron" else None,
+            temperature=args.rollout_temperature,
+            with_entropy=with_entropy,
+            entropy_requires_grad=entropy_requires_grad,
+        )
+        res = {"log_probs": list(log_probs.split(lengths))}
+        if with_entropy:
+            res["entropy"] = list(entropy.split(lengths))
+        return res
+
     from miles.backends.training_utils.loss.hub.fused_log_probs import fused_log_probs_and_entropy
 
     flat_logits, layout = _local_response_layout(

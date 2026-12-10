@@ -663,7 +663,7 @@ class _HCCombine(torch.autograd.Function):
     """out = residual + h_post[:, c, None] * y  (flattened [T, n*C])."""
 
     @staticmethod
-    def forward(ctx, residual2d, y2d, h_post, n):
+    def forward(ctx, residual2d, y2d, h_post, n, res_slot=None):
         T, W = residual2d.shape
         C = W // n
         ctx.h_post_dtype = h_post.dtype
@@ -673,6 +673,7 @@ class _HCCombine(torch.autograd.Function):
             _combine_fwd_kernel[(T * n,)](residual2d, y2d, h_post, out, T, N=n, C=C, BLOCK_C=block_c(C))
         ctx.save_for_backward(y2d, h_post)
         ctx.n = n
+        ctx.res_slot = res_slot
         return out
 
     @staticmethod
@@ -685,12 +686,21 @@ class _HCCombine(torch.autograd.Function):
         dy = torch.empty_like(y2d)
         dh_post = torch.empty(T, n, dtype=torch.float32, device=dout.device)
         if T > 0:
-            _combine_bwd_kernel[(T,)](dout, y2d, h_post, dy, dh_post, T, N=n, C=C, BLOCK_C=block_c(C))
-        return dout, dy, dh_post.to(ctx.h_post_dtype), None
+            from miles.kernels.hyper_connection import hc_fused_cuda as _hc_cu
+            if _hc_cu.can_use_n4_c2560(dout, n, C, False) and y2d.dtype == torch.bfloat16:
+                _hc_cu.combine_bwd(dout, y2d, h_post, dy, dh_post, T)
+            else:
+                _combine_bwd_kernel[(T,)](dout, y2d, h_post, dy, dh_post, T, N=n, C=C, BLOCK_C=block_c(C))
+        d_res = dout
+        if ctx.res_slot is not None and ctx.needs_input_grad[0]:
+            ctx.res_slot["dout"] = dout
+            d_res = None
+        return d_res, dy, dh_post.to(ctx.h_post_dtype), None, None
 
 
 def hc_mix_inject(
-    x, weight, w_down, w_up, w_inject, n: int, eps: float, matmul_precision: str = "fp32", fused: bool = False
+    x, weight, w_down, w_up, w_inject, n: int, eps: float, matmul_precision: str = "fp32", fused: bool = False,
+    residual_grad_slot=None,
 ):
     """Fused (grouped_gemma_rmsnorm -> hc_mix, hc_inject_gate); ``matmul_precision``: see the module doc.
 
@@ -699,19 +709,37 @@ def hc_mix_inject(
     check_matmul_precision(matmul_precision)
     lead = x.shape[:-1]
     x2d = x.reshape(-1, x.shape[-1]).contiguous()
-    fn = _HCMixInjectFused if fused else _HCMixInject
-    mixed, h_post = fn.apply(x2d, weight, w_down, w_up, w_inject, n, eps, matmul_precision)
+    if fused and __import__("os").environ.get("MILES_HC_FUSED_V2", "1") == "1":
+        from miles.kernels.hyper_connection.hc_fused_v2 import _HCMixInjectFusedV2
+        save_z2 = False
+        if (
+            matmul_precision != "bf16"
+            and 0 < x2d.shape[0] <= 65536
+            and __import__("os").environ.get("MILES_HC_RECOMPUTE_SAVE_Z2", "0") == "1"
+            and torch.is_grad_enabled()
+        ):
+            try:
+                from megatron.core.tensor_parallel.random import is_checkpointing
+                save_z2 = bool(is_checkpointing())
+            except Exception:
+                save_z2 = False
+        mixed, h_post = _HCMixInjectFusedV2.apply(
+            x2d, weight, w_down, w_up, w_inject, n, eps, matmul_precision, residual_grad_slot, save_z2
+        )
+    else:
+        fn = _HCMixInjectFused if fused else _HCMixInject
+        mixed, h_post = fn.apply(x2d, weight, w_down, w_up, w_inject, n, eps, matmul_precision)
     mixed = mixed.reshape(*lead, -1)
     if w_inject is not None:
         h_post = h_post.reshape(*lead, n)
     return mixed, h_post
 
 
-def hc_combine(residual, block_output, h_post, n: int):
+def hc_combine(residual, block_output, h_post, n: int, residual_grad_slot=None):
     """``X'_c = X_c + a_c * y`` -- fused elementwise."""
     lead = residual.shape[:-1]
     r2d = residual.reshape(-1, residual.shape[-1]).contiguous()
     y2d = block_output.reshape(-1, block_output.shape[-1]).contiguous()
     hp2d = h_post.reshape(-1, n)
-    out = _HCCombine.apply(r2d, y2d, hp2d, n)
+    out = _HCCombine.apply(r2d, y2d, hp2d, n, residual_grad_slot)
     return out.reshape(*lead, -1)

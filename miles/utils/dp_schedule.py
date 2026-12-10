@@ -15,6 +15,7 @@ from miles.utils.seqlen_balancing import (
     first_fit_decreasing_pack,
     get_lockstep_balanced_partitions,
     get_seqlen_balanced_partitions,
+    rebalance_packable_bins,
 )
 
 logger = logging.getLogger(__name__)
@@ -140,6 +141,8 @@ def build_dp_schedule(
                     f"splitting; need {target}. step {step_i} has {len(sample_indices)} samples, below the "
                     f"alignment threshold ({align_to})."
                 )
+            if not balance_by_flops and __import__("os").environ.get("MILES_BALANCED_FFD_PACK", "1") == "1":
+                step_micro_batches = rebalance_packable_bins(step_micro_batches, step_lengths, max_per_bin)
         else:
             # Fixed-size chunks of micro_batch_size samples.
             assert args.micro_batch_size is not None

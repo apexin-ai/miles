@@ -69,6 +69,8 @@ def _wrap(hdo):
 
     def step(closure=None):
         result = original_step(closure)
+        from miles.kernels.hyper_connection.hc_fused_v2 import clear_hc_weight_f32_cache
+        clear_hc_weight_f32_cache()
         reference = cpu_step(hdo)
         if reference is not None:
             wrong = [s for s in gpu_steps(hdo) if s is not None and _value(s) != reference]

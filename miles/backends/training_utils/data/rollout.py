@@ -1,3 +1,4 @@
+import os
 import logging
 from argparse import Namespace
 from collections.abc import Callable, Sequence
@@ -300,6 +301,49 @@ def get_batch(
                 tokens = F.pad(tokens, (0, pad), value=pad_token_id)
                 cu_seqlens.append(cu_seqlens[-1] + pad)
 
+            # [dsf] Q38_CG_STATIC: keep the launch shape constant for CUDA graph capture.
+            # Zero-length filler is not allowed (the varlen kernels assert strictly increasing
+            # cu_seqlens), so the pack is extended to a pad_size multiple that leaves one token per
+            # filler slot and each filler becomes a real 1+-token segment. The total therefore stays
+            # on the pad_size grid and only the real boundaries carry meaning.
+            if os.environ.get('Q38_CG_STATIC') == '1':
+                max_seg = int(os.environ.get('Q38_CG_MAX_SEG', '128'))
+                bt = int(os.environ.get('Q38_CG_CHUNK', '64'))
+                # (a) every real segment to a fla chunk multiple
+                if cu_seqlens[-1] != tokens.numel():
+                    raise ValueError('pack boundaries do not cover the packed tokens')
+                pieces, bounds, run = [], [0], 0
+                for start, end in zip(cu_seqlens[:-1], cu_seqlens[1:], strict=True):
+                    seg = tokens[start:end]
+                    rem = seg.numel() % bt
+                    if rem:
+                        seg = F.pad(seg, (0, bt - rem), value=pad_token_id)
+                    pieces.append(seg)
+                    run += seg.numel()
+                    bounds.append(run)
+                if len(pieces) > 1:
+                    tokens = torch.cat(pieces)
+                    cu_seqlens = bounds
+
+                # (b) filler slots, each a multiple of bt, up to the next pad_size multiple
+                n_real = len(cu_seqlens) - 1
+                assert n_real < max_seg, f'{n_real} segments do not fit {max_seg} slots'
+                n_fill = max_seg - n_real
+                cur = cu_seqlens[-1]
+                need = cur + n_fill * bt
+                total = ((need + pad_size - 1) // pad_size) * pad_size
+                chunks = (total - cur) // bt
+                base, rem = divmod(chunks, n_fill)
+                assert base >= 1, f'filler budget {chunks} chunks for {n_fill} slots'
+                for i in range(n_fill):
+                    cur += bt * (base + (1 if i < rem else 0))
+                    cu_seqlens.append(cur)
+                extra = total - tokens.numel()
+                if extra:
+                    tokens = F.pad(tokens, (0, extra), value=pad_token_id)
+                # publish the pack length (a Python int) for the capture-side index builders
+                globals()['_CG_PACK_TOTAL'] = int(total)
+
             # thd requires the cu_seqlens to be of the origin length
             cu_seqlens_host = tuple(boundary * cp_size for boundary in cu_seqlens)
             # pinned + non-blocking: a pageable copy would wait for the previous microbatch's backward
@@ -310,6 +354,9 @@ def get_batch(
 
         # from the host copy: reading the device tensor back would wait for the previous microbatch's backward
         max_seqlen = max(end - start for start, end in zip(cu_seqlens_host[:-1], cu_seqlens_host[1:], strict=True))
+        if os.environ.get('Q38_CG_STATIC') == '1':
+            # constant grid input: the padded pack length, not the longest real sequence
+            max_seqlen = tokens.size(-1) if tokens.dim() > 1 else tokens.numel()
 
         tokens = tokens.unsqueeze(0)
 
@@ -373,6 +420,14 @@ def get_batch(
         pad=pad,
         allgather_cp=allgather_cp,
     )
+    if (
+        os.environ.get('Q38_CG_STATIC') == '1'
+        and input_loss_masks.shape[-1] != tokens.shape[-1]
+    ):
+        # [dsf] the filler segments added for a static launch shape are not supervised
+        input_loss_masks = F.pad(
+            input_loss_masks, (0, tokens.shape[-1] - input_loss_masks.shape[-1]), value=0
+        )
     assert (
         input_loss_masks.shape == tokens.shape
     ), f"input_loss_masks.shape: {input_loss_masks.shape}, tokens.shape: {tokens.shape}"
@@ -460,6 +515,47 @@ class DataIterator:
         else:
             self.offset += self.micro_batch_size
         return batch
+
+    def __iter__(self) -> "DataIterator":
+        return self
+
+    def __next__(self) -> dict[str, list[object] | None]:
+        # [dsf] FullCudaGraphWrapper prefetches with next(iterator); miles only had get_next(keys),
+        # which needs the caller to know the keys. Reuse the keys of the first call.
+        if self.micro_batch_indices is not None:
+            if self.offset >= len(self.micro_batch_indices):
+                raise StopIteration
+        else:
+            step = self.micro_batch_size or 1
+            if self.offset + step > self._cg_sample_len():
+                raise StopIteration
+        # key validity depends on this microbatch's sample indices, so it is recomputed per call
+        return self._cg_next_full()
+
+    def _cg_sample_len(self) -> int:
+        lens = [len(v) for v in self.rollout_data.values() if isinstance(v, (list, tuple))]
+        return max(lens) if lens else 0
+
+    def _cg_len(self) -> int:
+        if self.micro_batch_indices is not None:
+            return len(self.micro_batch_indices)
+        size = self.micro_batch_size or 1
+        return self._cg_sample_len() // size
+
+    def _cg_next_full(self) -> dict[str, list[object] | None]:
+        # only per-sample fields: rollout_data also holds scalars/schedules (num_rollouts,
+        # dynamic_global_batch_size) that cannot be indexed with a sample index
+        idx = None
+        if self.micro_batch_indices is not None and self.offset < len(self.micro_batch_indices):
+            idx = self.micro_batch_indices[self.offset]
+        hi = (max(idx) + 1) if idx else None
+        keys = [
+            k
+            for k, v in self.rollout_data.items()
+            if isinstance(v, list) and (hi is None or len(v) >= hi)
+        ]
+        self._cg_keys = keys
+        return self.get_next(keys)
 
     def reset(self) -> "DataIterator":
         """Reset internal offset to the start and return self."""

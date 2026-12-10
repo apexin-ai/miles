@@ -260,7 +260,7 @@ def _host_boundaries(packed_seq_params, total, *, cp=False):
 
 def get_qwen38_vision_model_provider(pre_process=True, post_process=True, vp_stage=None, *, args):
     from miles.backends.megatron_utils.model_provider import get_model_provider_func
-    from miles_plugins.models.qwen3_8_next.model_provider import _install_ple_context_hooks
+    from miles_plugins.models.qwen3_8_next.model_provider import _install_ple_context_hooks, _install_qwen38_perf_hooks
 
     if args.qkv_format != "thd" or (args.context_parallel_size != 1 and not args.allgather_cp):
         # Under --allgather-cp every CP rank holds one contiguous slice of the packed stream (wire_visual places
@@ -295,4 +295,5 @@ def get_qwen38_vision_model_provider(pre_process=True, post_process=True, vp_sta
         enable_mtp_training=args.enable_mtp_training,
     )
     _install_ple_context_hooks(model)
+    _install_qwen38_perf_hooks(model)
     return model

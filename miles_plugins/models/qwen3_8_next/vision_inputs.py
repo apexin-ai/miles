@@ -2,6 +2,8 @@
 
 from copy import deepcopy
 
+import os
+
 import torch
 
 INTEGER_FINAL_INSTRUCTION = (
@@ -142,7 +144,11 @@ def packed_rope_positions(
     if any(b <= a for a, b in zip(bounds, bounds[1:], strict=False)):
         raise ValueError("cu_seqlens must be strictly increasing")
     segments = len(bounds) - 1
-    if not 1 <= rows <= segments or segments - rows > 1:
+    # [dsf] Q38_CG_STATIC: a static launch shape fills the remaining cu_seqlens slots with short
+    # dummy segments, so more than one segment may follow the real rows. Those slots are never
+    # supervised (loss_mask 0), so they keep the zero positions they are initialised with.
+    _fillers_ok = os.environ.get('Q38_CG_STATIC') == '1'
+    if not 1 <= rows <= segments or (segments - rows > 1 and not _fillers_ok):
         raise ValueError(f"{rows} rows do not fit cu_seqlens of {segments} segments (rows, then at most one pad)")
     end_of_rows = bounds[rows]
     out = torch.zeros((total, 3), dtype=torch.long, device=ids.device)
