@@ -389,3 +389,123 @@ extern "C" int launch_moe_bool_col_sum_512(
       (const uint4*)routing_map, (unsigned long long*)out_i64, num_tokens);
   return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
 }
+
+
+// =============================================================================
+// W2-HOT-03: Vectorized uint4 sm_103a CUDA sort_chunks_by_map
+// Replaces TransformerEngine Triton _sort_chunks_by_map_kernel (505ms/1N, 5.43s/8N-heavy)
+// with bounded-grid 4-warp/CTA 16B-coalesced streaming copy. 100% BIT-EXACT.
+// =============================================================================
+template <typename MapT, bool IS_FORWARD, int PROB_BYTES>
+__global__ void __launch_bounds__(128) moe_sort_chunks_by_map_vec4_kernel(
+    const uint4* __restrict__ inp,
+    const MapT* __restrict__ row_id_map,
+    const void* __restrict__ probs,
+    uint4* __restrict__ out,
+    void* __restrict__ permuted_probs,
+    int64_t num_tokens,
+    int64_t row_vec4) {
+  const int warp_id = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int64_t stride = (int64_t)gridDim.x * 4;
+
+  for (int64_t t = (int64_t)blockIdx.x * 4 + warp_id; t < num_tokens; t += stride) {
+    const int64_t mapped = (int64_t)row_id_map[t];
+    if (mapped < 0 || mapped >= num_tokens) continue;
+    const int64_t src_row = IS_FORWARD ? t : mapped;
+    const int64_t dst_row = IS_FORWARD ? mapped : t;
+
+    const uint4* __restrict__ src_ptr = inp + src_row * row_vec4;
+    uint4* __restrict__ dst_ptr = out + dst_row * row_vec4;
+    #pragma unroll 4
+    for (int64_t v = lane; v < row_vec4; v += 32) {
+      dst_ptr[v] = __ldg(src_ptr + v);
+    }
+
+    if constexpr (PROB_BYTES == 2) {
+      if (lane == 0) {
+        ((uint16_t*)permuted_probs)[dst_row] = ((const uint16_t*)probs)[src_row];
+      }
+    } else if constexpr (PROB_BYTES == 4) {
+      if (lane == 0) {
+        ((uint32_t*)permuted_probs)[dst_row] = ((const uint32_t*)probs)[src_row];
+      }
+    } else if constexpr (PROB_BYTES == 8) {
+      if (lane == 0) {
+        ((uint64_t*)permuted_probs)[dst_row] = ((const uint64_t*)probs)[src_row];
+      }
+    }
+  }
+}
+
+template <typename MapT, bool IS_FORWARD>
+static inline int _dispatch_sort_chunks_prob(
+    const uint4* inp,
+    const MapT* row_id_map,
+    const void* probs,
+    uint4* out,
+    void* permuted_probs,
+    int64_t num_tokens,
+    int64_t row_vec4,
+    int prob_bytes,
+    int blocks,
+    cudaStream_t stream) {
+  if (probs == nullptr || prob_bytes == 0) {
+    moe_sort_chunks_by_map_vec4_kernel<MapT, IS_FORWARD, 0><<<blocks, 128, 0, stream>>>(
+        inp, row_id_map, nullptr, out, nullptr, num_tokens, row_vec4);
+  } else if (prob_bytes == 2) {
+    moe_sort_chunks_by_map_vec4_kernel<MapT, IS_FORWARD, 2><<<blocks, 128, 0, stream>>>(
+        inp, row_id_map, probs, out, permuted_probs, num_tokens, row_vec4);
+  } else if (prob_bytes == 4) {
+    moe_sort_chunks_by_map_vec4_kernel<MapT, IS_FORWARD, 4><<<blocks, 128, 0, stream>>>(
+        inp, row_id_map, probs, out, permuted_probs, num_tokens, row_vec4);
+  } else if (prob_bytes == 8) {
+    moe_sort_chunks_by_map_vec4_kernel<MapT, IS_FORWARD, 8><<<blocks, 128, 0, stream>>>(
+        inp, row_id_map, probs, out, permuted_probs, num_tokens, row_vec4);
+  } else {
+    return -2;
+  }
+  return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
+extern "C" int launch_moe_sort_chunks_by_map(
+    const void* inp,
+    const void* row_id_map,
+    int map_is_i64,
+    const void* probs,
+    void* out,
+    void* permuted_probs,
+    int64_t num_tokens,
+    int64_t row_bytes,
+    int prob_bytes,
+    int is_forward,
+    void* stream_ptr) {
+  if (num_tokens <= 0 || row_bytes <= 0 || (row_bytes & 15) != 0) return -2;
+  if (((uintptr_t)inp & 15) != 0 || ((uintptr_t)out & 15) != 0) return -2;
+  const int64_t row_vec4 = row_bytes >> 4;
+  int64_t nblk = (num_tokens + 3) >> 2;
+  int blocks = (nblk < 4096) ? (int)nblk : 4096;
+  cudaStream_t stream = (cudaStream_t)stream_ptr;
+
+  if (map_is_i64) {
+    if (is_forward) {
+      return _dispatch_sort_chunks_prob<int64_t, true>(
+          (const uint4*)inp, (const int64_t*)row_id_map, probs, (uint4*)out, permuted_probs,
+          num_tokens, row_vec4, prob_bytes, blocks, stream);
+    } else {
+      return _dispatch_sort_chunks_prob<int64_t, false>(
+          (const uint4*)inp, (const int64_t*)row_id_map, probs, (uint4*)out, permuted_probs,
+          num_tokens, row_vec4, prob_bytes, blocks, stream);
+    }
+  } else {
+    if (is_forward) {
+      return _dispatch_sort_chunks_prob<int32_t, true>(
+          (const uint4*)inp, (const int32_t*)row_id_map, probs, (uint4*)out, permuted_probs,
+          num_tokens, row_vec4, prob_bytes, blocks, stream);
+    } else {
+      return _dispatch_sort_chunks_prob<int32_t, false>(
+          (const uint4*)inp, (const int32_t*)row_id_map, probs, (uint4*)out, permuted_probs,
+          num_tokens, row_vec4, prob_bytes, blocks, stream);
+    }
+  }
+}

@@ -189,7 +189,7 @@ def _get_hc_weights_f32(w_down: torch.Tensor, w_up: torch.Tensor, w_inject: torc
     Keyed on (data_ptr, _version) AND cleared explicitly on optimizer.step().
     """
     global _HC_W_CACHE_LOGGED
-    if __import__("os").environ.get("MILES_HC_WEIGHT_F32_CACHE", "0") != "1":
+    if __import__("os").environ.get("MILES_HC_WEIGHT_F32_CACHE", "1") != "1":
         return None
     if not _HC_W_CACHE_LOGGED:
         _HC_W_CACHE_LOGGED = True

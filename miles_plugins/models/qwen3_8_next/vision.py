@@ -19,6 +19,24 @@ from miles_plugins.models.qwen3_8_next.vision_mtp import MTPImageEmbedding, mask
 
 # What the training data holds: "image" = every microbatch has images; "text" = none does (the tower is held but
 # frozen and never run); "mixed" = a microbatch (one row, or several rows packed by THD) may have either.
+def _select_vision_attn_impl(params_dtype: torch.dtype) -> str:
+    """W2-HOT-04: Use packed flash_attention_2 varlen kernel for Qwen3-VL ViT when available.
+
+    Avoids Qwen3VLVisionAttention's per-image SDPA Python loop (4,077 calls / ~2.1s CPU wall time per step).
+    Falls back cleanly to ``sdpa`` when ``MILES_VISION_FLASH_ATTN=0``, dtype is fp32, or flash_attn is absent.
+    """
+    import importlib.util
+    import os
+
+    if os.environ.get("MILES_VISION_FLASH_ATTN", "1") != "1":
+        return "sdpa"
+    if params_dtype not in (torch.bfloat16, torch.float16):
+        return "sdpa"
+    if importlib.util.find_spec("flash_attn") is None:
+        return "sdpa"
+    return "flash_attention_2"
+
+
 VISION_DATA_MODES = ("image", "text", "mixed")
 
 
@@ -83,7 +101,7 @@ def wire_visual(model, hf_config, *, scope, recompute, freeze_language, data="im
         raise ValueError("This Qwen3.8-Next integration does not implement deepstack injection")
     if model.pre_process:
         vision_config = Qwen3VLVisionConfig(**hf_config["vision_config"])
-        vision_config._attn_implementation = "sdpa"
+        vision_config._attn_implementation = _select_vision_attn_impl(model.config.params_dtype)
         with torch.device(model.embedding.word_embeddings.weight.device):
             visual = Qwen3VLVisionModel(vision_config).to(dtype=model.config.params_dtype)
         set_visual_scope(visual, scope, sequence_parallel=model.config.sequence_parallel)

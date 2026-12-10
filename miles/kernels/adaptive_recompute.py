@@ -58,6 +58,16 @@ def _all_reduce_max_groups(x: torch.Tensor, group_order: Tuple[str, ...]) -> Non
             dist.all_reduce(x, op=dist.ReduceOp.MAX, group=g)
 
 
+_MEMINFO_CACHE: dict[int, Tuple[int, int, int, int]] = {}
+_MEMINFO_STEP_GEN: int = 0
+
+
+def _reset_meminfo_cache() -> None:
+    """Advance per-step generation so cudaMemGetInfo is refreshed at most once per step (W2-HOT-02)."""
+    global _MEMINFO_STEP_GEN
+    _MEMINFO_STEP_GEN += 1
+
+
 def _measure_true_used_mib_and_total_gib(dev: torch.device) -> Tuple[int, float]:
     if dev.type != "cuda":
         return 0, 0.0
@@ -65,8 +75,26 @@ def _measure_true_used_mib_and_total_gib(dev: torch.device) -> Tuple[int, float]
     # true_used = memory_allocated + non_pytorch_driver_used
     alloc_b = torch.cuda.memory_allocated(dev)
     res_b = torch.cuda.memory_reserved(dev)
+    use_cache = os.environ.get("MILES_ADAPTIVE_RECOMPUTE_CACHE_MEMINFO", "1") == "1"
+    dev_idx = getattr(dev, "index", None)
+    if dev_idx is None:
+        dev_idx = 0
+    if use_cache:
+        entry = _MEMINFO_CACHE.get(dev_idx)
+        if entry is not None:
+            gen, total_b, non_torch_b, last_res_b = entry
+            # Fail-closed: refresh if new step, reserved jumped >2 GiB, or within 72 GiB of physical ceiling.
+            if (
+                gen == _MEMINFO_STEP_GEN
+                and res_b <= last_res_b + (2 << 30)
+                and (alloc_b + non_torch_b) < (total_b - (72 << 30))
+            ):
+                true_used_mib = int((alloc_b + non_torch_b + (1 << 20) - 1) >> 20)
+                return true_used_mib, float(total_b) / float(1 << 30)
     free_b, total_b = torch.cuda.mem_get_info(dev)
     non_torch_b = max(0, (total_b - free_b) - res_b)
+    if use_cache:
+        _MEMINFO_CACHE[dev_idx] = (_MEMINFO_STEP_GEN, total_b, non_torch_b, res_b)
     true_used_mib = int((alloc_b + non_torch_b + (1 << 20) - 1) >> 20)
     return true_used_mib, float(total_b) / float(1 << 30)
 
@@ -182,6 +210,7 @@ def prepare_step_schedule(
     """Prepare per-step adaptive recompute sync context before forward_backward_func."""
     global _STEP_CTX
     _STEP_CTX = None
+    _reset_meminfo_cache()
     if not is_enabled():
         return {"mode": "disabled"}
 

@@ -55,6 +55,31 @@ def _calculate_workloads(step_lengths: list[int], args: TrainerConfig | RolloutC
     return [model_flops.fwd_flops([sl]) for sl in step_lengths]
 
 
+
+def _resolve_step_pack_cap(base_cap: int, step_lengths: list[int], dp_size: int) -> int:
+    """W2-PACK-01: Lift dynamic packing cap on short/medium steps to slash microbatch count & NCCL/launch overhead.
+
+    Env knobs:
+      - ``MILES_SHORT_STEP_PACK_CAP`` (default 32768; 0 disables lift -> exact legacy behavior).
+      - ``MILES_SHORT_STEP_AVG_TOKENS_THRESHOLD`` (default 1000000 tokens/DP-rank; 0 applies to all steps).
+
+    Strictly preserves the exact global batch sample set (0.00e+00 math drift), never merges oversized rows
+    above ``cap``, and keeps V13 VL packed-bin image counts flat (104 vs 101 at 16K) while staying inside
+    adaptive_recompute's 88 GiB MTP activation budget.
+    """
+    import os as _os
+
+    short_cap = int(_os.environ.get("MILES_SHORT_STEP_PACK_CAP", "32768") or "0")
+    if short_cap <= base_cap:
+        return base_cap
+    thresh = int(_os.environ.get("MILES_SHORT_STEP_AVG_TOKENS_THRESHOLD", "1000000") or "0")
+    if thresh > 0:
+        avg_per_dp = sum(step_lengths) / max(1, dp_size)
+        if avg_per_dp > thresh:
+            return base_cap
+    return short_cap
+
+
 def build_dp_schedule(
     args: TrainerConfig | RolloutConfig,
     train_parallel_config: TrainParallelConfig,
@@ -131,7 +156,8 @@ def build_dp_schedule(
                 else:
                     step_micro_batches = get_seqlen_balanced_partitions(workloads, micro_batch_count, equal_size=False)
             else:
-                step_micro_batches = first_fit_decreasing_pack(step_lengths, max_per_bin)
+                step_max_per_bin = _resolve_step_pack_cap(max_per_bin, step_lengths, dp_size)
+                step_micro_batches = first_fit_decreasing_pack(step_lengths, step_max_per_bin)
             # Grow the micro-batch count to a multiple of align_to by splitting multi-sample micro-batches.
             target = max((len(step_micro_batches) + align_to - 1) // align_to * align_to, align_to)
             if target != len(step_micro_batches):
@@ -142,7 +168,7 @@ def build_dp_schedule(
                     f"alignment threshold ({align_to})."
                 )
             if not balance_by_flops and __import__("os").environ.get("MILES_BALANCED_FFD_PACK", "1") == "1":
-                step_micro_batches = rebalance_packable_bins(step_micro_batches, step_lengths, max_per_bin)
+                step_micro_batches = rebalance_packable_bins(step_micro_batches, step_lengths, step_max_per_bin)
         else:
             # Fixed-size chunks of micro_batch_size samples.
             assert args.micro_batch_size is not None

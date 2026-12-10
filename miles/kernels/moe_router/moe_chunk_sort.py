@@ -19,12 +19,14 @@ _LIB_TRIED = False
 _INSTALLED = False
 _ORIG_MAKE_MAP = None
 _ORIG_MAKE_ROW_ID_MAP = None
+_ORIG_SORT_CHUNKS = None
 _LOCAL_SO = Path(__file__).resolve().parent / "lib_moe_chunk_sort.so"
 _LOCAL_CU = Path(__file__).resolve().parent / "moe_chunk_sort.cu"
 _REQ_SYMS = (
     "launch_moe_make_chunk_sort_map",
     "launch_moe_make_row_id_map",
     "launch_moe_bool_col_sum_512",
+    "launch_moe_sort_chunks_by_map",
 )
 
 
@@ -52,6 +54,13 @@ def _get_lib():
                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
             ]
             lib.launch_moe_bool_col_sum_512.restype = ctypes.c_int
+            if hasattr(lib, "launch_moe_sort_chunks_by_map"):
+                lib.launch_moe_sort_chunks_by_map.argtypes = [
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
+                    ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+                ]
+                lib.launch_moe_sort_chunks_by_map.restype = ctypes.c_int
             _LIB = lib
     return _LIB
 
@@ -354,9 +363,63 @@ def _install_gpu_splits_hook() -> bool:
     return True
 
 
+
+@torch.compiler.disable
+def _cuda_sort_chunks_by_map(
+    inp: torch.Tensor,
+    row_id_map: torch.Tensor,
+    probs: torch.Tensor,
+    num_tokens: int,
+    hidden_size: int,
+    is_forward: bool,
+):
+    row_bytes = int(hidden_size) * int(inp.element_size())
+    if (
+        num_tokens <= 0
+        or hidden_size <= 0
+        or (row_bytes & 15) != 0
+        or not inp.is_cuda
+        or not row_id_map.is_cuda
+        or row_id_map.dtype not in (torch.int32, torch.int64)
+        or (probs is not None and (not probs.is_cuda or probs.element_size() not in (2, 4, 8)))
+    ):
+        return _ORIG_SORT_CHUNKS(inp, row_id_map, probs, num_tokens, hidden_size, is_forward)
+
+    lib = _get_lib()
+    if lib is None or not hasattr(lib, "launch_moe_sort_chunks_by_map"):
+        return _ORIG_SORT_CHUNKS(inp, row_id_map, probs, num_tokens, hidden_size, is_forward)
+
+    if not inp.is_contiguous():
+        inp = inp.contiguous()
+    if not row_id_map.is_contiguous():
+        row_id_map = row_id_map.contiguous()
+    if probs is not None and not probs.is_contiguous():
+        probs = probs.contiguous()
+
+    output = torch.empty((num_tokens, hidden_size), dtype=inp.dtype, device=inp.device)
+    permuted_probs = torch.empty((num_tokens,), dtype=probs.dtype, device=probs.device) if probs is not None else None
+    stream = torch.cuda.current_stream(inp.device).cuda_stream
+    rc = lib.launch_moe_sort_chunks_by_map(
+        inp.data_ptr(),
+        row_id_map.data_ptr(),
+        1 if row_id_map.dtype == torch.int64 else 0,
+        probs.data_ptr() if probs is not None else 0,
+        output.data_ptr(),
+        permuted_probs.data_ptr() if permuted_probs is not None else 0,
+        int(num_tokens),
+        int(row_bytes),
+        int(probs.element_size()) if probs is not None else 0,
+        1 if is_forward else 0,
+        ctypes.c_void_p(stream),
+    )
+    if rc != 0:
+        return _ORIG_SORT_CHUNKS(inp, row_id_map, probs, num_tokens, hidden_size, is_forward)
+    return output, permuted_probs
+
+
 def maybe_install() -> bool:
     """Install CUDA permutation map hooks on TransformerEngine if MILES_MOE_CHUNK_SORT_CUDA=1."""
-    global _INSTALLED, _ORIG_MAKE_MAP, _ORIG_MAKE_ROW_ID_MAP
+    global _INSTALLED, _ORIG_MAKE_MAP, _ORIG_MAKE_ROW_ID_MAP, _ORIG_SORT_CHUNKS
     if _INSTALLED or not is_enabled():
         return _INSTALLED
     try:
@@ -369,6 +432,9 @@ def maybe_install() -> bool:
     _ORIG_MAKE_ROW_ID_MAP = te_triton_perm.make_row_id_map
     te_triton_perm.make_chunk_sort_map = _cuda_make_chunk_sort_map
     te_triton_perm.make_row_id_map = _cuda_make_row_id_map
+    if os.environ.get("MILES_MOE_SORT_CHUNKS_CUDA", "1") == "1" and hasattr(te_triton_perm, "sort_chunks_by_map"):
+        _ORIG_SORT_CHUNKS = te_triton_perm.sort_chunks_by_map
+        te_triton_perm.sort_chunks_by_map = _cuda_sort_chunks_by_map
     _install_col_sum_hooks()
     _install_pinned_dtoh_hook()
     _install_gpu_splits_hook()

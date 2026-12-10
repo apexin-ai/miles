@@ -451,6 +451,11 @@ class MegatronTrainRayActor(TrainRayActor):
             self._load_auxiliary_checkpoints()
             self._switch_model("actor")
 
+        from miles.backends.megatron_utils import async_ckpt as _async_ckpt
+
+        if _async_ckpt.is_enabled(async_save_requested=bool(self.args.backend.async_save)):
+            _async_ckpt.install_forkfree_async_ckpt()
+
         # empty cache after initialization
         clear_memory()
 
@@ -479,6 +484,15 @@ class MegatronTrainRayActor(TrainRayActor):
             return
 
         maybe_finalize_async_save(blocking=True)
+
+    def _poll_pending_async_save(self) -> None:
+        if not self.args.backend.async_save:
+            return
+
+        from megatron.training.async_utils import is_empty_async_queue
+
+        if not is_empty_async_queue():
+            maybe_finalize_async_save(blocking=False)
 
     @with_logs
     @timer
@@ -892,6 +906,7 @@ class MegatronTrainRayActor(TrainRayActor):
             extra_metrics=self.weight_updater.pop_metrics() if self.weight_updater is not None else {},
         )
 
+        self._poll_pending_async_save()
         self._heartbeat.bump()
         return TrainStepOutput(outcome=train_step_outcome)
 
@@ -937,14 +952,10 @@ class MegatronTrainRayActor(TrainRayActor):
             assert self.snapshot_publisher is not None, "HF export requires a snapshot publisher"
             save_hf_model(self.args, rollout_id, self.model, publisher=self.snapshot_publisher)
 
-        if force_sync:
-            self._finalize_pending_async_save()
-
-        if (x := self.args.custom_megatron_post_save_hook_path) is not None and dist.get_rank() == 0:
-            self._finalize_pending_async_save()
-
+        if (x := self.args.custom_megatron_post_save_hook_path) is not None:
             from megatron.training.checkpointing import get_checkpoint_name
 
+            from miles.backends.megatron_utils import async_ckpt as _async_ckpt
             from miles.utils.function_registry import load_function
 
             checkpoint_dir = get_checkpoint_name(self.args.backend.save, rollout_id, return_base_dir=True)
@@ -955,7 +966,22 @@ class MegatronTrainRayActor(TrainRayActor):
             )
             post_save_hook = load_function(x)
             fn_args = compute_custom_function_config(self.args, x)
-            post_save_hook(fn_args, rollout_id, checkpoint_dir, hf_checkpoint_dir)
+
+            def _run_post_save_on_rank0() -> None:
+                if dist.get_rank() == 0:
+                    post_save_hook(fn_args, rollout_id, checkpoint_dir, hf_checkpoint_dir)
+
+            if self.args.backend.async_save:
+                attached = _async_ckpt.register_post_save_finalize_fn(_run_post_save_on_rank0)
+                if force_sync:
+                    # Collective across ALL ranks (fixes legacy rank-0-only finalize deadlock).
+                    self._finalize_pending_async_save()
+                if not attached:
+                    _run_post_save_on_rank0()
+            else:
+                _run_post_save_on_rank0()
+        elif force_sync:
+            self._finalize_pending_async_save()
 
     @with_logs
     @timer

@@ -75,6 +75,20 @@ class Qwen38NextLinearAttention(Qwen35LinearAttention):
         self.input_layernorm = torch.nn.Identity()
 
 
+def _resolve_hc_fused_enabled(args) -> bool:
+    """W2-HOT-01: Enable fused sm_103a HC by default when lib_hc_fused_cuda.so is active (MILES_HC_FUSED_DEFAULT=1)."""
+    if bool(getattr(args, "qwen38_hc_fused", False)):  # config-access-exempt: hand-built test args may omit the knob
+        return True
+    if __import__("os").environ.get("MILES_HC_FUSED_DEFAULT", "1") != "1":
+        return False
+    try:
+        from miles.kernels.hyper_connection import hc_fused_cuda as _hc_cu
+
+        return bool(_hc_cu.is_enabled())
+    except Exception:
+        return False
+
+
 def _apply_qwen3_8_next_config(config, text_config) -> None:
     """Put the Qwen3.8-Next fields on a TransformerConfig built from argparse.
 
@@ -131,9 +145,7 @@ def get_qwen3_8_next_spec(args, config, vp_stage=None):
     config.qwen3_8_next_hc_matmul_precision = getattr(
         args, "qwen38_hc_matmul_precision", "fp32"
     )  # config-access-exempt: hand-built test args may omit the knob
-    config.qwen3_8_next_hc_fused = bool(
-        getattr(args, "qwen38_hc_fused", False)
-    )  # config-access-exempt: hand-built test args may omit the knob
+    config.qwen3_8_next_hc_fused = _resolve_hc_fused_enabled(args)
     if getattr(args, "qwen38_fla_conv_pinned", False):  # config-access-exempt: hand-built test args may omit the knob
         from miles_plugins.models.qwen3_8_next.ops.fla_conv_tuning import pin_fla_autotune
 

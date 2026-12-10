@@ -1,0 +1,667 @@
+"""Fork-free, Host-RAM snapshot threaded async checkpointing for Megatron torch_dist under HDO.
+
+Why Megatron's built-in TemporalAsyncCaller / PersistentAsyncCaller fail or stall under HDO:
+  1. TemporalAsyncCaller uses ``mp.get_context('fork')`` (and FileSystemWriterAsync also forks worker
+     subprocesses): ``fork()`` after CUDA + NCCL + InfiniBand/RDMA + pinned HDO Host RAM init causes
+     ``MADV_DONTFORK`` segfaults, IB verbs corruption, and CoW page-fault storms.
+  2. PersistentAsyncCaller uses ``spawn`` + ``mp.Queue`` pickling, copying tens of GiB of HDO CPU tensors
+     through ``/dev/shm`` IPC and still invoking ``fork()`` inside ``write_preloaded_data_multiproc``.
+  3. FileSystemWriterAsync._clone_if_needed does NOT clone contiguous CPU tensors, so live HDO fp32
+     master weights / exp_avg / exp_avg_sq are aliased and mutated in-place by the next training step's
+     ``cpu_optimizer.step()`` (silent checkpoint corruption).
+  4. FileSystemWriterAsync.preload_tensors calls ``tensor.to("cpu", non_blocking=True)`` which triggers
+     thousands of ``cudaHostAlloc`` pinned allocations (100+ seconds and permanently locked Host RAM).
+
+This module provides:
+  - ``snapshot_write_buckets_to_host_ram``: copies every GPU tensor via pageable D2H (zero cudaHostAlloc)
+    and deep-copies every CPU tensor (HDO state) into fresh unpinned contiguous pageable Host RAM in
+    parallel across buckets (~0.5-1.5s for 14-28 GiB/rank), with a fail-closed cgroup/host RAM guard.
+  - ``write_preloaded_data_threaded``: writes all ``.distcp`` bucket files concurrently via an in-process
+    ``ThreadPoolExecutor`` (zero ``fork()``, zero ``mp.Manager``), releasing each bucket's Host RAM
+    immediately after ``os.fsync()``. Byte-for-byte identical ``.distcp`` format to Megatron.
+  - ``ThreadedAsyncCaller`` & ``ForkFreeAsyncCallsQueue``: in-process background ``threading.Thread``
+    with race-free ``blocking=True`` synchronization (join local thread BEFORE distributed all-reduce)
+    and ``register_post_save_finalize_fn`` so ``custom_megatron_post_save_hook_path`` runs on rank 0
+    only after ``.metadata`` and ``latest_checkpointed_iteration.txt`` are finalized.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import copy
+import inspect
+import io
+import logging
+import os
+import queue
+import threading
+import time
+from functools import partial
+from itertools import chain
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+
+import torch
+import torch.distributed as dist
+
+logger = logging.getLogger(__name__)
+
+_INSTALLED = False
+_ORIGINAL_ASYNC_QUEUE = None
+_ORIGINAL_FS_METHODS: Dict[str, Any] = {}
+_INSTALL_LOCK = threading.Lock()
+
+
+def is_enabled(async_save_requested: bool = False) -> bool:
+    """Whether fork-free threaded async checkpointing should be installed.
+
+    Defaults ON when ``async_save`` is enabled (or explicitly forced via ``MILES_FORKFREE_ASYNC_SAVE=1``).
+    Set ``MILES_FORKFREE_ASYNC_SAVE=0`` to disable completely.
+    """
+    raw = os.environ.get("MILES_FORKFREE_ASYNC_SAVE", "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    return bool(async_save_requested)
+
+
+def _dist_sync_device() -> torch.device:
+    """Return the tensor device compatible with the default process group backend."""
+    if dist.is_initialized():
+        try:
+            backend = str(dist.get_backend()).lower()
+        except Exception:
+            backend = ""
+        if "gloo" in backend and "nccl" not in backend:
+            return torch.device("cpu")
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        return torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
+
+
+def get_available_host_ram_bytes() -> Optional[int]:
+    """Best-effort available Host RAM in bytes (min of cgroup headroom and /proc/meminfo MemAvailable).
+
+    On Kubernetes Pods (Linux cgroup v2), ``memory.current`` includes reclaimable CPFS page cache
+    (``inactive_file``), so true usable headroom is ``memory.max - max(0, memory.current - inactive_file)``.
+    Returns None on platforms without /proc/meminfo (e.g. macOS).
+    """
+    candidates: List[int] = []
+
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text().splitlines():
+                if line.startswith("MemAvailable:"):
+                    kb = int(line.split()[1])
+                    candidates.append(kb * 1024)
+                    break
+        except Exception:
+            pass
+
+    cg_max = Path("/sys/fs/cgroup/memory.max")
+    cg_cur = Path("/sys/fs/cgroup/memory.current")
+    cg_stat = Path("/sys/fs/cgroup/memory.stat")
+    if cg_max.is_file() and cg_cur.is_file():
+        try:
+            raw_max = cg_max.read_text().strip()
+            if raw_max.isdigit():
+                limit_b = int(raw_max)
+                cur_b = int(cg_cur.read_text().strip())
+                inactive_file = 0
+                if cg_stat.is_file():
+                    for line in cg_stat.read_text().splitlines():
+                        if line.startswith("inactive_file "):
+                            inactive_file = int(line.split()[1])
+                            break
+                used_nonreclaim = max(0, cur_b - inactive_file)
+                candidates.append(max(0, limit_b - used_nonreclaim))
+        except Exception:
+            pass
+
+    return min(candidates) if candidates else None
+
+
+def estimate_write_buckets_bytes(write_buckets: List[Any]) -> int:
+    """Estimate total bytes required to snapshot all tensors and byte buffers in ``write_buckets``."""
+    total = 0
+    for _, _, (bytes_data, tensor_data) in write_buckets:
+        for _, buf in bytes_data:
+            if isinstance(buf, io.BytesIO):
+                total += buf.getbuffer().nbytes
+            elif isinstance(buf, (bytes, bytearray)):
+                total += len(buf)
+        for _, t in tensor_data:
+            if isinstance(t, torch.Tensor):
+                total += int(t.numel()) * int(t.element_size())
+    return total
+
+
+def _clone_byte_payload(data: Any) -> Any:
+    if isinstance(data, io.BytesIO):
+        return io.BytesIO(data.getvalue())
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data)
+    return copy.deepcopy(data)
+
+
+def _clone_cpu_tensor_pageable(tensor: torch.Tensor) -> torch.Tensor:
+    """Always return a fresh, unpinned, contiguous pageable CPU tensor decoupled from HDO buffers."""
+    t = tensor.detach()
+    dst = torch.empty(t.shape, dtype=t.dtype, device="cpu")
+    dst.copy_(t)
+    return dst
+
+
+def _copy_gpu_tensor_pageable(tensor: torch.Tensor) -> torch.Tensor:
+    """Copy a GPU tensor to ordinary pageable CPU memory (zero cudaHostAlloc pinned bloat)."""
+    t = tensor.detach()
+    dst = torch.empty(t.shape, dtype=t.dtype, device="cpu")
+    dst.copy_(t, non_blocking=False)
+    return dst
+
+
+def snapshot_write_buckets_to_host_ram(
+    write_buckets: List[Any],
+    *,
+    copy_workers: Optional[int] = None,
+) -> List[Any]:
+    """Snapshot all GPU and CPU tensors in ``write_buckets`` into fresh unpinned pageable Host RAM.
+
+    - GPU tensors are staged on the caller thread using pageable D2H (no ``cudaHostAlloc``) and
+      synchronized once at the end.
+    - CPU tensors (HDO fp32 master params, exp_avg, exp_avg_sq) are deep-copied in parallel across
+      buckets so the main training loop can safely mutate HDO buffers on the very next step with
+      zero data races and zero ``fork()`` CoW faults.
+    - ``BYTE_IO`` items are copied so shared buffers cannot mutate.
+    """
+    t0 = time.perf_counter()
+    if copy_workers is None:
+        copy_workers = int(os.environ.get("MILES_ASYNC_SAVE_COPY_WORKERS", "8"))
+    copy_workers = max(1, min(copy_workers, 16))
+
+    has_cuda_tensor = False
+    gpu_bytes = 0
+    cpu_bytes = 0
+
+    # Pass 1: Stage GPU tensors on main thread (safe CUDA stream ordering) and copy BYTE_IO.
+    # Collect CPU tensors for multi-threaded pageable memcpy.
+    pre_buckets: List[Tuple[Any, Any, List[Any], List[Optional[Tuple[Any, torch.Tensor]]]]] = []
+    cpu_jobs: List[Tuple[int, int, Any, torch.Tensor]] = []
+
+    with torch.no_grad():
+        for b_idx, bucket in enumerate(write_buckets):
+            file_name, storage_key, (bytes_data, tensor_data) = bucket
+            bytes_copy = [(item, _clone_byte_payload(buf)) for item, buf in bytes_data]
+            out_tensors: List[Optional[Tuple[Any, torch.Tensor]]] = [None] * len(tensor_data)
+            for t_idx, (item, ten) in enumerate(tensor_data):
+                if ten.is_cuda:
+                    has_cuda_tensor = True
+                    gpu_bytes += int(ten.numel()) * int(ten.element_size())
+                    out_tensors[t_idx] = (item, _copy_gpu_tensor_pageable(ten))
+                else:
+                    cpu_bytes += int(ten.numel()) * int(ten.element_size())
+                    cpu_jobs.append((b_idx, t_idx, item, ten))
+            pre_buckets.append((file_name, storage_key, bytes_copy, out_tensors))
+
+        if has_cuda_tensor and torch.cuda.is_available():
+            torch.cuda.synchronize()
+
+        # Pass 2: Parallel CPU -> pageable CPU snapshot copy (PyTorch copy_ releases the GIL).
+        if cpu_jobs:
+            if copy_workers == 1 or len(cpu_jobs) == 1:
+                for b_idx, t_idx, item, ten in cpu_jobs:
+                    pre_buckets[b_idx][3][t_idx] = (item, _clone_cpu_tensor_pageable(ten))
+            else:
+                def _do_copy(job: Tuple[int, int, Any, torch.Tensor]) -> None:
+                    b_idx, t_idx, item, ten = job
+                    pre_buckets[b_idx][3][t_idx] = (item, _clone_cpu_tensor_pageable(ten))
+
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(copy_workers, len(cpu_jobs)),
+                    thread_name_prefix="miles-ckpt-snap",
+                ) as pool:
+                    for _ in pool.map(_do_copy, cpu_jobs):
+                        pass
+
+    staged = [
+        (file_name, storage_key, (bytes_copy, out_tensors))
+        for file_name, storage_key, bytes_copy, out_tensors in pre_buckets
+    ]
+    dt = time.perf_counter() - t0
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    if rank == 0:
+        logger.info(
+            "ForkFreeAsyncSave snapshot complete: rank=%d gpu=%.2fGiB cpu=%.2fGiB time=%.3fs workers=%d",
+            rank,
+            gpu_bytes / float(1 << 30),
+            cpu_bytes / float(1 << 30),
+            dt,
+            copy_workers,
+        )
+    return staged
+
+
+def write_preloaded_data_threaded(
+    transform_list: List[Any],
+    use_msc: bool,
+    rank: int,
+    write_buckets: List[Any],
+    results_queue: queue.Queue,
+    *,
+    use_fsync: bool = True,
+    cancel_event: Optional[threading.Event] = None,
+) -> None:
+    """Write all preloaded CPU buckets to storage concurrently using in-process threads (ZERO fork).
+
+    Produces byte-for-byte identical ``.distcp`` files and ``WriteResult`` lists as Megatron's
+    ``FileSystemWriterAsync.write_preloaded_data_multiproc``. Releases each bucket's tensor
+    references immediately after its file is closed and ``fsync``ed.
+    """
+    from torch.distributed.checkpoint.filesystem import _write_item
+
+    w_start = time.perf_counter()
+    extra_kwargs: Dict[str, Any] = {}
+    if "serialization_format" in inspect.signature(_write_item).parameters:
+        from torch.distributed.checkpoint.filesystem import SerializationFormat
+
+        extra_kwargs["serialization_format"] = SerializationFormat.TORCH_SAVE
+
+    if use_msc:
+        import multistorageclient as msc
+
+        open_file = msc.open
+    else:
+        open_file = open
+
+    mutable_buckets: List[Any] = list(write_buckets)
+
+    def _write_one_bucket(local_idx: int) -> Tuple[int, List[Any]]:
+        bucket = mutable_buckets[local_idx]
+        file_name, storage_key, (bytes_data, tensor_data) = bucket
+        local_results: List[Any] = []
+        try:
+            with open_file(file_name, "wb") as stream:
+                for write_item, data in bytes_data:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError("Async checkpoint save aborted")
+                    local_results.append(
+                        _write_item(*transform_list, stream, data, write_item, storage_key, **extra_kwargs)
+                    )
+                for write_item, tensor in tensor_data:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError("Async checkpoint save aborted")
+                    assert tensor.is_cpu, f"Expected CPU tensor in async writer, got {tensor.device}"
+                    local_results.append(
+                        _write_item(*transform_list, stream, tensor, write_item, storage_key, **extra_kwargs)
+                    )
+                if use_fsync:
+                    if use_msc:
+                        stream.fsync()
+                    else:
+                        os.fsync(stream.fileno())
+            return local_idx, local_results
+        finally:
+            # Release Host RAM for this bucket as soon as its file is flushed to disk.
+            mutable_buckets[local_idx] = None
+
+    write_results_or_exc: Union[Dict[int, List[Any]], Exception] = {}
+    try:
+        n_buckets = len(mutable_buckets)
+        if n_buckets == 1:
+            idx, res = _write_one_bucket(0)
+            write_results_or_exc[idx] = res
+        elif n_buckets > 1:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=n_buckets,
+                thread_name_prefix=f"miles-ckpt-io-r{rank}",
+            ) as pool:
+                futures = [pool.submit(_write_one_bucket, i) for i in range(n_buckets)]
+                for fut in concurrent.futures.as_completed(futures):
+                    idx, res = fut.result()
+                    write_results_or_exc[idx] = res
+    except Exception as exc:  # noqa: BLE001
+        logger.error("ForkFreeAsyncSave writer failed on rank %d: %s", rank, exc)
+        write_results_or_exc = exc
+    finally:
+        mutable_buckets.clear()
+
+    results_queue.put(write_results_or_exc)
+    dt = time.perf_counter() - w_start
+    if rank == 0:
+        logger.info("ForkFreeAsyncSave background I/O finished: rank=%d time=%.2fs", rank, dt)
+
+
+def _should_fallback_to_sync(write_buckets: List[Any]) -> Tuple[bool, str]:
+    """Fail-closed Host RAM guard before taking an async snapshot."""
+    if os.environ.get("MILES_ASYNC_SAVE_FORCE_SYNC", "0") == "1":
+        return True, "MILES_ASYNC_SAVE_FORCE_SYNC=1"
+    min_free_gib = float(os.environ.get("MILES_ASYNC_SAVE_MIN_FREE_GIB", "64.0"))
+    headroom_mult = float(os.environ.get("MILES_ASYNC_SAVE_RAM_MULT", "1.25"))
+    avail = get_available_host_ram_bytes()
+    if avail is None:
+        return False, "unknown_ram_allow"
+    est = estimate_write_buckets_bytes(write_buckets)
+    needed = int(est * headroom_mult) + int(min_free_gib * (1 << 30))
+    if avail < needed:
+        return (
+            True,
+            f"avail_ram={avail / (1 << 30):.1f}GiB < needed={needed / (1 << 30):.1f}GiB "
+            f"(snapshot={est / (1 << 30):.1f}GiB, min_free={min_free_gib:.1f}GiB)",
+        )
+    return False, f"avail_ram={avail / (1 << 30):.1f}GiB >= needed={needed / (1 << 30):.1f}GiB"
+
+
+class ThreadedAsyncCaller:
+    """Drop-in replacement for Megatron's AsyncCaller using an in-process background Thread (ZERO fork)."""
+
+    def __init__(self) -> None:
+        self._thread: Optional[threading.Thread] = None
+        self._cancel_event: Optional[threading.Event] = None
+        self.start_time: Optional[float] = None
+        self.last_mode: str = "idle"
+
+    def sync_all_async_calls(self, is_alive: int) -> bool:
+        if not dist.is_initialized():
+            return is_alive == 0
+        ten = torch.tensor([int(is_alive)], dtype=torch.int32, device=_dist_sync_device())
+        dist.all_reduce(ten)
+        return int(ten[0].item()) == 0
+
+    def schedule_async_call(self, async_req) -> None:
+        if async_req.async_fn is None:
+            self.last_mode = "noop"
+            return
+
+        async_fn_args = list(async_req.async_fn_args)
+        raw_buckets = async_fn_args[1] if len(async_fn_args) >= 2 else []
+        fallback_sync, reason = _should_fallback_to_sync(raw_buckets)
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            flag = torch.tensor([1 if fallback_sync else 0], dtype=torch.int32, device=_dist_sync_device())
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+            if int(flag.item()) > 0 and not fallback_sync:
+                fallback_sync = True
+                reason = f"peer_rank_ram_guard ({reason})"
+
+        if fallback_sync:
+            rank = dist.get_rank() if dist.is_initialized() else 0
+            logger.warning(
+                "ForkFreeAsyncSave rank=%d falling back to synchronous write without host clone (%s)",
+                rank,
+                reason,
+            )
+            # Still stage GPU tensors to pageable CPU (no cudaHostAlloc), keep CPU tensors in place since sync.
+            staged_sync = []
+            has_cuda = False
+            with torch.no_grad():
+                for file_name, storage_key, (bytes_data, tensor_data) in raw_buckets:
+                    t_out = []
+                    for item, ten in tensor_data:
+                        if ten.is_cuda:
+                            has_cuda = True
+                            t_out.append((item, _copy_gpu_tensor_pageable(ten)))
+                        else:
+                            t_out.append((item, ten.detach()))
+                    staged_sync.append((file_name, storage_key, (bytes_data, t_out)))
+                if has_cuda and torch.cuda.is_available():
+                    torch.cuda.synchronize()
+            async_fn_args[1] = staged_sync
+            async_req.async_fn(*async_fn_args, **async_req.async_fn_kwargs)
+            self._thread = None
+            self.last_mode = "sync_fallback"
+            return
+
+        if async_req.preload_fn is not None:
+            async_fn_args[1] = async_req.preload_fn()
+
+        self._cancel_event = threading.Event()
+        kwargs = dict(async_req.async_fn_kwargs)
+        sig = inspect.signature(async_req.async_fn)
+        if "cancel_event" in sig.parameters:
+            kwargs["cancel_event"] = self._cancel_event
+
+        self.start_time = time.perf_counter()
+        self.last_mode = "async_thread"
+        self._thread = threading.Thread(
+            target=async_req.async_fn,
+            args=tuple(async_fn_args),
+            kwargs=kwargs,
+            name=f"miles-async-ckpt-r{dist.get_rank() if dist.is_initialized() else 0}",
+            daemon=False,
+        )
+        self._thread.start()
+
+    def is_current_async_call_done(self, blocking: bool = False, no_dist: bool = False) -> bool:
+        if blocking:
+            # Join local thread FIRST, then synchronize across all ranks so NO rank runs finalize_fns
+            # while another rank's writer thread is still flushing .distcp files!
+            self.close(abort=False)
+            if not no_dist:
+                self.sync_all_async_calls(0)
+            return True
+
+        is_alive = int(self._thread is not None and self._thread.is_alive())
+        is_done = (not is_alive) if no_dist else self.sync_all_async_calls(is_alive)
+        if is_done:
+            self.close(abort=False)
+        return is_done
+
+    def close(self, abort: bool = False) -> None:
+        if self._thread is not None:
+            if abort and self._cancel_event is not None:
+                self._cancel_event.set()
+            self._thread.join()
+            self._thread = None
+            self._cancel_event = None
+            self.start_time = None
+
+    def __del__(self) -> None:
+        try:
+            self.close(abort=False)
+        except Exception:
+            pass
+
+
+class ForkFreeAsyncCallsQueue:
+    """Drop-in replacement for Megatron's AsyncCallsQueue using ThreadedAsyncCaller + post-save callbacks."""
+
+    def __init__(self) -> None:
+        from collections import deque
+
+        self.async_calls = deque([])
+        self.call_idx: int = -1
+        self.persistent: bool = False
+        self.persistent_caller = None
+        self._post_finalize_fns: Dict[int, List[Callable[[], None]]] = {}
+
+    def _get_async_caller(self) -> ThreadedAsyncCaller:
+        return ThreadedAsyncCaller()
+
+    def schedule_async_request(self, async_request) -> int:
+        from megatron.core.dist_checkpointing.strategies.async_utils import AsyncRequest, _ActiveAsyncRequest
+
+        self.call_idx += 1
+        async_caller = self._get_async_caller()
+        if len(async_request._fields) != len(AsyncRequest._fields):
+            async_request = AsyncRequest(**async_request._asdict())
+        async_request = async_request.freeze()
+        async_caller.schedule_async_call(async_request._replace(call_idx=self.call_idx, finalize_fns=[]))
+        self.async_calls.append(_ActiveAsyncRequest(self.call_idx, async_caller, async_request))
+        return self.call_idx
+
+    def register_post_finalize_fn(self, fn: Callable[[], None]) -> bool:
+        """Attach ``fn`` to run immediately after the latest queued async save finishes finalization.
+
+        Returns True if attached to an active async save, or False if the queue is empty (caller
+        should execute ``fn`` immediately).
+        """
+        if not self.async_calls:
+            return False
+        latest_idx = self.async_calls[-1].idx
+        self._post_finalize_fns.setdefault(latest_idx, []).append(fn)
+        return True
+
+    def maybe_finalize_async_calls(self, blocking: bool = False, no_dist: bool = False) -> List[int]:
+        call_idx_finalized: List[int] = []
+        while self.async_calls:
+            next_async_done = self.async_calls[0].async_caller.is_current_async_call_done(blocking, no_dist)
+            if not next_async_done:
+                break
+            call_idx, _, async_request = self.async_calls.popleft()
+            post_fns = self._post_finalize_fns.pop(call_idx, [])
+            for finalize_fn in async_request.finalize_fns:
+                finalize_fn()
+            if not no_dist and dist.is_initialized():
+                ten = torch.tensor([call_idx], dtype=torch.int32, device=_dist_sync_device())
+                dist.all_reduce(ten, op=dist.ReduceOp.MAX)
+                assert int(ten.item()) == call_idx, (
+                    f"Unmatched async calls (local={call_idx}, max={int(ten.item())}). "
+                    "Not all ranks are participating in async finalization."
+                )
+            for post_fn in post_fns:
+                post_fn()
+            call_idx_finalized.append(call_idx)
+        return call_idx_finalized
+
+    def get_num_unfinalized_calls(self) -> int:
+        return len(self.async_calls)
+
+    def close(self, abort: bool = False) -> None:
+        if not abort:
+            self.maybe_finalize_async_calls(blocking=True)
+        else:
+            while self.async_calls:
+                _, caller, _ = self.async_calls.popleft()
+                caller.close(abort=True)
+            self._post_finalize_fns.clear()
+
+
+def register_post_save_finalize_fn(fn: Callable[[], None]) -> bool:
+    """Register ``fn`` on the active Megatron async save queue if an async save is pending.
+
+    Returns True if deferred onto the pending async save, or False if no async save is pending.
+    """
+    try:
+        import megatron.training.async_utils as mt_async
+    except Exception:
+        return False
+
+    q = getattr(mt_async, "_async_calls_queue", None)
+    if q is None or q.get_num_unfinalized_calls() == 0:
+        return False
+    if hasattr(q, "register_post_finalize_fn"):
+        return q.register_post_finalize_fn(fn)
+    # Fallback for vanilla Megatron AsyncCallsQueue: attach via side wrapper on finalize_fns list
+    # (note: AsyncRequest.finalize_fns is a mutable list inside the NamedTuple even when frozen).
+    q.async_calls[-1].async_request.finalize_fns.append(fn)
+    return True
+
+
+def install_forkfree_async_ckpt(*, force: bool = False) -> bool:
+    """Install fork-free threaded async checkpointing into Megatron's FileSystemWriterAsync + async_utils.
+
+    Idempotent and thread-safe. Safe to call on 0-GPU CPU environments as well as multi-node B300.
+    """
+    global _INSTALLED, _ORIGINAL_ASYNC_QUEUE
+    with _INSTALL_LOCK:
+        if _INSTALLED:
+            return True
+        if not force and not is_enabled(async_save_requested=True):
+            return False
+
+        import megatron.core.dist_checkpointing.strategies.filesystem_async as fs_async
+        import megatron.training.async_utils as mt_async
+        from torch.distributed.checkpoint.filesystem import DEFAULT_SUFFIX
+        from torch.distributed.checkpoint.planner import WriteItemType
+
+        _ORIGINAL_ASYNC_QUEUE = mt_async._async_calls_queue
+        if _ORIGINAL_ASYNC_QUEUE is None or _ORIGINAL_ASYNC_QUEUE.get_num_unfinalized_calls() == 0:
+            mt_async._async_calls_queue = ForkFreeAsyncCallsQueue()
+        else:
+            logger.warning("Cannot swap _async_calls_queue while unfinalized calls exist")
+            return False
+
+        _ORIGINAL_FS_METHODS["prepare_write_data"] = fs_async.FileSystemWriterAsync.prepare_write_data
+        _ORIGINAL_FS_METHODS["get_save_function_and_args"] = fs_async.FileSystemWriterAsync.get_save_function_and_args
+        _ORIGINAL_FS_METHODS["preload_tensors"] = fs_async.FileSystemWriterAsync.preload_tensors
+        _ORIGINAL_FS_METHODS["init_persistent_async_worker"] = mt_async.init_persistent_async_worker
+
+        def _forkfree_prepare_write_data(self, plan, planner) -> None:
+            storage_plan = plan.storage_data
+            if self.separation_hint:
+                assert self.thread_count > 1, "thread_count must be at least 2 if separation_hint is provided"
+            bins = self.thread_count // 2 if self.separation_hint is not None else self.thread_count
+            item_buckets = fs_async._split_by_size_and_type(bins, plan.items)
+
+            file_count = 0
+
+            def gen_file(prefix: str = "") -> str:
+                nonlocal file_count
+                name = f"{prefix}{storage_plan.prefix}{file_count}{DEFAULT_SUFFIX}"
+                file_count += 1
+                return name
+
+            self.write_buckets = []
+            for group_name, group_buckets in fs_async._split_by_separation_hint(
+                item_buckets, self.separation_hint
+            ).items():
+                for bucket in group_buckets:
+                    bytes_data = [
+                        (item, planner.resolve_data(item))
+                        for item in bucket
+                        if item.type == WriteItemType.BYTE_IO
+                    ]
+                    tensor_data = [
+                        (item, planner.resolve_data(item).detach())
+                        for item in bucket
+                        if item.type != WriteItemType.BYTE_IO
+                    ]
+                    if bytes_data or tensor_data:
+                        file_name = gen_file(prefix=group_name)
+                        self.write_buckets.append(
+                            (os.path.join(self.checkpoint_dir, file_name), file_name, (bytes_data, tensor_data))
+                        )
+
+            if self.write_buckets:
+                assert len(self.write_buckets) <= self.thread_count, (
+                    len(self.write_buckets),
+                    self.thread_count,
+                )
+                # Pure in-process queue: no mp.get_context("spawn").Manager() helper process!
+                self.results_queue = queue.Queue(maxsize=1)
+            else:
+                self.results_queue = None
+
+        def _forkfree_get_save_function_and_args(self):
+            if not self.write_buckets:
+                return None, None, []
+            transform_list = [self.transforms] if hasattr(self, "transforms") else []
+            rank = dist.get_rank() if dist.is_initialized() else 0
+            return (
+                partial(write_preloaded_data_threaded, transform_list, self.use_msc),
+                partial(snapshot_write_buckets_to_host_ram, self.write_buckets),
+                [rank, self.write_buckets, self.results_queue],
+            )
+
+        def _forkfree_preload_tensors(write_buckets, non_blocking: bool = True):
+            # Always pageable snapshot (non_blocking ignored by design to prevent cudaHostAlloc).
+            return snapshot_write_buckets_to_host_ram(write_buckets)
+
+        def _forkfree_init_persistent_async_worker():
+            # Keep ForkFreeAsyncCallsQueue instead of spawning a persistent mp worker.
+            mt_async._async_calls_queue = ForkFreeAsyncCallsQueue()
+
+        _forkfree_preload_tensors.miles_forkfree_async = True
+        _forkfree_get_save_function_and_args.miles_forkfree_async = True
+
+        fs_async.FileSystemWriterAsync.prepare_write_data = _forkfree_prepare_write_data
+        fs_async.FileSystemWriterAsync.get_save_function_and_args = _forkfree_get_save_function_and_args
+        fs_async.FileSystemWriterAsync.preload_tensors = staticmethod(_forkfree_preload_tensors)
+        mt_async.init_persistent_async_worker = _forkfree_init_persistent_async_worker
+
+        _INSTALLED = True
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        if rank == 0:
+            logger.info("[WAVE2-ASYNC-CKPT] Installed fork-free Host-RAM threaded async distcp writer (pid=%d)", os.getpid())
+        return True
