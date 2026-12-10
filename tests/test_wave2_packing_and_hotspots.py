@@ -299,3 +299,197 @@ def test_adaptive_recompute_uses_current_device_when_index_none():
         ar._measure_true_used_mib_and_total_gib(fake_dev)
         assert 3 in ar._MEMINFO_CACHE
         assert 0 not in ar._MEMINFO_CACHE
+
+
+def test_rollout_get_data_iterator_multimodal_opt_in_pack_cap_and_image_cap():
+    """R3 W2-PACK-01: rollout.py multimodal path stays default-off (0 extra collective), lifts short-step cap
+    when opted in, enforces explicit per-bin image ceiling across expansion, and conserves 100% of samples."""
+    import torch.distributed as dist
+    from miles.backends.training_utils.data import rollout as rollout_mod
+
+    # 0. Verify _extract_multimodal_image_counts handles Qwen3.8 VL, video, Kimi-VL grid_thws, pixel_values, text-only, None
+    mm_probe = {
+        "multimodal_train_inputs": [
+            None,
+            {"qwen38_position_ids": torch.zeros(3, 10)},
+            {"image_grid_thw": torch.ones((5, 3), dtype=torch.long), "pixel_values": torch.zeros(10, 4)},
+            {"image_grid_thw": torch.ones((2, 3), dtype=torch.long), "video_grid_thw": torch.ones((3, 3), dtype=torch.long)},
+            {"grid_thws": torch.ones((4, 3), dtype=torch.long)},
+            {"pixel_values": torch.zeros(8, 4)},
+        ]
+    }
+    assert rollout_mod._extract_multimodal_image_counts(mm_probe, 6) == [0, 0, 5, 5, 4, 1]
+
+    # Build a 2-step multimodal rollout batch (dp_size=4, gbs=32 -> 8 local samples/step, 16 local samples total):
+    # Step 0 (short): 8 x 4,000 tok with 6 images/row (4 DP ranks = 128K total, avg 32K/DP < 1M).
+    # Step 1 (heavy): 8 x 160,000 tok text-only (4 DP ranks = 5.12M total, avg 1.28M/DP > 1M).
+    dp_size = 4
+    total_lengths = [4000] * 8 + [160000] * 8
+    mm_inputs = [
+        {"image_grid_thw": torch.ones((6, 3), dtype=torch.long), "qwen38_position_ids": torch.zeros(3, 4)}
+        for _ in range(8)
+    ] + [{"qwen38_position_ids": torch.zeros(3, 4)} for _ in range(8)]
+    img_counts = [6] * 8 + [0] * 8
+
+    def _make_batch():
+        return {
+            "tokens": [torch.zeros(4, dtype=torch.long) for _ in range(16)],
+            "loss_masks": [torch.ones(2, dtype=torch.int) for _ in range(16)],
+            "total_lengths": list(total_lengths),
+            "response_lengths": [2] * 16,
+            "multimodal_train_inputs": list(mm_inputs),
+        }
+
+    args = SimpleNamespace(
+        qkv_format="thd",
+        use_dynamic_global_batch_size=False,
+        use_dynamic_batch_size=True,
+        max_tokens_per_gpu=16384,
+        backend=SimpleNamespace(global_batch_size=32, micro_batch_size=1),
+    )
+    fake_ps = SimpleNamespace(
+        effective_dp=SimpleNamespace(size=dp_size, group="dp", rank=0),
+        cp=SimpleNamespace(size=1),
+        vpp_size=1,
+        microbatch_group_size_per_vp_stage=1,
+    )
+
+    def _run(env: dict[str, str], *, force_step0_max_mbs: int | None = None):
+        collectives = []
+
+        class _FakePG:
+            def all_reduce(self, tensor, group, op=dist.ReduceOp.SUM):
+                collectives.append((op, tensor.tolist()))
+                if op == dist.ReduceOp.SUM:
+                    tensor.mul_(dp_size)
+                elif op == dist.ReduceOp.MAX and force_step0_max_mbs is not None:
+                    tensor[0] = max(int(tensor[0].item()), force_step0_max_mbs)
+
+        env_clean = {k: v for k, v in os.environ.items() if not k.startswith("MILES_SHORT_STEP_")}
+        env_clean.update(env)
+        with mock.patch.dict(os.environ, env_clean, clear=True), mock.patch.object(
+            rollout_mod, "get_parallel_state", return_value=fake_ps
+        ), mock.patch.object(
+            rollout_mod.current_platform, "current_device", return_value=torch.device("cpu")
+        ), mock.patch.object(
+            rollout_mod.GeneralPGUtil, "create", return_value=_FakePG()
+        ):
+            iters, num_mbs = rollout_mod.get_data_iterator(args, [], _make_batch())
+        return iters[0].micro_batch_indices, num_mbs, collectives
+
+    # 1. Default (env unset): exact legacy behavior (Step 0 = 2 mbs @ 16K, Step 1 = 8 mbs) and ZERO extra SUM collective!
+    mbs_def, num_def, col_def = _run({})
+    assert num_def == [2, 8]
+    assert len(col_def) == 1 and col_def[0][0] == dist.ReduceOp.MAX
+    assert sorted(i for b in mbs_def for i in b) == list(range(16))
+
+    # 2. Opt-in 32K cap with default 128 img cap: Step 0 packs 8x4K=32K (48 imgs <= 128) into 1 mb; Step 1 untouched (8)!
+    mbs_32k, num_32k, col_32k = _run({"MILES_SHORT_STEP_PACK_CAP": "32768", "MILES_SHORT_STEP_MAX_IMAGES_PER_BIN": "128"})
+    assert num_32k == [1, 8]
+    assert len(col_32k) == 2 and col_32k[0][0] == dist.ReduceOp.SUM
+    assert sorted(i for b in mbs_32k for i in b) == list(range(16))
+
+    # 3. Opt-in 32K cap with tight image cap=12 (6 imgs/row -> max 2 rows/bin): Step 0 needs 4 mbs, every bin <= 12 imgs!
+    mbs_img, num_img, _ = _run({"MILES_SHORT_STEP_PACK_CAP": "32768", "MILES_SHORT_STEP_MAX_IMAGES_PER_BIN": "12"})
+    assert num_img == [4, 8]
+    for mb in mbs_img[: num_img[0]]:
+        assert sum(img_counts[i] for i in mb) <= 12
+        assert sum(total_lengths[i] for i in mb) <= 32768
+    assert sorted(i for b in mbs_img for i in b) == list(range(16))
+
+    # 4. Asymmetric DP rank forces Step 0 MAX from local 4 -> 6 via expand_bins_by_splitting:
+    #    EVERY bin MUST still satisfy <= 12 images, <= 32768 tokens, and 100% sample conservation!
+    mbs_exp, num_exp, _ = _run(
+        {"MILES_SHORT_STEP_PACK_CAP": "32768", "MILES_SHORT_STEP_MAX_IMAGES_PER_BIN": "12"},
+        force_step0_max_mbs=6,
+    )
+    assert num_exp == [6, 8]
+    for mb in mbs_exp[: num_exp[0]]:
+        assert sum(img_counts[i] for i in mb) <= 12
+        assert sum(total_lengths[i] for i in mb) <= 32768
+    assert sorted(i for b in mbs_exp for i in b) == list(range(16))
+
+
+def test_rollout_multimodal_pack_on_real_v13_distribution():
+    """R3 W2-PACK-01: Validate rollout.py multimodal packing on REAL V13 192-row mixed Text+VL distribution."""
+    import json
+    from pathlib import Path
+    import torch.distributed as dist
+    from miles.backends.training_utils.data import rollout as rollout_mod
+
+    candidates = [
+        Path("/work/qwen38/runs/miles-prof-1n-7907-20261210/v13_prof_192rows.jsonl"),
+        Path("/root/shared_data/zhoujunwei/qwen38/runs/miles-prof-1n-7907-20261210/v13_prof_192rows.jsonl"),
+    ]
+    data_path = next((p for p in candidates if p.is_file()), None)
+    if data_path is None:
+        pytest.skip("Real V13 192-row dataset not mounted in this environment")
+
+    rows = [json.loads(line) for line in data_path.read_text().splitlines() if line.strip()]
+    assert len(rows) == 192
+    # Extract real token lengths and real image_grid_thw counts from V13 rows (3 steps x 64 rows, dp_size=1)
+    total_lengths = [len(r["input_ids"]) for r in rows]
+    real_img_counts = []
+    mm_inputs = []
+    for r in rows:
+        imgs = r.get("meta", {}).get("images") or []
+        real_img_counts.append(len(imgs))
+        if imgs:
+            grids = torch.tensor([im["grid_thw"] for im in imgs], dtype=torch.long)
+            mm_inputs.append({"image_grid_thw": grids, "qwen38_position_ids": torch.zeros(3, 1)})
+        else:
+            mm_inputs.append({"qwen38_position_ids": torch.zeros(3, 1)})
+
+    assert sum(1 for c in real_img_counts if c > 0) == 100  # 100 VL rows + 92 text rows
+
+    args = SimpleNamespace(
+        qkv_format="thd",
+        use_dynamic_global_batch_size=False,
+        use_dynamic_batch_size=True,
+        max_tokens_per_gpu=16384,
+        backend=SimpleNamespace(global_batch_size=64, micro_batch_size=1),
+    )
+    fake_ps = SimpleNamespace(
+        effective_dp=SimpleNamespace(size=1, group="dp", rank=0),
+        cp=SimpleNamespace(size=1),
+        vpp_size=1,
+        microbatch_group_size_per_vp_stage=1,
+    )
+
+    class _SingleRankPG:
+        def all_reduce(self, tensor, group, op=dist.ReduceOp.SUM):
+            return None
+
+    def _run_v13(env: dict[str, str]):
+        batch = {
+            "tokens": [torch.zeros(1, dtype=torch.long) for _ in range(192)],
+            "loss_masks": [torch.ones(1, dtype=torch.int) for _ in range(192)],
+            "total_lengths": list(total_lengths),
+            "response_lengths": [1] * 192,
+            "multimodal_train_inputs": list(mm_inputs),
+        }
+        env_clean = {k: v for k, v in os.environ.items() if not k.startswith("MILES_SHORT_STEP_")}
+        env_clean.update(env)
+        with mock.patch.dict(os.environ, env_clean, clear=True), mock.patch.object(
+            rollout_mod, "get_parallel_state", return_value=fake_ps
+        ), mock.patch.object(
+            rollout_mod.current_platform, "current_device", return_value=torch.device("cpu")
+        ), mock.patch.object(
+            rollout_mod.GeneralPGUtil, "create", return_value=_SingleRankPG()
+        ):
+            iters, num_mbs = rollout_mod.get_data_iterator(args, [], batch)
+        return iters[0].micro_batch_indices, num_mbs
+
+    mbs_base, num_base = _run_v13({})
+    mbs_opt, num_opt = _run_v13({"MILES_SHORT_STEP_PACK_CAP": "32768", "MILES_SHORT_STEP_MAX_IMAGES_PER_BIN": "128"})
+
+    # Real V13 steps must strictly pack into fewer microbatches under 32K opt-in cap!
+    assert sum(num_opt) < sum(num_base), f"Expected fewer mbs under 32K cap: base={num_base}, opt={num_opt}"
+    # Every multi-sample microbatch MUST respect both <= 32768 tokens AND <= 128 images!
+    for mb in mbs_opt:
+        if len(mb) > 1:
+            assert sum(total_lengths[i] for i in mb) <= 32768
+            assert sum(real_img_counts[i] for i in mb) <= 128
+    # 100% exact sample conservation (every single one of the 192 V13 rows trained once)
+    assert sorted(i for b in mbs_base for i in b) == list(range(192))
+    assert sorted(i for b in mbs_opt for i in b) == list(range(192))

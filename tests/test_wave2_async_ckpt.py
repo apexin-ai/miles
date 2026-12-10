@@ -260,34 +260,246 @@ def test_actor_save_model_defers_post_save_and_handles_force_sync():
         assert ("post_save", 96, "/tmp/ckpt/iter_0000095") in events
 
 
-def test_node_ram_guard_accounts_for_8_local_ranks():
-    """P0-W2-01: _should_fallback_to_sync accounts for ALL 8 local ranks sharing host/cgroup RAM."""
-    single_rank_bytes = int(28.5 * (1 << 30))  # 8N real HDO checkpoint size per rank
+def test_node_ram_guard_accounts_for_8_local_ranks_and_d2h_staging():
+    """P0-W2-01 + R3: _should_fallback_to_sync accounts for ALL 8 local ranks AND GPU D2H staging overhead."""
+    # Real 8N per-rank HDO checkpoint breakdown: ~5.25 GiB GPU weights + ~23.25 GiB CPU HDO = 28.5 GiB/rank.
+    single_rank_gpu = int(5.25 * (1 << 30))
+    single_rank_cpu = int(23.25 * (1 << 30))
     avail_180_gib = 180 << 30
+    avail_355_gib = 355 << 30
     avail_400_gib = 400 << 30
 
-    with mock.patch.object(async_ckpt, "estimate_write_buckets_bytes", return_value=single_rank_bytes):
-        # 1 local rank: 28.5*1.25 + 64 = 99.6 GiB <= 180 GiB -> async allowed
+    with mock.patch.object(
+        async_ckpt, "estimate_write_buckets_breakdown", return_value=(single_rank_gpu, single_rank_cpu, 0)
+    ):
+        # 1 local rank: 28.5*1.25 + 5.25*0.25 + 64 = 100.9 GiB <= 180 GiB -> async allowed
         with mock.patch.object(async_ckpt, "get_available_host_ram_bytes", return_value=avail_180_gib), mock.patch.dict(
             os.environ, {"LOCAL_WORLD_SIZE": "1", "MILES_ASYNC_SAVE_MIN_FREE_GIB": "64.0"}, clear=False
         ):
             fb1, _ = async_ckpt._should_fallback_to_sync([])
             assert fb1 is False
 
-        # 8 local ranks: 8*28.5=228 GiB -> 228*1.25 + 64 = 349 GiB > 180 GiB -> MUST fall back to sync!
+        # 8 local ranks: node_snapshot=228 GiB, node_gpu=42 GiB, d2h_staging=10.5 GiB
+        # needed = 228*1.25 + 10.5 + 64 = 359.5 GiB > 180 GiB -> MUST fall back to sync!
         with mock.patch.object(async_ckpt, "get_available_host_ram_bytes", return_value=avail_180_gib), mock.patch.dict(
             os.environ, {"LOCAL_WORLD_SIZE": "8", "MILES_ASYNC_SAVE_MIN_FREE_GIB": "64.0"}, clear=False
         ):
             fb8, reason8 = async_ckpt._should_fallback_to_sync([])
             assert fb8 is True
             assert "node_snapshot=228.0GiB" in reason8
+            assert "node_gpu=42.0GiB" in reason8
+            assert "d2h_staging=10.5GiB" in reason8
 
-        # 8 local ranks with 400 GiB free >= 349 GiB -> async allowed!
+        # Borderline 355 GiB: would pass 228*1.25+64=349 GiB WITHOUT d2h_staging, but MUST fallback WITH 10.5 GiB staging!
+        with mock.patch.object(async_ckpt, "get_available_host_ram_bytes", return_value=avail_355_gib), mock.patch.dict(
+            os.environ, {"LOCAL_WORLD_SIZE": "8", "MILES_ASYNC_SAVE_MIN_FREE_GIB": "64.0"}, clear=False
+        ):
+            fb8_border, reason_border = async_ckpt._should_fallback_to_sync([])
+            assert fb8_border is True
+            assert "d2h_staging=10.5GiB" in reason_border
+
+        # 8 local ranks with 400 GiB free >= 359.5 GiB -> async allowed!
         with mock.patch.object(async_ckpt, "get_available_host_ram_bytes", return_value=avail_400_gib), mock.patch.dict(
             os.environ, {"LOCAL_WORLD_SIZE": "8", "MILES_ASYNC_SAVE_MIN_FREE_GIB": "64.0"}, clear=False
         ):
-            fb8_ok, _ = async_ckpt._should_fallback_to_sync([])
+            fb8_ok, reason_ok = async_ckpt._should_fallback_to_sync([])
             assert fb8_ok is False
+            assert "d2h_staging=10.5GiB" in reason_ok
+
+
+class _SimulatedCudaTensor(torch.Tensor):
+    """0-GPU CPU-backed Tensor subclass whose ``is_cuda`` reports True to exercise streaming D2H deterministically."""
+
+    @staticmethod
+    def __new__(cls, data: torch.Tensor):
+        return torch.Tensor._make_subclass(cls, data, require_grad=False)
+
+    @property
+    def is_cuda(self) -> bool:  # type: ignore[override]
+        return True
+
+    def detach(self):  # type: ignore[override]
+        return _SimulatedCudaTensor(torch.Tensor.detach(self))
+
+
+def test_sync_fallback_streaming_per_tensor_d2h_o1_peak_and_strict_guard(tmp_path: Path):
+    """R3: sync_fallback streams GPU tensors 1-by-1 (strict O(1 tensor) peak Host RAM), bit-exact roundtrip,
+    skips preload_fn, and allow_streaming_d2h=False strictly rejects CUDA tensors."""
+    import functools
+    import weakref
+    from megatron.core.dist_checkpointing.strategies.async_utils import AsyncRequest
+    from torch.distributed.checkpoint.filesystem import FileSystemWriter
+    from torch.distributed.checkpoint.planner import WriteItem, WriteItemType
+
+    torch.manual_seed(2026)
+    tensors = [torch.randn(64, 64, dtype=torch.float32) for _ in range(6)]
+    cuda_proxies = [_SimulatedCudaTensor(t) for t in tensors]
+
+    transforms = [FileSystemWriter(str(tmp_path)).transforms]
+    # 2 concurrent buckets x 3 CUDA tensors each -> WITHOUT d2h_lock streaming, 2..6 tensors would live simultaneously!
+    buckets = [
+        (
+            str(tmp_path / f"b{b}.distcp"),
+            f"b{b}.distcp",
+            (
+                [],
+                [
+                    (WriteItem(index=MetadataIndex(f"t{b}_{k}"), type=WriteItemType.TENSOR), cuda_proxies[b * 3 + k])
+                    for k in range(3)
+                ],
+            ),
+        )
+        for b in range(2)
+    ]
+
+    # 1. Verify allow_streaming_d2h=False strictly rejects CUDA tensors!
+    rq_strict: queue.Queue = queue.Queue(maxsize=1)
+    strict_buckets = [
+        (
+            str(tmp_path / "strict.distcp"),
+            "strict.distcp",
+            ([], [(WriteItem(index=MetadataIndex("bad"), type=WriteItemType.TENSOR), cuda_proxies[0])]),
+        )
+    ]
+    async_ckpt.write_preloaded_data_threaded(transforms, False, 0, strict_buckets, rq_strict, use_fsync=False)
+    err = rq_strict.get_nowait()
+    assert isinstance(err, AssertionError) and "Expected CPU tensor" in str(err)
+
+    # 2. Verify sync_fallback streams one tensor at a time with max_simultaneous_d2h == 1!
+    stats_lock = threading.Lock()
+    stats = {"live": 0, "max_live": 0, "calls": 0}
+    orig_copy = async_ckpt._copy_gpu_tensor_pageable
+
+    def _tracked_copy(t: torch.Tensor) -> torch.Tensor:
+        # Copy underlying CPU data into a fresh plain CPU torch.Tensor
+        plain = torch.empty(t.shape, dtype=t.dtype, device="cpu")
+        plain.copy_(torch.Tensor.as_subclass(t, torch.Tensor))
+        with stats_lock:
+            stats["live"] += 1
+            stats["calls"] += 1
+            if stats["live"] > stats["max_live"]:
+                stats["max_live"] = stats["live"]
+
+        def _on_free():
+            with stats_lock:
+                stats["live"] -= 1
+
+        weakref.finalize(plain, _on_free)
+        return plain
+
+    preload_calls = {"n": 0}
+
+    def _forbid_preload():
+        preload_calls["n"] += 1
+        return async_ckpt.snapshot_write_buckets_to_host_ram(buckets)
+
+    rq: queue.Queue = queue.Queue(maxsize=1)
+    save_fn = functools.partial(async_ckpt.write_preloaded_data_threaded, transforms, False, use_fsync=False)
+    req = AsyncRequest(save_fn, (0, buckets, rq), [], preload_fn=_forbid_preload)
+    caller = async_ckpt.ThreadedAsyncCaller()
+
+    with mock.patch.object(async_ckpt, "_copy_gpu_tensor_pageable", side_effect=_tracked_copy), mock.patch.object(
+        async_ckpt, "get_available_host_ram_bytes", return_value=1 << 20
+    ), mock.patch.dict(os.environ, {"MILES_ASYNC_SAVE_MIN_FREE_GIB": "64.0"}, clear=False):
+        caller.schedule_async_call(req)
+
+    assert caller.last_mode == "sync_fallback"
+    assert preload_calls["n"] == 0, "sync_fallback must NOT call preload_fn (which stages all tensors at once)!"
+    res = rq.get_nowait()
+    assert not isinstance(res, Exception), f"Streaming fallback failed: {res}"
+    assert stats["calls"] == 6
+    assert stats["max_live"] == 1, f"Expected O(1 tensor) peak D2H, observed max_live={stats['max_live']}"
+    assert stats["live"] == 0
+    # Verify both .distcp files were actually written and non-empty
+    assert (tmp_path / "b0.distcp").stat().st_size > 0
+    assert (tmp_path / "b1.distcp").stat().st_size > 0
+    # Original caller's buckets list was NOT mutated because schedule_async_call passed list(raw_buckets)
+    assert len(buckets) == 2
+
+    # 3. Full DCP end-to-end streaming sync_fallback save + dist_cp.load BITWISE roundtrip (mixed GPU + CPU HDO)!
+    dcp_dir = tmp_path / "dcp_streaming_roundtrip"
+    exp_gpu0 = tensors[0].clone()
+    exp_gpu1 = tensors[1].clone()
+    exp_hdo = torch.randn(64, 64, dtype=torch.float32)
+    mixed_sd = {
+        "gpu.w0": _SimulatedCudaTensor(exp_gpu0.clone()),
+        "gpu.w1": _SimulatedCudaTensor(exp_gpu1.clone()),
+        "hdo.fp32": exp_hdo.clone(),
+    }
+    stats["live"] = stats["max_live"] = stats["calls"] = 0
+    with mock.patch.object(async_ckpt, "_copy_gpu_tensor_pageable", side_effect=_tracked_copy), mock.patch.object(
+        async_ckpt, "get_available_host_ram_bytes", return_value=1 << 20
+    ):
+        _run_dcp_save_via_forkfree(dcp_dir, mixed_sd, extra_env={"MILES_ASYNC_SAVE_MIN_FREE_GIB": "64.0"})
+    assert stats["calls"] == 2 and stats["max_live"] == 1 and stats["live"] == 0
+    loaded = {
+        "gpu.w0": torch.empty_like(exp_gpu0),
+        "gpu.w1": torch.empty_like(exp_gpu1),
+        "hdo.fp32": torch.empty_like(exp_hdo),
+    }
+    dist_cp.load(
+        loaded,
+        storage_reader=FileSystemReader(str(dcp_dir)),
+        planner=DefaultLoadPlanner(flatten_state_dict=False),
+        no_dist=True,
+    )
+    assert torch.equal(loaded["gpu.w0"].view(torch.uint8), exp_gpu0.view(torch.uint8))
+    assert torch.equal(loaded["gpu.w1"].view(torch.uint8), exp_gpu1.view(torch.uint8))
+    assert torch.equal(loaded["hdo.fp32"].view(torch.uint8), exp_hdo.view(torch.uint8))
+
+
+def test_schedule_decision_log_flushed_to_stdout(capsys, tmp_path: Path):
+    """R3: schedule_decision telemetry is always printed with flush=True in both async_thread and sync_fallback modes."""
+    import functools
+    from megatron.core.dist_checkpointing.strategies.async_utils import AsyncRequest
+    from torch.distributed.checkpoint.filesystem import FileSystemWriter
+    from torch.distributed.checkpoint.planner import WriteItem, WriteItemType
+
+    transforms = [FileSystemWriter(str(tmp_path)).transforms]
+    flushed_lines = []
+    real_print = print
+
+    def _spy_print(*args, **kwargs):
+        if args and "[WAVE2-ASYNC-CKPT] schedule_decision" in str(args[0]):
+            flushed_lines.append((str(args[0]), bool(kwargs.get("flush", False))))
+        return real_print(*args, **kwargs)
+
+    # Case 1: async_thread
+    rq1: queue.Queue = queue.Queue(maxsize=1)
+    b1 = [(str(tmp_path / "m1.distcp"), "m1.distcp", ([], [(WriteItem(index=MetadataIndex("t"), type=WriteItemType.TENSOR), torch.ones(8))]))]
+    req1 = AsyncRequest(
+        functools.partial(async_ckpt.write_preloaded_data_threaded, transforms, False, use_fsync=False),
+        (0, b1, rq1),
+        [],
+        preload_fn=lambda: async_ckpt.snapshot_write_buckets_to_host_ram(b1),
+    )
+    caller1 = async_ckpt.ThreadedAsyncCaller()
+    with mock.patch("builtins.print", side_effect=_spy_print), mock.patch.dict(
+        os.environ, {"MILES_ASYNC_SAVE_MIN_FREE_GIB": "0"}, clear=False
+    ):
+        caller1.schedule_async_call(req1)
+        assert caller1.is_current_async_call_done(blocking=True, no_dist=True)
+
+    # Case 2: sync_fallback
+    rq2: queue.Queue = queue.Queue(maxsize=1)
+    b2 = [(str(tmp_path / "m2.distcp"), "m2.distcp", ([], [(WriteItem(index=MetadataIndex("t"), type=WriteItemType.TENSOR), torch.ones(8))]))]
+    req2 = AsyncRequest(
+        functools.partial(async_ckpt.write_preloaded_data_threaded, transforms, False, use_fsync=False),
+        (0, b2, rq2),
+        [],
+        preload_fn=lambda: async_ckpt.snapshot_write_buckets_to_host_ram(b2),
+    )
+    caller2 = async_ckpt.ThreadedAsyncCaller()
+    with mock.patch("builtins.print", side_effect=_spy_print), mock.patch.object(
+        async_ckpt, "get_available_host_ram_bytes", return_value=1 << 20
+    ), mock.patch.dict(os.environ, {"MILES_ASYNC_SAVE_MIN_FREE_GIB": "64.0"}, clear=False):
+        caller2.schedule_async_call(req2)
+
+    out = capsys.readouterr().out
+    assert "mode=async_thread" in out
+    assert "mode=sync_fallback" in out
+    assert len(flushed_lines) == 2
+    assert all(is_flushed for _, is_flushed in flushed_lines), f"Expected flush=True on all decision logs: {flushed_lines}"
 
 
 def test_write_preloaded_data_threaded_releases_buckets_in_place(tmp_path: Path):

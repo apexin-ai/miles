@@ -13,11 +13,15 @@ from miles.backends.training_utils.parallel import get_parallel_state
 from miles.platforms import current_platform
 from miles.utils.audit_utils.witness.allocator import WitnessInfo
 from miles.utils.data import get_minimum_num_micro_batch_size, process_rollout_data
-from miles.utils.dp_schedule import TrainParallelConfig
+from miles.utils.dp_schedule import (
+    TrainParallelConfig,
+    _first_fit_decreasing_pack_with_image_cap,
+    resolve_short_step_pack_cap_from_total,
+)
 from miles.utils.ft_utils.process_group_utils import GeneralPGUtil
 from miles.utils.object_store import ObjectStoreGetResult
 from miles.utils.ray_utils import Box
-from miles.utils.seqlen_balancing import get_seqlen_balanced_partitions
+from miles.utils.seqlen_balancing import expand_bins_by_splitting, get_seqlen_balanced_partitions
 from miles.utils.types import RolloutBatch
 
 logger = logging.getLogger(__name__)
@@ -570,6 +574,37 @@ def get_num_rollouts(args: Namespace, rollout_data: RolloutBatch, num_steps: int
     return [rollout_data.get("dynamic_global_batch_size", args.backend.global_batch_size)] * num_steps
 
 
+def _extract_multimodal_image_counts(rollout_data: RolloutBatch, num_samples: int) -> list[int]:
+    """Extract per-sample visual item counts from ``multimodal_train_inputs`` for W2-PACK-01 image-capped packing."""
+    mm = rollout_data.get("multimodal_train_inputs")
+    if not isinstance(mm, (list, tuple)) or len(mm) != num_samples:
+        return [0] * num_samples
+
+    def _grid_count(val) -> int:
+        if val is None:
+            return 0
+        if hasattr(val, "shape") and len(val.shape) >= 1:
+            return int(val.shape[0])
+        if isinstance(val, (list, tuple)):
+            return len(val)
+        return 1
+
+    counts: list[int] = []
+    for item in mm:
+        if not isinstance(item, dict):
+            counts.append(0)
+            continue
+        cnt = (
+            _grid_count(item.get("image_grid_thw"))
+            + _grid_count(item.get("video_grid_thw"))
+            + _grid_count(item.get("grid_thws"))
+        )
+        if cnt == 0 and item.get("pixel_values") is not None:
+            cnt = 1
+        counts.append(cnt)
+    return counts
+
+
 def get_data_iterator(
     args: Namespace,
     model: torch.nn.Module | Sequence[torch.nn.Module],
@@ -643,12 +678,44 @@ def get_data_iterator(
         # calculate the number of mirobatches for each step
         samples = rollout_data["total_lengths"]
         assert len(samples) == num_local_samples
+        base_cap = int(args.max_tokens_per_gpu)
+        opt_in_short_cap = int(os.environ.get("MILES_SHORT_STEP_PACK_CAP", "0") or "0")
+        max_imgs_per_bin = int(os.environ.get("MILES_SHORT_STEP_MAX_IMAGES_PER_BIN", "128") or "0")
+
+        # R3 W2-PACK-01 (opt-in; default 0 = exact legacy behavior with zero extra collective).
+        step_caps = [base_cap] * num_steps_per_rollout
+        image_counts: list[int] | None = None
+        if opt_in_short_cap > base_cap and num_steps_per_rollout > 0:
+            step_toks = torch.tensor(
+                [
+                    sum(samples[i * num_local_gbs : (i + 1) * num_local_gbs])
+                    for i in range(num_steps_per_rollout)
+                ],
+                dtype=torch.int64,
+                device=current_platform.current_device(),
+            )
+            GeneralPGUtil.create(dp_group).all_reduce(step_toks, dp_group, op=dist.ReduceOp.SUM)
+            step_caps = [
+                resolve_short_step_pack_cap_from_total(base_cap, int(step_toks[i].item()), dp_size)
+                for i in range(num_steps_per_rollout)
+            ]
+            if any(c > base_cap for c in step_caps):
+                image_counts = _extract_multimodal_image_counts(rollout_data, num_local_samples)
+
         num_microbatches = []
+        cached_capped_bins: list[list[list[int]] | None] = [None] * num_steps_per_rollout
         for i in range(num_steps_per_rollout):
             start, end = i * num_local_gbs, (i + 1) * num_local_gbs
-            num_microbatches.append(
-                get_minimum_num_micro_batch_size(samples[start:end], args.max_tokens_per_gpu * cp_size)
-            )
+            step_lens = samples[start:end]
+            if step_caps[i] > base_cap and image_counts is not None:
+                step_imgs = image_counts[start:end]
+                bins = _first_fit_decreasing_pack_with_image_cap(
+                    step_lens, step_caps[i] * cp_size, step_imgs, max_imgs_per_bin
+                )
+                cached_capped_bins[i] = bins
+                num_microbatches.append(len(bins))
+            else:
+                num_microbatches.append(get_minimum_num_micro_batch_size(step_lens, base_cap * cp_size))
 
         num_microbatches = torch.tensor(num_microbatches, dtype=torch.int, device=current_platform.current_device())
         GeneralPGUtil.create(dp_group).all_reduce(num_microbatches, dp_group, op=dist.ReduceOp.MAX)
@@ -668,8 +735,17 @@ def get_data_iterator(
         micro_batch_indices = []
         for i, num_mbs in enumerate(num_microbatches):
             start, end = i * num_local_gbs, (i + 1) * num_local_gbs
-            samples = rollout_data["total_lengths"][start:end]
-            partitions = get_seqlen_balanced_partitions(samples, num_mbs, equal_size=False)
+            step_lens = rollout_data["total_lengths"][start:end]
+            capped_bins = cached_capped_bins[i]
+            if capped_bins is not None and len(capped_bins) <= num_mbs:
+                partitions = [list(b) for b in capped_bins]
+                if len(partitions) < num_mbs:
+                    # Splitting preserves both <= step_cap * cp_size AND <= max_imgs_per_bin monotonically.
+                    expand_bins_by_splitting(partitions, num_mbs, step_lens)
+                if len(partitions) != num_mbs:
+                    partitions = get_seqlen_balanced_partitions(step_lens, num_mbs, equal_size=False)
+            else:
+                partitions = get_seqlen_balanced_partitions(step_lens, num_mbs, equal_size=False)
             for j in range(num_mbs):
                 for k in range(len(partitions[j])):
                     partitions[j][k] += start

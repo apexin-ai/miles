@@ -56,22 +56,20 @@ def _calculate_workloads(step_lengths: list[int], args: TrainerConfig | RolloutC
 
 
 
-def _resolve_step_pack_cap(base_cap: int, step_lengths: list[int], dp_size: int) -> int:
-    """W2-PACK-01: Opt-in dynamic packing cap lift on short/medium steps (P1-W2-06).
+def resolve_short_step_pack_cap_from_total(base_cap: int, total_tokens: int, dp_size: int) -> int:
+    """W2-PACK-01: Opt-in dynamic packing cap lift on short/medium steps (P1-W2-06 + R3 rollout.py shared).
 
     Env knobs:
       - ``MILES_SHORT_STEP_PACK_CAP`` (default 0 = disabled / opt-in; set e.g. 32768 to enable).
       - ``MILES_SHORT_STEP_MAX_STEP_TOKENS`` (default 0; if > 0, scale-invariant global step token ceiling).
       - ``MILES_SHORT_STEP_AVG_TOKENS_THRESHOLD`` (default 1000000 tokens/DP-rank when MAX_STEP_TOKENS == 0).
-      - ``MILES_SHORT_STEP_MAX_IMAGES_PER_BIN`` (default 128; explicit per-bin ViT image count ceiling when
-        ``image_counts`` is supplied).
+      - ``MILES_SHORT_STEP_MAX_IMAGES_PER_BIN`` (default 128; explicit per-bin ViT image count ceiling).
     """
     import os as _os
 
     short_cap = int(_os.environ.get("MILES_SHORT_STEP_PACK_CAP", "0") or "0")
     if short_cap <= base_cap:
         return base_cap
-    total_tokens = sum(step_lengths)
     max_step_tokens = int(_os.environ.get("MILES_SHORT_STEP_MAX_STEP_TOKENS", "0") or "0")
     if max_step_tokens > 0:
         if total_tokens > max_step_tokens:
@@ -83,6 +81,10 @@ def _resolve_step_pack_cap(base_cap: int, step_lengths: list[int], dp_size: int)
         if avg_per_dp > thresh:
             return base_cap
     return short_cap
+
+
+def _resolve_step_pack_cap(base_cap: int, step_lengths: list[int], dp_size: int) -> int:
+    return resolve_short_step_pack_cap_from_total(base_cap, sum(step_lengths), dp_size)
 
 
 def _first_fit_decreasing_pack_with_image_cap(

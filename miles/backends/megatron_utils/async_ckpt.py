@@ -124,19 +124,31 @@ def get_available_host_ram_bytes() -> Optional[int]:
     return min(candidates) if candidates else None
 
 
-def estimate_write_buckets_bytes(write_buckets: List[Any]) -> int:
-    """Estimate total bytes required to snapshot all tensors and byte buffers in ``write_buckets``."""
-    total = 0
+def estimate_write_buckets_breakdown(write_buckets: List[Any]) -> Tuple[int, int, int]:
+    """Return ``(gpu_bytes, cpu_bytes, byteio_bytes)`` across all buckets in ``write_buckets``."""
+    gpu_bytes = 0
+    cpu_bytes = 0
+    byteio_bytes = 0
     for _, _, (bytes_data, tensor_data) in write_buckets:
         for _, buf in bytes_data:
             if isinstance(buf, io.BytesIO):
-                total += buf.getbuffer().nbytes
+                byteio_bytes += buf.getbuffer().nbytes
             elif isinstance(buf, (bytes, bytearray)):
-                total += len(buf)
+                byteio_bytes += len(buf)
         for _, t in tensor_data:
             if isinstance(t, torch.Tensor):
-                total += int(t.numel()) * int(t.element_size())
-    return total
+                nbytes = int(t.numel()) * int(t.element_size())
+                if t.is_cuda:
+                    gpu_bytes += nbytes
+                else:
+                    cpu_bytes += nbytes
+    return gpu_bytes, cpu_bytes, byteio_bytes
+
+
+def estimate_write_buckets_bytes(write_buckets: List[Any]) -> int:
+    """Estimate total bytes required to snapshot all tensors and byte buffers in ``write_buckets``."""
+    gpu_b, cpu_b, bio_b = estimate_write_buckets_breakdown(write_buckets)
+    return gpu_b + cpu_b + bio_b
 
 
 def _clone_byte_payload(data: Any) -> Any:
@@ -253,12 +265,18 @@ def write_preloaded_data_threaded(
     *,
     use_fsync: bool = True,
     cancel_event: Optional[threading.Event] = None,
+    allow_streaming_d2h: bool = False,
 ) -> None:
     """Write all preloaded CPU buckets to storage concurrently using in-process threads (ZERO fork).
 
     Produces byte-for-byte identical ``.distcp`` files and ``WriteResult`` lists as Megatron's
     ``FileSystemWriterAsync.write_preloaded_data_multiproc``. Releases each bucket's tensor
     references immediately after its file is closed and ``fsync``ed.
+
+    When ``allow_streaming_d2h=True`` (used ONLY during synchronous RAM-guard fallback), any CUDA
+    tensor is copied to pageable CPU RAM one tensor at a time under ``d2h_lock``, written to the
+    stream, and immediately freed — keeping extra Host RAM at ``O(1 tensor)`` instead of staging
+    all GPU model weights in Host RAM simultaneously (R3 fix).
     """
     from torch.distributed.checkpoint.filesystem import _write_item
 
@@ -275,6 +293,16 @@ def write_preloaded_data_threaded(
         open_file = msc.open
     else:
         open_file = open
+
+    d2h_lock = threading.Lock()
+    if allow_streaming_d2h and torch.cuda.is_available():
+        has_cuda = any(
+            isinstance(t, torch.Tensor) and t.is_cuda
+            for _, _, (_, tensor_data) in write_buckets
+            for _, t in tensor_data
+        )
+        if has_cuda:
+            torch.cuda.synchronize()
 
     # Mutate ``write_buckets`` in-place (no shallow copy!) so every bucket's CPU snapshot tensors
     # drop to refcount 0 and release Host RAM immediately after its file is closed and fsync'd.
@@ -295,10 +323,26 @@ def write_preloaded_data_threaded(
                 for write_item, tensor in tensor_data:
                     if cancel_event is not None and cancel_event.is_set():
                         raise RuntimeError("Async checkpoint save aborted")
-                    assert tensor.is_cpu, f"Expected CPU tensor in async writer, got {tensor.device}"
-                    local_results.append(
-                        _write_item(*transform_list, stream, tensor, write_item, storage_key, **extra_kwargs)
-                    )
+                    if tensor.is_cuda:
+                        if not allow_streaming_d2h:
+                            raise AssertionError(
+                                f"Expected CPU tensor in async writer, got {tensor.device}"
+                            )
+                        # Stream one GPU tensor at a time to pageable CPU RAM and free immediately (R3).
+                        with d2h_lock, torch.no_grad():
+                            cpu_tensor = _copy_gpu_tensor_pageable(tensor)
+                            try:
+                                local_results.append(
+                                    _write_item(
+                                        *transform_list, stream, cpu_tensor, write_item, storage_key, **extra_kwargs
+                                    )
+                                )
+                            finally:
+                                del cpu_tensor
+                    else:
+                        local_results.append(
+                            _write_item(*transform_list, stream, tensor, write_item, storage_key, **extra_kwargs)
+                        )
                 if use_fsync:
                     if use_msc:
                         stream.fsync()
@@ -356,38 +400,50 @@ def _should_fallback_to_sync(
     write_buckets: List[Any],
     *,
     node_snapshot_bytes: Optional[int] = None,
+    node_gpu_bytes: Optional[int] = None,
 ) -> Tuple[bool, str]:
-    """Fail-closed node-level Host RAM guard before taking an async snapshot (P0-W2-01).
+    """Fail-closed node-level Host RAM guard before taking an async snapshot (P0-W2-01 + R3 D2H staging).
 
     ``get_available_host_ram_bytes()`` reflects the whole host/Pod cgroup headroom, so ``est`` MUST
-    represent the aggregate snapshot bytes of ALL ranks sharing this host (not a single rank).
+    represent the aggregate snapshot bytes of ALL ranks sharing this host PLUS CUDA pageable D2H /
+    staging bounce buffer overhead (``node_gpu_bytes * d2h_staging_mult``).
     """
     if os.environ.get("MILES_ASYNC_SAVE_FORCE_SYNC", "0") == "1":
         return True, "MILES_ASYNC_SAVE_FORCE_SYNC=1"
     min_free_gib = float(os.environ.get("MILES_ASYNC_SAVE_MIN_FREE_GIB", "64.0"))
     headroom_mult = float(os.environ.get("MILES_ASYNC_SAVE_RAM_MULT", "1.25"))
+    d2h_staging_mult = float(os.environ.get("MILES_ASYNC_SAVE_D2H_STAGING_MULT", "0.25"))
     avail = get_available_host_ram_bytes()
     if avail is None:
         return False, "unknown_ram_allow"
     if node_snapshot_bytes is None:
-        local_est = estimate_write_buckets_bytes(write_buckets)
+        local_gpu, local_cpu, local_bio = estimate_write_buckets_breakdown(write_buckets)
         local_ws = _get_local_world_size()
-        est = local_est * local_ws
+        est = (local_gpu + local_cpu + local_bio) * local_ws
+        gpu_est = local_gpu * local_ws if node_gpu_bytes is None else int(node_gpu_bytes)
     else:
         est = int(node_snapshot_bytes)
+        if node_gpu_bytes is None:
+            local_gpu, _, _ = estimate_write_buckets_breakdown(write_buckets)
+            gpu_est = local_gpu * _get_local_world_size()
+        else:
+            gpu_est = int(node_gpu_bytes)
     if est <= 0:
         return False, "zero_node_snapshot_bytes"
-    needed = int(est * headroom_mult) + int(min_free_gib * (1 << 30))
+    d2h_staging = int(gpu_est * max(0.0, d2h_staging_mult))
+    needed = int(est * headroom_mult) + d2h_staging + int(min_free_gib * (1 << 30))
     if avail < needed:
         return (
             True,
             f"avail_ram={avail / (1 << 30):.1f}GiB < needed={needed / (1 << 30):.1f}GiB "
-            f"(node_snapshot={est / (1 << 30):.1f}GiB, min_free={min_free_gib:.1f}GiB)",
+            f"(node_snapshot={est / (1 << 30):.1f}GiB, node_gpu={gpu_est / (1 << 30):.1f}GiB, "
+            f"d2h_staging={d2h_staging / (1 << 30):.1f}GiB, min_free={min_free_gib:.1f}GiB)",
         )
     return (
         False,
         f"avail_ram={avail / (1 << 30):.1f}GiB >= needed={needed / (1 << 30):.1f}GiB "
-        f"(node_snapshot={est / (1 << 30):.1f}GiB)",
+        f"(node_snapshot={est / (1 << 30):.1f}GiB, node_gpu={gpu_est / (1 << 30):.1f}GiB, "
+        f"d2h_staging={d2h_staging / (1 << 30):.1f}GiB)",
     )
 
 
@@ -411,19 +467,25 @@ class ThreadedAsyncCaller:
         has_work = async_req.async_fn is not None
         async_fn_args = list(async_req.async_fn_args) if has_work else []
         raw_buckets = async_fn_args[1] if (has_work and len(async_fn_args) >= 2) else []
-        local_est = estimate_write_buckets_bytes(raw_buckets) if has_work else 0
+        local_gpu, local_cpu, local_bio = estimate_write_buckets_breakdown(raw_buckets) if has_work else (0, 0, 0)
+        local_est = local_gpu + local_cpu + local_bio
 
         # P0-W2-01 & P0-W2-02: Every rank (including ranks with async_fn is None / empty buckets!)
         # MUST participate unconditionally in both node-RAM aggregation and the global fallback vote.
         node_est: Optional[int] = None
+        node_gpu: Optional[int] = None
         use_dist = dist.is_initialized() and dist.get_world_size() > 1
         if use_dist:
             my_host = socket.gethostname()
-            gathered: List[Optional[Tuple[str, int]]] = [None] * dist.get_world_size()
-            dist.all_gather_object(gathered, (my_host, int(local_est)))
-            node_est = sum(int(b) for item in gathered if item is not None for h, b in (item,) if h == my_host)
+            gathered: List[Optional[Tuple[str, int, int]]] = [None] * dist.get_world_size()
+            dist.all_gather_object(gathered, (my_host, int(local_est), int(local_gpu)))
+            node_est = sum(int(tot) for item in gathered if item is not None for h, tot, _ in (item,) if h == my_host)
+            node_gpu = sum(int(gb) for item in gathered if item is not None for h, _, gb in (item,) if h == my_host)
 
-        fallback_sync, reason = _should_fallback_to_sync(raw_buckets, node_snapshot_bytes=node_est)
+        local_fallback, reason = _should_fallback_to_sync(
+            raw_buckets, node_snapshot_bytes=node_est, node_gpu_bytes=node_gpu
+        )
+        fallback_sync = local_fallback
         if use_dist:
             flag = torch.tensor([1 if fallback_sync else 0], dtype=torch.int32, device=_dist_sync_device())
             dist.all_reduce(flag, op=dist.ReduceOp.MAX)
@@ -431,34 +493,50 @@ class ThreadedAsyncCaller:
                 fallback_sync = True
                 reason = f"peer_rank_ram_guard ({reason})"
 
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        chosen_mode = "noop" if not has_work else ("sync_fallback" if fallback_sync else "async_thread")
+        if rank == 0 or local_fallback:
+            # R3: Always flush decision telemetry BEFORE any allocation so diagnostics survive OOM/crash.
+            print(
+                f"[WAVE2-ASYNC-CKPT] schedule_decision rank={rank} mode={chosen_mode} {reason}",
+                flush=True,
+            )
+
         if not has_work:
             self.last_mode = "noop"
             return
 
         if fallback_sync:
-            rank = dist.get_rank() if dist.is_initialized() else 0
             logger.warning(
-                "ForkFreeAsyncSave rank=%d falling back to synchronous write without host clone (%s)",
+                "ForkFreeAsyncSave rank=%d falling back to streaming synchronous write (%s)",
                 rank,
                 reason,
             )
-            # Still stage GPU tensors to pageable CPU (no cudaHostAlloc), keep CPU tensors in place since sync.
-            staged_sync = []
-            has_cuda = False
-            with torch.no_grad():
-                for file_name, storage_key, (bytes_data, tensor_data) in raw_buckets:
-                    t_out = []
-                    for item, ten in tensor_data:
-                        if ten.is_cuda:
-                            has_cuda = True
-                            t_out.append((item, _copy_gpu_tensor_pageable(ten)))
-                        else:
-                            t_out.append((item, ten.detach()))
-                    staged_sync.append((file_name, storage_key, (bytes_data, t_out)))
-                if has_cuda and torch.cuda.is_available():
-                    torch.cuda.synchronize()
-            async_fn_args[1] = staged_sync
-            async_req.async_fn(*async_fn_args, **async_req.async_fn_kwargs)
+            # R3: Stream GPU tensors one-by-one inside write_preloaded_data_threaded (O(1 tensor) peak RAM!)
+            # instead of pre-allocating all GPU weights into Host RAM at once.
+            kwargs = dict(async_req.async_fn_kwargs)
+            sig = inspect.signature(async_req.async_fn)
+            if "allow_streaming_d2h" in sig.parameters:
+                kwargs["allow_streaming_d2h"] = True
+                async_fn_args[1] = list(raw_buckets)
+            else:
+                # External/custom async_fn without streaming support: keep pageable D2H compatibility.
+                staged_sync = []
+                has_cuda = False
+                with torch.no_grad():
+                    for file_name, storage_key, (bytes_data, tensor_data) in raw_buckets:
+                        t_out = []
+                        for item, ten in tensor_data:
+                            if ten.is_cuda:
+                                has_cuda = True
+                                t_out.append((item, _copy_gpu_tensor_pageable(ten)))
+                            else:
+                                t_out.append((item, ten.detach()))
+                        staged_sync.append((file_name, storage_key, (bytes_data, t_out)))
+                    if has_cuda and torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                async_fn_args[1] = staged_sync
+            async_req.async_fn(*async_fn_args, **kwargs)
             self._thread = None
             self.last_mode = "sync_fallback"
             return
