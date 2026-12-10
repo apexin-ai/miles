@@ -34,6 +34,7 @@ import io
 import logging
 import os
 import queue
+import socket
 import threading
 import time
 from functools import partial
@@ -275,10 +276,12 @@ def write_preloaded_data_threaded(
     else:
         open_file = open
 
-    mutable_buckets: List[Any] = list(write_buckets)
+    # Mutate ``write_buckets`` in-place (no shallow copy!) so every bucket's CPU snapshot tensors
+    # drop to refcount 0 and release Host RAM immediately after its file is closed and fsync'd.
+    n_buckets = len(write_buckets)
 
     def _write_one_bucket(local_idx: int) -> Tuple[int, List[Any]]:
-        bucket = mutable_buckets[local_idx]
+        bucket = write_buckets[local_idx]
         file_name, storage_key, (bytes_data, tensor_data) = bucket
         local_results: List[Any] = []
         try:
@@ -303,12 +306,11 @@ def write_preloaded_data_threaded(
                         os.fsync(stream.fileno())
             return local_idx, local_results
         finally:
-            # Release Host RAM for this bucket as soon as its file is flushed to disk.
-            mutable_buckets[local_idx] = None
+            # Release Host RAM for this bucket immediately after fsync (P1-W2-01).
+            write_buckets[local_idx] = None
 
     write_results_or_exc: Union[Dict[int, List[Any]], Exception] = {}
     try:
-        n_buckets = len(mutable_buckets)
         if n_buckets == 1:
             idx, res = _write_one_bucket(0)
             write_results_or_exc[idx] = res
@@ -325,7 +327,7 @@ def write_preloaded_data_threaded(
         logger.error("ForkFreeAsyncSave writer failed on rank %d: %s", rank, exc)
         write_results_or_exc = exc
     finally:
-        mutable_buckets.clear()
+        write_buckets.clear()
 
     results_queue.put(write_results_or_exc)
     dt = time.perf_counter() - w_start
@@ -333,8 +335,33 @@ def write_preloaded_data_threaded(
         logger.info("ForkFreeAsyncSave background I/O finished: rank=%d time=%.2fs", rank, dt)
 
 
-def _should_fallback_to_sync(write_buckets: List[Any]) -> Tuple[bool, str]:
-    """Fail-closed Host RAM guard before taking an async snapshot."""
+def _get_local_world_size() -> int:
+    """Return local ranks per node for single-process / fallback node-RAM accounting (P0-W2-01)."""
+    raw = os.environ.get("LOCAL_WORLD_SIZE", "").strip()
+    if raw.isdigit() and int(raw) >= 1:
+        return int(raw)
+    if dist.is_initialized():
+        ws = dist.get_world_size()
+        if ws > 1 and torch.cuda.is_available():
+            try:
+                ndev = torch.cuda.device_count()
+                if ndev > 0:
+                    return min(ws, ndev)
+            except Exception:
+                pass
+    return 1
+
+
+def _should_fallback_to_sync(
+    write_buckets: List[Any],
+    *,
+    node_snapshot_bytes: Optional[int] = None,
+) -> Tuple[bool, str]:
+    """Fail-closed node-level Host RAM guard before taking an async snapshot (P0-W2-01).
+
+    ``get_available_host_ram_bytes()`` reflects the whole host/Pod cgroup headroom, so ``est`` MUST
+    represent the aggregate snapshot bytes of ALL ranks sharing this host (not a single rank).
+    """
     if os.environ.get("MILES_ASYNC_SAVE_FORCE_SYNC", "0") == "1":
         return True, "MILES_ASYNC_SAVE_FORCE_SYNC=1"
     min_free_gib = float(os.environ.get("MILES_ASYNC_SAVE_MIN_FREE_GIB", "64.0"))
@@ -342,15 +369,26 @@ def _should_fallback_to_sync(write_buckets: List[Any]) -> Tuple[bool, str]:
     avail = get_available_host_ram_bytes()
     if avail is None:
         return False, "unknown_ram_allow"
-    est = estimate_write_buckets_bytes(write_buckets)
+    if node_snapshot_bytes is None:
+        local_est = estimate_write_buckets_bytes(write_buckets)
+        local_ws = _get_local_world_size()
+        est = local_est * local_ws
+    else:
+        est = int(node_snapshot_bytes)
+    if est <= 0:
+        return False, "zero_node_snapshot_bytes"
     needed = int(est * headroom_mult) + int(min_free_gib * (1 << 30))
     if avail < needed:
         return (
             True,
             f"avail_ram={avail / (1 << 30):.1f}GiB < needed={needed / (1 << 30):.1f}GiB "
-            f"(snapshot={est / (1 << 30):.1f}GiB, min_free={min_free_gib:.1f}GiB)",
+            f"(node_snapshot={est / (1 << 30):.1f}GiB, min_free={min_free_gib:.1f}GiB)",
         )
-    return False, f"avail_ram={avail / (1 << 30):.1f}GiB >= needed={needed / (1 << 30):.1f}GiB"
+    return (
+        False,
+        f"avail_ram={avail / (1 << 30):.1f}GiB >= needed={needed / (1 << 30):.1f}GiB "
+        f"(node_snapshot={est / (1 << 30):.1f}GiB)",
+    )
 
 
 class ThreadedAsyncCaller:
@@ -370,19 +408,32 @@ class ThreadedAsyncCaller:
         return int(ten[0].item()) == 0
 
     def schedule_async_call(self, async_req) -> None:
-        if async_req.async_fn is None:
-            self.last_mode = "noop"
-            return
+        has_work = async_req.async_fn is not None
+        async_fn_args = list(async_req.async_fn_args) if has_work else []
+        raw_buckets = async_fn_args[1] if (has_work and len(async_fn_args) >= 2) else []
+        local_est = estimate_write_buckets_bytes(raw_buckets) if has_work else 0
 
-        async_fn_args = list(async_req.async_fn_args)
-        raw_buckets = async_fn_args[1] if len(async_fn_args) >= 2 else []
-        fallback_sync, reason = _should_fallback_to_sync(raw_buckets)
-        if dist.is_initialized() and dist.get_world_size() > 1:
+        # P0-W2-01 & P0-W2-02: Every rank (including ranks with async_fn is None / empty buckets!)
+        # MUST participate unconditionally in both node-RAM aggregation and the global fallback vote.
+        node_est: Optional[int] = None
+        use_dist = dist.is_initialized() and dist.get_world_size() > 1
+        if use_dist:
+            my_host = socket.gethostname()
+            gathered: List[Optional[Tuple[str, int]]] = [None] * dist.get_world_size()
+            dist.all_gather_object(gathered, (my_host, int(local_est)))
+            node_est = sum(int(b) for item in gathered if item is not None for h, b in (item,) if h == my_host)
+
+        fallback_sync, reason = _should_fallback_to_sync(raw_buckets, node_snapshot_bytes=node_est)
+        if use_dist:
             flag = torch.tensor([1 if fallback_sync else 0], dtype=torch.int32, device=_dist_sync_device())
             dist.all_reduce(flag, op=dist.ReduceOp.MAX)
             if int(flag.item()) > 0 and not fallback_sync:
                 fallback_sync = True
                 reason = f"peer_rank_ram_guard ({reason})"
+
+        if not has_work:
+            self.last_mode = "noop"
+            return
 
         if fallback_sync:
             rank = dist.get_rank() if dist.is_initialized() else 0

@@ -78,7 +78,7 @@ def _measure_true_used_mib_and_total_gib(dev: torch.device) -> Tuple[int, float]
     use_cache = os.environ.get("MILES_ADAPTIVE_RECOMPUTE_CACHE_MEMINFO", "1") == "1"
     dev_idx = getattr(dev, "index", None)
     if dev_idx is None:
-        dev_idx = 0
+        dev_idx = torch.cuda.current_device()
     if use_cache:
         entry = _MEMINFO_CACHE.get(dev_idx)
         if entry is not None:

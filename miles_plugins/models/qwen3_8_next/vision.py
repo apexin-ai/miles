@@ -19,11 +19,62 @@ from miles_plugins.models.qwen3_8_next.vision_mtp import MTPImageEmbedding, mask
 
 # What the training data holds: "image" = every microbatch has images; "text" = none does (the tower is held but
 # frozen and never run); "mixed" = a microbatch (one row, or several rows packed by THD) may have either.
-def _select_vision_attn_impl(params_dtype: torch.dtype) -> str:
-    """W2-HOT-04: Use packed flash_attention_2 varlen kernel for Qwen3-VL ViT when available.
+_VISION_FA2_PROBE_CACHE: dict[tuple[str, int, str], bool] = {}
+
+
+def _probe_vision_flash_attn(params_dtype: torch.dtype, device: torch.device, head_dim: int = 72) -> bool:
+    """Verify flash_attn varlen kernel executes on current arch (e.g. sm_103a) with head_dim=72 & matches SDPA."""
+    key = (str(params_dtype), int(head_dim), str(device))
+    if key in _VISION_FA2_PROBE_CACHE:
+        return _VISION_FA2_PROBE_CACHE[key]
+    try:
+        import torch.nn.functional as F
+        from flash_attn import flash_attn_varlen_func
+
+        with torch.no_grad():
+            g = torch.Generator(device="cpu").manual_seed(0)
+            q = torch.randn((4, 2, head_dim), generator=g, dtype=torch.float32).to(device=device, dtype=params_dtype)
+            k = torch.randn((4, 2, head_dim), generator=g, dtype=torch.float32).to(device=device, dtype=params_dtype)
+            v = torch.randn((4, 2, head_dim), generator=g, dtype=torch.float32).to(device=device, dtype=params_dtype)
+            cu = torch.tensor([0, 4], dtype=torch.int32, device=device)
+            out_fa = flash_attn_varlen_func(q, k, v, cu, cu, 4, 4, causal=False)
+            out_ref = F.scaled_dot_product_attention(
+                q.transpose(0, 1).unsqueeze(0),
+                k.transpose(0, 1).unsqueeze(0),
+                v.transpose(0, 1).unsqueeze(0),
+                is_causal=False,
+            ).squeeze(0).transpose(0, 1)
+            max_diff = float((out_fa.float() - out_ref.float()).abs().max().item())
+            ok = bool(torch.isfinite(out_fa).all().item()) and max_diff <= 2.5e-2
+            if not ok:
+                logger.warning(
+                    "[W2-HOT-04] ViT flash_attention_2 probe failed parity (head_dim=%d max_diff=%.4e); falling back to sdpa",
+                    head_dim,
+                    max_diff,
+                )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[W2-HOT-04] ViT flash_attention_2 runtime probe failed on %s (head_dim=%d): %s; falling back to sdpa",
+            device,
+            head_dim,
+            exc,
+        )
+        ok = False
+    _VISION_FA2_PROBE_CACHE[key] = ok
+    return ok
+
+
+def _select_vision_attn_impl(
+    params_dtype: torch.dtype,
+    *,
+    device: torch.device | None = None,
+    head_dim: int = 72,
+) -> str:
+    """W2-HOT-04: Use packed flash_attention_2 varlen kernel for Qwen3-VL ViT when available and verified.
 
     Avoids Qwen3VLVisionAttention's per-image SDPA Python loop (4,077 calls / ~2.1s CPU wall time per step).
-    Falls back cleanly to ``sdpa`` when ``MILES_VISION_FLASH_ATTN=0``, dtype is fp32, or flash_attn is absent.
+    On CUDA devices, runs a one-time head_dim=72 self-probe (checking arch support & BF16/FP16 parity vs SDPA)
+    and falls back cleanly to ``sdpa`` if the probe fails or ``MILES_VISION_FLASH_ATTN=0``.
     """
     import importlib.util
     import os
@@ -34,6 +85,9 @@ def _select_vision_attn_impl(params_dtype: torch.dtype) -> str:
         return "sdpa"
     if importlib.util.find_spec("flash_attn") is None:
         return "sdpa"
+    if device is not None and device.type == "cuda" and torch.cuda.is_available():
+        if not _probe_vision_flash_attn(params_dtype, device, head_dim=head_dim):
+            return "sdpa"
     return "flash_attention_2"
 
 
@@ -101,7 +155,12 @@ def wire_visual(model, hf_config, *, scope, recompute, freeze_language, data="im
         raise ValueError("This Qwen3.8-Next integration does not implement deepstack injection")
     if model.pre_process:
         vision_config = Qwen3VLVisionConfig(**hf_config["vision_config"])
-        vision_config._attn_implementation = _select_vision_attn_impl(model.config.params_dtype)
+        _v_head_dim = getattr(vision_config, "hidden_size", 1152) // max(1, getattr(vision_config, "num_heads", 16))
+        vision_config._attn_implementation = _select_vision_attn_impl(
+            model.config.params_dtype,
+            device=model.embedding.word_embeddings.weight.device,
+            head_dim=_v_head_dim,
+        )
         with torch.device(model.embedding.word_embeddings.weight.device):
             visual = Qwen3VLVisionModel(vision_config).to(dtype=model.config.params_dtype)
         set_visual_scope(visual, scope, sequence_parallel=model.config.sequence_parallel)

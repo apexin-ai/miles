@@ -57,27 +57,61 @@ def _calculate_workloads(step_lengths: list[int], args: TrainerConfig | RolloutC
 
 
 def _resolve_step_pack_cap(base_cap: int, step_lengths: list[int], dp_size: int) -> int:
-    """W2-PACK-01: Lift dynamic packing cap on short/medium steps to slash microbatch count & NCCL/launch overhead.
+    """W2-PACK-01: Opt-in dynamic packing cap lift on short/medium steps (P1-W2-06).
 
     Env knobs:
-      - ``MILES_SHORT_STEP_PACK_CAP`` (default 32768; 0 disables lift -> exact legacy behavior).
-      - ``MILES_SHORT_STEP_AVG_TOKENS_THRESHOLD`` (default 1000000 tokens/DP-rank; 0 applies to all steps).
-
-    Strictly preserves the exact global batch sample set (0.00e+00 math drift), never merges oversized rows
-    above ``cap``, and keeps V13 VL packed-bin image counts flat (104 vs 101 at 16K) while staying inside
-    adaptive_recompute's 88 GiB MTP activation budget.
+      - ``MILES_SHORT_STEP_PACK_CAP`` (default 0 = disabled / opt-in; set e.g. 32768 to enable).
+      - ``MILES_SHORT_STEP_MAX_STEP_TOKENS`` (default 0; if > 0, scale-invariant global step token ceiling).
+      - ``MILES_SHORT_STEP_AVG_TOKENS_THRESHOLD`` (default 1000000 tokens/DP-rank when MAX_STEP_TOKENS == 0).
+      - ``MILES_SHORT_STEP_MAX_IMAGES_PER_BIN`` (default 128; explicit per-bin ViT image count ceiling when
+        ``image_counts`` is supplied).
     """
     import os as _os
 
-    short_cap = int(_os.environ.get("MILES_SHORT_STEP_PACK_CAP", "32768") or "0")
+    short_cap = int(_os.environ.get("MILES_SHORT_STEP_PACK_CAP", "0") or "0")
     if short_cap <= base_cap:
         return base_cap
+    total_tokens = sum(step_lengths)
+    max_step_tokens = int(_os.environ.get("MILES_SHORT_STEP_MAX_STEP_TOKENS", "0") or "0")
+    if max_step_tokens > 0:
+        if total_tokens > max_step_tokens:
+            return base_cap
+        return short_cap
     thresh = int(_os.environ.get("MILES_SHORT_STEP_AVG_TOKENS_THRESHOLD", "1000000") or "0")
     if thresh > 0:
-        avg_per_dp = sum(step_lengths) / max(1, dp_size)
+        avg_per_dp = total_tokens / max(1, dp_size)
         if avg_per_dp > thresh:
             return base_cap
     return short_cap
+
+
+def _first_fit_decreasing_pack_with_image_cap(
+    total_lengths: list[int],
+    max_tokens_per_bin: int,
+    image_counts: list[int],
+    max_images_per_bin: int,
+) -> list[list[int]]:
+    """FFD bin packing enforcing BOTH token cap and per-bin image count cap (P1-W2-06)."""
+    order = sorted(range(len(total_lengths)), key=lambda i: (-total_lengths[i], -image_counts[i]))
+    bins: list[list[int]] = []
+    tok_sums: list[int] = []
+    img_sums: list[int] = []
+    for idx in order:
+        length = total_lengths[idx]
+        imgs = image_counts[idx]
+        for j in range(len(bins)):
+            if tok_sums[j] + length <= max_tokens_per_bin and (
+                max_images_per_bin <= 0 or img_sums[j] + imgs <= max_images_per_bin
+            ):
+                bins[j].append(idx)
+                tok_sums[j] += length
+                img_sums[j] += imgs
+                break
+        else:
+            bins.append([idx])
+            tok_sums.append(length)
+            img_sums.append(imgs)
+    return bins
 
 
 def build_dp_schedule(
@@ -87,6 +121,7 @@ def build_dp_schedule(
     *,
     global_batch_size: int,
     rollout_indices: list[int],
+    image_counts: list[int] | None = None,
 ) -> DPSchedule:
     """Compute ``DPSchedule``;
     ``global_batch_size`` counts rollouts, not training samples."""
@@ -157,7 +192,14 @@ def build_dp_schedule(
                     step_micro_batches = get_seqlen_balanced_partitions(workloads, micro_batch_count, equal_size=False)
             else:
                 step_max_per_bin = _resolve_step_pack_cap(max_per_bin, step_lengths, dp_size)
-                step_micro_batches = first_fit_decreasing_pack(step_lengths, step_max_per_bin)
+                max_imgs_per_bin = int(__import__("os").environ.get("MILES_SHORT_STEP_MAX_IMAGES_PER_BIN", "128") or "0")
+                if image_counts is not None and max_imgs_per_bin > 0:
+                    step_image_counts = [image_counts[i] for i in sample_indices]
+                    step_micro_batches = _first_fit_decreasing_pack_with_image_cap(
+                        step_lengths, step_max_per_bin, step_image_counts, max_imgs_per_bin
+                    )
+                else:
+                    step_micro_batches = first_fit_decreasing_pack(step_lengths, step_max_per_bin)
             # Grow the micro-batch count to a multiple of align_to by splitting multi-sample micro-batches.
             target = max((len(step_micro_batches) + align_to - 1) // align_to * align_to, align_to)
             if target != len(step_micro_batches):
@@ -167,7 +209,11 @@ def build_dp_schedule(
                     f"splitting; need {target}. step {step_i} has {len(sample_indices)} samples, below the "
                     f"alignment threshold ({align_to})."
                 )
-            if not balance_by_flops and __import__("os").environ.get("MILES_BALANCED_FFD_PACK", "1") == "1":
+            if (
+                not balance_by_flops
+                and (image_counts is None or max_imgs_per_bin <= 0)
+                and __import__("os").environ.get("MILES_BALANCED_FFD_PACK", "1") == "1"
+            ):
                 step_micro_batches = rebalance_packable_bins(step_micro_batches, step_lengths, step_max_per_bin)
         else:
             # Fixed-size chunks of micro_batch_size samples.

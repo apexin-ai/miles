@@ -379,9 +379,22 @@ def _cuda_sort_chunks_by_map(
         or hidden_size <= 0
         or (row_bytes & 15) != 0
         or not inp.is_cuda
+        or inp.ndim != 2
+        or tuple(inp.shape) != (int(num_tokens), int(hidden_size))
         or not row_id_map.is_cuda
+        or row_id_map.device != inp.device
         or row_id_map.dtype not in (torch.int32, torch.int64)
-        or (probs is not None and (not probs.is_cuda or probs.element_size() not in (2, 4, 8)))
+        or row_id_map.numel() < int(num_tokens)
+        or (
+            probs is not None
+            and (
+                not probs.is_cuda
+                or probs.device != inp.device
+                or probs.ndim != 1
+                or probs.numel() != int(num_tokens)
+                or probs.element_size() not in (2, 4, 8)
+            )
+        )
     ):
         return _ORIG_SORT_CHUNKS(inp, row_id_map, probs, num_tokens, hidden_size, is_forward)
 

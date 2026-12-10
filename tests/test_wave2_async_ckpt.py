@@ -258,3 +258,135 @@ def test_actor_save_model_defers_post_save_and_handles_force_sync():
         actor_mod.MegatronTrainRayActor.save_model(fake_actor, 96, force_sync=True)
         assert events.count("finalize_collective") == 2  # once pre-save drain, once force_sync
         assert ("post_save", 96, "/tmp/ckpt/iter_0000095") in events
+
+
+def test_node_ram_guard_accounts_for_8_local_ranks():
+    """P0-W2-01: _should_fallback_to_sync accounts for ALL 8 local ranks sharing host/cgroup RAM."""
+    single_rank_bytes = int(28.5 * (1 << 30))  # 8N real HDO checkpoint size per rank
+    avail_180_gib = 180 << 30
+    avail_400_gib = 400 << 30
+
+    with mock.patch.object(async_ckpt, "estimate_write_buckets_bytes", return_value=single_rank_bytes):
+        # 1 local rank: 28.5*1.25 + 64 = 99.6 GiB <= 180 GiB -> async allowed
+        with mock.patch.object(async_ckpt, "get_available_host_ram_bytes", return_value=avail_180_gib), mock.patch.dict(
+            os.environ, {"LOCAL_WORLD_SIZE": "1", "MILES_ASYNC_SAVE_MIN_FREE_GIB": "64.0"}, clear=False
+        ):
+            fb1, _ = async_ckpt._should_fallback_to_sync([])
+            assert fb1 is False
+
+        # 8 local ranks: 8*28.5=228 GiB -> 228*1.25 + 64 = 349 GiB > 180 GiB -> MUST fall back to sync!
+        with mock.patch.object(async_ckpt, "get_available_host_ram_bytes", return_value=avail_180_gib), mock.patch.dict(
+            os.environ, {"LOCAL_WORLD_SIZE": "8", "MILES_ASYNC_SAVE_MIN_FREE_GIB": "64.0"}, clear=False
+        ):
+            fb8, reason8 = async_ckpt._should_fallback_to_sync([])
+            assert fb8 is True
+            assert "node_snapshot=228.0GiB" in reason8
+
+        # 8 local ranks with 400 GiB free >= 349 GiB -> async allowed!
+        with mock.patch.object(async_ckpt, "get_available_host_ram_bytes", return_value=avail_400_gib), mock.patch.dict(
+            os.environ, {"LOCAL_WORLD_SIZE": "8", "MILES_ASYNC_SAVE_MIN_FREE_GIB": "64.0"}, clear=False
+        ):
+            fb8_ok, _ = async_ckpt._should_fallback_to_sync([])
+            assert fb8_ok is False
+
+
+def test_write_preloaded_data_threaded_releases_buckets_in_place(tmp_path: Path):
+    """P1-W2-01: write_preloaded_data_threaded mutates write_buckets in-place so tensor RAM frees right after fsync."""
+    import gc
+    import weakref
+    from torch.distributed.checkpoint.planner import WriteItem, WriteItemType
+
+    t0 = torch.randn(128, 128, dtype=torch.float32)
+    t1 = torch.randn(128, 128, dtype=torch.float32)
+    ref0 = weakref.ref(t0)
+    ref1 = weakref.ref(t1)
+    buckets = [
+        (str(tmp_path / "b0.distcp"), "b0.distcp", ([], [(WriteItem(index=MetadataIndex("t0"), type=WriteItemType.TENSOR), t0)])),
+        (str(tmp_path / "b1.distcp"), "b1.distcp", ([], [(WriteItem(index=MetadataIndex("t1"), type=WriteItemType.TENSOR), t1)])),
+    ]
+    del t0, t1
+    rq: queue.Queue = queue.Queue(maxsize=1)
+    async_ckpt.write_preloaded_data_threaded([__import__('torch.distributed.checkpoint.filesystem', fromlist=['FileSystemWriter']).FileSystemWriter('/tmp').transforms], False, 0, buckets, rq, use_fsync=False)
+    res = rq.get_nowait()
+    assert not isinstance(res, Exception)
+    # Original caller list MUST be emptied in-place and tensor weakrefs released!
+    assert len(buckets) == 0
+    gc.collect()
+    assert ref0() is None and ref1() is None
+
+
+def _gloo_two_rank_worker(rank: int, world_size: int, store_file: str, out_dir: str):
+    import json
+    import torch.distributed as dist
+    from megatron.core.dist_checkpointing.strategies.async_utils import AsyncRequest
+    from torch.distributed.checkpoint.planner import WriteItem, WriteItemType
+
+    dist.init_process_group(backend="gloo", init_method=f"file://{store_file}", rank=rank, world_size=world_size)
+    try:
+        # Scenario A (P0-W2-02): rank 0 has work, rank 1 has async_fn=None -> MUST NOT DEADLOCK!
+        caller_a = async_ckpt.ThreadedAsyncCaller()
+        out_path = os.path.join(out_dir, f"r{rank}_a.distcp")
+        with mock.patch.dict(os.environ, {"MILES_ASYNC_SAVE_MIN_FREE_GIB": "0"}, clear=False):
+            if rank == 0:
+                rq: queue.Queue = queue.Queue(maxsize=1)
+                wi = WriteItem(index=MetadataIndex("a"), type=WriteItemType.TENSOR)
+                buckets = [(out_path, f"r{rank}_a.distcp", ([], [(wi, torch.zeros(1024, dtype=torch.float32))]))]
+                req = AsyncRequest(
+                    lambda r, b, q: async_ckpt.write_preloaded_data_threaded([__import__('torch.distributed.checkpoint.filesystem', fromlist=['FileSystemWriter']).FileSystemWriter('/tmp').transforms], False, r, b, q, use_fsync=False),
+                    (rank, buckets, rq),
+                    [],
+                    preload_fn=lambda: async_ckpt.snapshot_write_buckets_to_host_ram(buckets),
+                )
+            else:
+                req = AsyncRequest(None, (), [])
+            caller_a.schedule_async_call(req)
+            assert caller_a.is_current_async_call_done(blocking=True) is True
+            if rank == 0:
+                assert not isinstance(rq.get_nowait(), Exception)
+        mode_a = caller_a.last_mode
+
+        # Scenario B (P0-W2-01): BOTH ranks on same host hold 16 MiB each (node_est = 32 MiB).
+        # avail_ram = 35 MiB: single-rank 16*1.25=20 MiB <= 35 MiB, but 2-rank node 32*1.25=40 MiB > 35 MiB!
+        # BOTH ranks MUST unanimously choose sync_fallback!
+        caller_b = async_ckpt.ThreadedAsyncCaller()
+        rq_b: queue.Queue = queue.Queue(maxsize=1)
+        out_path_b = os.path.join(out_dir, f"r{rank}_b.distcp")
+        wi_b = WriteItem(index=MetadataIndex("b"), type=WriteItemType.TENSOR)
+        big_t = torch.zeros(4 * 1024 * 1024, dtype=torch.float32)  # 16 MiB per rank
+        buckets_b = [(out_path_b, f"r{rank}_b.distcp", ([], [(wi_b, big_t)]))]
+        req_b = AsyncRequest(
+            lambda r, b, q: async_ckpt.write_preloaded_data_threaded([__import__('torch.distributed.checkpoint.filesystem', fromlist=['FileSystemWriter']).FileSystemWriter('/tmp').transforms], False, r, b, q, use_fsync=False),
+            (rank, buckets_b, rq_b),
+            [],
+            preload_fn=lambda: async_ckpt.snapshot_write_buckets_to_host_ram(buckets_b),
+        )
+        with mock.patch.dict(os.environ, {"MILES_ASYNC_SAVE_MIN_FREE_GIB": "0"}, clear=False), mock.patch.object(
+            async_ckpt, "get_available_host_ram_bytes", return_value=35 * (1 << 20)
+        ):
+            caller_b.schedule_async_call(req_b)
+            assert caller_b.is_current_async_call_done(blocking=True) is True
+            assert not isinstance(rq_b.get_nowait(), Exception)
+        mode_b = caller_b.last_mode
+
+        Path(out_dir, f"result_rank{rank}.json").write_text(json.dumps({"mode_a": mode_a, "mode_b": mode_b}))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_two_rank_gloo_empty_bucket_no_deadlock_and_node_ram_sum(tmp_path: Path):
+    """P0-W2-01 & P0-W2-02 (REAL 2-process Gloo): empty-bucket rank never deadlocks & node-sum RAM guard triggers."""
+    import json
+    import torch.multiprocessing as mp
+
+    store_file = str(tmp_path / "gloo_store")
+    out_dir = str(tmp_path / "out")
+    os.makedirs(out_dir, exist_ok=True)
+    mp.spawn(_gloo_two_rank_worker, args=(2, store_file, out_dir), nprocs=2, join=True)
+
+    r0 = json.loads(Path(out_dir, "result_rank0.json").read_text())
+    r1 = json.loads(Path(out_dir, "result_rank1.json").read_text())
+    assert r0["mode_a"] == "async_thread"
+    assert r1["mode_a"] == "noop"
+    # Node-level sum (16 + 16 = 32 MiB * 1.25 = 40 MiB > 35 MiB) forced BOTH ranks to sync_fallback!
+    assert r0["mode_b"] == "sync_fallback"
+    assert r1["mode_b"] == "sync_fallback"
