@@ -236,6 +236,7 @@ int launch_weighted_swiglu_fwd_bf16(
     int64_t M, int d_ff, int w_is_fp32, cudaStream_t stream) {
   if (M <= 0 || d_ff <= 0) return 0;
   if ((d_ff & 3) != 0) return -2;
+  if (((uintptr_t)y & 7) != 0 || ((uintptr_t)out & 7) != 0 || (w_is_fp32 && ((uintptr_t)w & 3) != 0)) return -3;
   int blocks = (M < 1776) ? (int)M : 1776;  // 12 CTAs/SM * 148 SMs
   if (d_ff == 640) {
     if (w_is_fp32) {
@@ -258,6 +259,8 @@ int launch_weighted_swiglu_bwd_bf16(
     int64_t M, int d_ff, int w_is_fp32, cudaStream_t stream) {
   if (M <= 0 || d_ff <= 0) return 0;
   if ((d_ff & 3) != 0) return -2;
+  if (((uintptr_t)g & 7) != 0 || ((uintptr_t)y & 7) != 0 || ((uintptr_t)dy & 7) != 0 ||
+      (w_is_fp32 && (((uintptr_t)w & 3) != 0 || ((uintptr_t)dw & 3) != 0))) return -3;
   int blocks = (M < 1776) ? (int)M : 1776;
   if (d_ff == 640) {
     if (w_is_fp32) {
@@ -323,6 +326,7 @@ __global__ void __launch_bounds__(160) swiglu_bwd_d640_kernel(
 
 int launch_swiglu_fwd_bf16_d640(const void* y, void* out, int64_t M, cudaStream_t stream) {
   if (M <= 0) return 0;
+  if (((uintptr_t)y & 7) != 0 || ((uintptr_t)out & 7) != 0) return -3;
   int blocks = (M < 1776) ? (int)M : 1776;
   swiglu_fwd_d640_kernel<<<blocks, 160, 0, stream>>>((const uint2*)y, (uint2*)out, M);
   return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
@@ -330,6 +334,7 @@ int launch_swiglu_fwd_bf16_d640(const void* y, void* out, int64_t M, cudaStream_
 
 int launch_swiglu_bwd_bf16_d640(const void* g, const void* y, void* dy, int64_t M, cudaStream_t stream) {
   if (M <= 0) return 0;
+  if (((uintptr_t)g & 7) != 0 || ((uintptr_t)y & 7) != 0 || ((uintptr_t)dy & 7) != 0) return -3;
   int blocks = (M < 1776) ? (int)M : 1776;
   swiglu_bwd_d640_kernel<<<blocks, 160, 0, stream>>>((const uint2*)g, (const uint2*)y, (uint2*)dy, M);
   return (cudaGetLastError() == cudaSuccess) ? 0 : -1;

@@ -140,6 +140,7 @@ extern "C" {
 int launch_shared_gate_mul_fwd_c2560_bf16(
     const void* x, const void* g, void* y, int64_t T, cudaStream_t stream) {
   if (T <= 0) return 0;
+  if (((uintptr_t)x & 15) != 0 || ((uintptr_t)y & 15) != 0) return -3;
   int blocks = (T < 1184) ? (int)T : 1184;
   shared_gate_mul_fwd_c2560_kernel<<<blocks, 320, 0, stream>>>(
       (const uint4*)x, (const __nv_bfloat16*)g, (uint4*)y, T);
@@ -149,6 +150,7 @@ int launch_shared_gate_mul_fwd_c2560_bf16(
 int launch_shared_gate_mul_bwd_c2560_bf16(
     const void* dy, const void* x, const void* g, void* dx, void* dg, int64_t T, cudaStream_t stream) {
   if (T <= 0) return 0;
+  if (((uintptr_t)dy & 15) != 0 || ((uintptr_t)x & 15) != 0 || ((uintptr_t)dx & 15) != 0) return -3;
   int blocks = (T < 1184) ? (int)T : 1184;
   shared_gate_mul_bwd_c2560_kernel<<<blocks, 320, 0, stream>>>(
       (const uint4*)dy, (const uint4*)x, (const __nv_bfloat16*)g, (uint4*)dx, (__nv_bfloat16*)dg, T);
@@ -159,6 +161,7 @@ int launch_shared_gate_mul_bwd_c2560_bf16(
 int launch_shared_gate_mul_add_fwd_c2560_bf16(
     const void* moe, const void* x, const void* g, void* y, int64_t T, cudaStream_t stream) {
   if (T <= 0) return 0;
+  if (((uintptr_t)moe & 15) != 0 || ((uintptr_t)x & 15) != 0 || ((uintptr_t)y & 15) != 0) return -3;
   int blocks = (T < 1184) ? (int)T : 1184;
   shared_gate_mul_add_fwd_c2560_kernel<<<blocks, 320, 0, stream>>>(
       (const uint4*)moe, (const uint4*)x, (const __nv_bfloat16*)g, (uint4*)y, T);

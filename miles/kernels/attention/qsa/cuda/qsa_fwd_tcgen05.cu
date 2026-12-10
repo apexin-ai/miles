@@ -322,6 +322,7 @@ __global__ void __launch_bounds__(512, 1) qsa_fwd_kernel(
   __shared__ __align__(8) uint64_t mb_k_ready[STAGES];
   __shared__ __align__(8) uint64_t mb_v_ready[STAGES];
   __shared__ __align__(8) uint64_t mb_pv_done[STAGES];
+  __shared__ __align__(8) uint64_t mb_meta_ready[STAGES];
   __shared__ __align__(8) uint64_t mb_qk_done;
   __shared__ __align__(8) uint64_t mb_qk_consumed;
   __shared__ __align__(8) uint64_t mb_p_ready[2];
@@ -348,6 +349,7 @@ __global__ void __launch_bounds__(512, 1) qsa_fwd_kernel(
       mbar_init(smem_u32(&mb_k_ready[i]), 224); // warps 8..11 (128) + warps 13..15 (96) = 224!
       mbar_init(smem_u32(&mb_v_ready[i]), 224); // warps 8..11 (128) + warps 13..15 (96) = 224!
       mbar_init(smem_u32(&mb_pv_done[i]), 1);
+      mbar_init(smem_u32(&mb_meta_ready[i]), NU);
     }
     mbar_init(smem_u32(&mb_qk_done),        1);
     mbar_init(smem_u32(&mb_qk_consumed),  128);
@@ -461,6 +463,7 @@ __global__ void __launch_bounds__(512, 1) qsa_fwd_kernel(
         mbar_arrive(smem_u32(&mb_qk_consumed));
 
         mbar_wait(smem_u32(&mb_k_ready[st]), st_par);
+        mbar_wait(smem_u32(&mb_meta_ready[st]), st_par);
 
         const bool no_causal_lane = (!row_ok) || (s_max_key[st] <= eff_last);
         const bool all_valid_lane = (!row_ok) || (no_causal_lane && ((s_and_bits[st] & my_slot_bit) != 0u));
@@ -751,6 +754,7 @@ __global__ void __launch_bounds__(512, 1) qsa_fwd_kernel(
             if (lane == 0) {
               s_and_bits[st] = ab;
               s_max_key[st]  = ks0 + (NU * RATIO - 1);
+              mbar_arrive(smem_u32(&mb_meta_ready[st]));
               mbar_expect_tx(mb_k, 32768u);
               #pragma unroll
               for (int c = 0; c < 4; ++c) {
@@ -762,6 +766,7 @@ __global__ void __launch_bounds__(512, 1) qsa_fwd_kernel(
                 tma_3d(dst_V + (uint32_t)(c * 8192), &tmap_V64, c * 64, kv_head, ks0, mb_v);
               }
             } else {
+              if (lane < NU) mbar_arrive(smem_u32(&mb_meta_ready[st]));
               mbar_arrive(mb_k);
               mbar_arrive(mb_v);
             }
@@ -770,11 +775,20 @@ __global__ void __launch_bounds__(512, 1) qsa_fwd_kernel(
             mbar_arrive(mb_v);
           }
         } else {
-          const int last_j = (start + NU <= hi) ? (NU - 1) : (hi - start - 1);
-          const int last_ks = __shfl_sync(0xFFFFFFFFu, my_ks, last_j);
+          // P1-PTX-07: compute true max key across valid lanes instead of assuming sorted Q_KEY_START
+          int max_ks = (lane < NU && my_eok) ? my_ks : -RATIO;
+          #pragma unroll
+          for (int off = 8; off >= 1; off >>= 1) {
+            int o = __shfl_xor_sync(0xFFFFFFFFu, max_ks, off);
+            if (o > max_ks) max_ks = o;
+          }
           if (ltid == 0) {
             s_and_bits[st] = 0u;
-            s_max_key[st]  = last_ks + (RATIO - 1);
+            s_max_key[st]  = max_ks + (RATIO - 1);
+          }
+          // P0-PTX-03: formal CTA release edge for generic st.shared metadata on non-contiguous cp.async path
+          if (lw == 0 && lane < NU) {
+            mbar_arrive(smem_u32(&mb_meta_ready[st]));
           }
 
           // K FIRST: blocks j=0..9 (10 cp16s/thr, blocks 10..15 loaded in parallel by warps 13..15!)
@@ -1020,6 +1034,13 @@ extern "C" int launch_fwd(
   const int grid = (total_tiles < NUM_SMS) ? total_tiles : NUM_SMS;
   if (n_queries <= 0) return 0;
   if (grid <= 0 || n_keys <= 0) return -2;
+  if (T_q <= 0 || T_q > 32 || (G != 6 && G != 12) || T_q * G > 128 || KVH <= 0 || KVH > 65535) return -6;
+  if (((uintptr_t)Q & 15) != 0 || ((uintptr_t)K & 15) != 0 ||
+      ((uintptr_t)V & 15) != 0 || ((uintptr_t)OUT & 15) != 0) return -7;
+  if ((stride_qs & 7) != 0 || (stride_qh & 7) != 0 ||
+      (stride_ks & 7) != 0 || (stride_kh & 7) != 0 ||
+      (stride_vs & 7) != 0 || (stride_vh & 7) != 0 ||
+      (stride_os & 7) != 0 || (stride_oh & 7) != 0) return -7;
 
   FwdArgs p{Q, K, V, OUT, LSE, Q_OFFSETS, Q_KEY_START, Q_BITS, Q_ORDER, LAST_KEY,
             stride_qs, stride_qh, stride_ks, stride_kh, stride_vs, stride_vh, stride_os, stride_oh,

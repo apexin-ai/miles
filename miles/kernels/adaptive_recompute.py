@@ -137,6 +137,12 @@ def maybe_install():
         from megatron.core.transformer import transformer_block as tb
 
         cls = tb.TransformerBlock
+        if getattr(cls.forward, "qwen38_nrc_wrapped", False) and os.environ.get("MILES_ADAPTIVE_RECOMPUTE_ALLOW_NRC", "0") != "1":
+            raise RuntimeError(
+                "[ADAPTIVE-RECOMPUTE] P0-V13-INT-01 guard: TransformerBlock.forward has qwen38_nrc_wrapped "
+                "(EP/TP/CP-local skip) while adaptive_recompute synchronizes across DP; this deadlocks on >=2 nodes. "
+                "Set no_recompute_max_tokens=null (recommended) or MILES_ADAPTIVE_RECOMPUTE=0."
+            )
         orig_ckpt_fwd = cls._checkpointed_forward
 
         budget_env = os.environ.get("MILES_ADAPTIVE_RECOMPUTE_BUDGET_GIB")
@@ -202,6 +208,11 @@ def maybe_install():
                     layer_offset=layer_offset, input_ids=input_ids,
                 )
 
+            if getattr(type(self).forward, "qwen38_nrc_wrapped", False) and os.environ.get("MILES_ADAPTIVE_RECOMPUTE_ALLOW_NRC", "0") != "1":
+                raise RuntimeError(
+                    "[ADAPTIVE-RECOMPUTE] P0-V13-INT-01 runtime guard: qwen38_nrc_wrapped detected on TransformerBlock.forward; "
+                    "set no_recompute_max_tokens=null or MILES_ADAPTIVE_RECOMPUTE=0."
+                )
             group_max, max_used_gib, total_gib = _compute_group_max_tokens_and_used_mib(hidden_states, cfg)
             t_k = group_max / 1000.0
             eff_budget = budget_gib
@@ -490,5 +501,8 @@ def maybe_install():
             f"(budget={budget_gib}G, trans={transient_per_k}G/k, attn={attn_per_k}G/k, mlp={mlp_per_k}G/k, sublayer={enable_sublayer}) (pid={os.getpid()})",
             flush=True,
         )
+    except RuntimeError:
+        _PATCHED = False
+        raise
     except Exception as e:
         print(f"[ADAPTIVE-RECOMPUTE] Hook skipped: {e}", flush=True)

@@ -309,6 +309,8 @@ def offload_attention_context(
             cur_s.wait_event(state.h2d_done_evt)
             state.waited_streams.add(cur_s.cuda_stream)
         rec = packed.rec
+        if rec.released:
+            raise RuntimeError("[QSA-OFFLOAD] Attempted to unpack already-released activation (duplicate unpack / retain_graph unsupported)")
         if rec.gpu_u8 is None:
             if rec.cpu_view is None:
                 raise RuntimeError("[QSA-OFFLOAD] Attempted to unpack already-released activation")

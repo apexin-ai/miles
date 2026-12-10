@@ -8,6 +8,8 @@
 #include <math.h>
 
 __device__ __forceinline__ uint32_t f32_to_ordered(float x) {
+  // Canonicalize all NaNs (+NaN and -NaN) to highest key matching torch.topk semantics
+  if (isnan(x)) return 0xFFFFFFFFu;
   uint32_t b = __float_as_uint(x);
   // Canonicalize -0.0f to +0.0f so ties between -0.0f and +0.0f match IEEE 754 / PyTorch
   if (b == 0x80000000u) b = 0u;
@@ -34,6 +36,8 @@ __global__ void __launch_bounds__(256) qsa_select_topk_blocks_kernel(
   int64_t rlo = row_lo[r] - col_lo;
   int64_t rhi = row_hi[r] - col_lo;
   if (rlo < 0) rlo = 0;
+  if (rlo > width) rlo = width;
+  if (rhi < 0) rhi = 0;
   if (rhi > width) rhi = width;
   const int c_lo = (int)rlo;
   const int c_hi = (int)rhi;
@@ -171,9 +175,10 @@ __global__ void __launch_bounds__(256) qsa_select_topk_blocks_kernel(
   if (s_use_ge) {
     // Zero-tie fast collect pass: zero barriers!
     for (int c = c_lo + tid; c < c_hi; c += 256) {
-      if (f32_to_ordered(row_ptr[c]) >= kth_key) {
+      float v = row_ptr[c];
+      if (f32_to_ordered(v) >= kth_key) {
         uint32_t pos = atomicAdd(&s_out_cnt, 1u);
-        if ((int)pos < K) dst[pos] = (int32_t)(col_lo + c);
+        if ((int)pos < K) dst[pos] = (v == -INFINITY) ? -1 : (int32_t)(col_lo + c);
       }
     }
     return;
@@ -192,7 +197,7 @@ __global__ void __launch_bounds__(256) qsa_select_topk_blocks_kernel(
 
     if (is_gt) {
       uint32_t pos = atomicAdd(&s_out_cnt, 1u);
-      if ((int)pos < K) dst[pos] = (int32_t)(col_lo + c);
+      if ((int)pos < K) dst[pos] = (row_ptr[c] == -INFINITY) ? -1 : (int32_t)(col_lo + c);
     }
 
     if (s_eq_taken < eq_needed) {
@@ -212,7 +217,7 @@ __global__ void __launch_bounds__(256) qsa_select_topk_blocks_kernel(
           uint32_t my_eq_rank = taken_before + prev_warps + in_warp_rank;
           if (my_eq_rank < eq_needed) {
             uint32_t pos = atomicAdd(&s_out_cnt, 1u);
-            if ((int)pos < K) dst[pos] = (int32_t)(col_lo + c);
+            if ((int)pos < K) dst[pos] = (row_ptr[c] == -INFINITY) ? -1 : (int32_t)(col_lo + c);
           }
         }
         __syncthreads();

@@ -479,10 +479,12 @@ def _load_dkdv_splitq_kernel():
 
 def _get_splitq_scratch(device: torch.device, num_kv_heads: int, max_partials: int, max_tasks: int, max_split_tiles: int):
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    buf = _SPLITQ_SCRATCH.get(dev_idx)
+    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
+    key = (dev_idx, stream_id)
+    buf = _SPLITQ_SCRATCH.get(key)
     if buf is None:
         buf = {}
-        _SPLITQ_SCRATCH[dev_idx] = buf
+        _SPLITQ_SCRATCH[key] = buf
     if "d_counters" not in buf:
         buf["d_counters"] = torch.empty(3, dtype=torch.int32, device=device)
     if "task_buf" not in buf or buf["task_buf"].shape[1] < max_tasks:
@@ -498,21 +500,28 @@ def _get_splitq_scratch(device: torch.device, num_kv_heads: int, max_partials: i
     return buf
 
 
-def _hw_supported(q: Tensor, k: Tensor, v: Tensor, index: QSABlockIndex, group: int) -> bool:
-    # P1-08: require 16B pointer alignment for TMA / uint4* accesses
+def _aligned_bf16_3d(t: Tensor) -> bool:
     return (
-        q.is_cuda
-        and k.is_cuda
-        and v.is_cuda
-        and q.dtype == torch.bfloat16
-        and k.dtype == torch.bfloat16
-        and v.dtype == torch.bfloat16
+        t.is_cuda
+        and t.dtype == torch.bfloat16
+        and t.ndim == 3
+        and t.stride(2) == 1
+        and (t.data_ptr() & 15) == 0
+        and (t.stride(0) & 7) == 0
+        and (t.stride(1) & 7) == 0
+    )
+
+
+def _hw_supported(q: Tensor, k: Tensor, v: Tensor, index: QSABlockIndex, group: int) -> bool:
+    # P1-08 / Codex A2: require 16B pointer AND row/head stride alignment for all operands
+    return (
+        _aligned_bf16_3d(q)
+        and _aligned_bf16_3d(k)
+        and _aligned_bf16_3d(v)
         and q.shape[-1] == 256
+        and k.shape[1] <= 65535
         and index.ratio == 4
         and group in (6, 12)
-        and (q.data_ptr() & 15) == 0
-        and (k.data_ptr() & 15) == 0
-        and (v.data_ptr() & 15) == 0
         and torch.cuda.get_device_capability(q.device) == (10, 3)
     )
 
@@ -536,13 +545,9 @@ def _forward(q: Tensor, k: Tensor, v: Tensor, index: QSABlockIndex, scale: float
     if (
         hw is not None
         and _hw_supported(q, k, v, index, group)
-        and (out.data_ptr() & 15) == 0
+        and _aligned_bf16_3d(out)
         and index.query_tile <= 32
         and index.query_tile * group <= 128
-        and (k.stride(1) * 2) % 16 == 0
-        and (k.stride(0) * 2) % 16 == 0
-        and (v.stride(1) * 2) % 16 == 0
-        and (v.stride(0) * 2) % 16 == 0
     ):
         stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(q.device).cuda_stream)
         rc = hw[0](
@@ -637,10 +642,8 @@ def _backward_dq(q, k, v, grad_out, lse, delta, index: QSABlockIndex, scale: flo
     if (
         hw is not None
         and _hw_supported(q, k, v, index, group)
-        and grad_out.is_cuda
-        and grad_out.dtype == torch.bfloat16
-        and (grad_out.data_ptr() & 15) == 0
-        and (grad_q.data_ptr() & 15) == 0
+        and _aligned_bf16_3d(grad_out)
+        and _aligned_bf16_3d(grad_q)
         and index.query_tile <= 32
         and index.query_tile * group <= 128
     ):
@@ -732,13 +735,17 @@ def _backward_dkdv(q, k, v, grad_out, lse, delta, index: QSABlockIndex, scale: f
     if (
         hw is not None
         and _hw_supported(q, k, v, index, group)
-        and grad_out.is_cuda
-        and grad_out.dtype == torch.bfloat16
-        and (grad_out.data_ptr() & 15) == 0
+        and _aligned_bf16_3d(grad_out)
+        and _aligned_bf16_3d(grad_k)
+        and _aligned_bf16_3d(grad_v)
         and index.key_tile == 16
     ):
         q_c = q if (q.stride(1) == 256 and q.stride(0) == num_heads * 256) else q.contiguous()
+        if (q_c.data_ptr() & 15) != 0:
+            q_c = q_c.clone()
         do_c = grad_out if (grad_out.stride(1) == 256 and grad_out.stride(0) == num_heads * 256) else grad_out.contiguous()
+        if (do_c.data_ptr() & 15) != 0:
+            do_c = do_c.clone()
         lse_c = lse if (lse.stride(1) == 1 and lse.stride(0) == num_heads) else lse.contiguous()
         dl_c = delta if (delta.stride(1) == 1 and delta.stride(0) == num_heads) else delta.contiguous()
         stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(q.device).cuda_stream)

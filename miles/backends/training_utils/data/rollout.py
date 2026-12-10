@@ -522,17 +522,25 @@ class DataIterator:
     def __next__(self) -> dict[str, list[object] | None]:
         # [dsf] FullCudaGraphWrapper prefetches with next(iterator); miles only had get_next(keys),
         # which needs the caller to know the keys. Reuse the keys of the first call.
-        if self.offset >= self._cg_len():
-            raise StopIteration
+        if self.micro_batch_indices is not None:
+            if self.offset >= len(self.micro_batch_indices):
+                raise StopIteration
+        else:
+            step = self.micro_batch_size or 1
+            if self.offset + step > self._cg_sample_len():
+                raise StopIteration
         # key validity depends on this microbatch's sample indices, so it is recomputed per call
         return self._cg_next_full()
+
+    def _cg_sample_len(self) -> int:
+        lens = [len(v) for v in self.rollout_data.values() if isinstance(v, (list, tuple))]
+        return max(lens) if lens else 0
 
     def _cg_len(self) -> int:
         if self.micro_batch_indices is not None:
             return len(self.micro_batch_indices)
-        lens = [len(v) for v in self.rollout_data.values() if v is not None]
         size = self.micro_batch_size or 1
-        return (max(lens) // size) if lens else 0
+        return self._cg_sample_len() // size
 
     def _cg_next_full(self) -> dict[str, list[object] | None]:
         # only per-sample fields: rollout_data also holds scalars/schedules (num_rollouts,

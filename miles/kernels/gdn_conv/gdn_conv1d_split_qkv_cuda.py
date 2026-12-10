@@ -51,12 +51,19 @@ def _get_lib():
     return _LIB
 
 
+def _ensure_aligned_contig(t: torch.Tensor, align_bytes: int) -> torch.Tensor:
+    c = t.contiguous()
+    if (c.data_ptr() & (align_bytes - 1)) != 0:
+        c = c.clone()
+    return c
+
+
 class _FusedGDNConv1dSplitQKVTP4(torch.autograd.Function):
     @staticmethod
     def forward(ctx, qkv: torch.Tensor, weight: torch.Tensor, cu_seqlens: torch.Tensor | None):
         batch, seq_len, dim = qkv.shape
         T = seq_len
-        w_c = weight.contiguous()
+        w_c = _ensure_aligned_contig(weight, 16)
         q = torch.empty((batch, seq_len, 4, 128), dtype=qkv.dtype, device=qkv.device)
         k = torch.empty((batch, seq_len, 4, 128), dtype=qkv.dtype, device=qkv.device)
         v = torch.empty((batch, seq_len, 12, 128), dtype=qkv.dtype, device=qkv.device)
@@ -105,9 +112,9 @@ class _FusedGDNConv1dSplitQKVTP4(torch.autograd.Function):
         batch, seq_len, dim = qkv.shape
         T = seq_len
         dev, dt = qkv.device, qkv.dtype
-        dq_c = torch.zeros((batch, seq_len, 4, 128), dtype=dt, device=dev) if dq is None else dq.contiguous()
-        dk_c = torch.zeros((batch, seq_len, 4, 128), dtype=dt, device=dev) if dk is None else dk.contiguous()
-        dv_c = torch.zeros((batch, seq_len, 12, 128), dtype=dt, device=dev) if dv is None else dv.contiguous()
+        dq_c = torch.zeros((batch, seq_len, 4, 128), dtype=dt, device=dev) if dq is None else _ensure_aligned_contig(dq, 8)
+        dk_c = torch.zeros((batch, seq_len, 4, 128), dtype=dt, device=dev) if dk is None else _ensure_aligned_contig(dk, 8)
+        dv_c = torch.zeros((batch, seq_len, 12, 128), dtype=dt, device=dev) if dv is None else _ensure_aligned_contig(dv, 8)
 
         dx = torch.empty((batch, seq_len, dim), dtype=dt, device=dev)
         dw = torch.zeros_like(w_c)

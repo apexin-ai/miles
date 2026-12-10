@@ -261,6 +261,7 @@ __global__ void __launch_bounds__(512, 1) dq_kernel(DQArgs p) {
   __shared__ __align__(8) uint64_t mb_qk_done;
   __shared__ __align__(8) uint64_t mb_ds_ready;
   __shared__ __align__(8) uint64_t mb_dq_all_done;
+  __shared__ __align__(8) uint64_t mb_meta_ready[4];
 
   __shared__ uint32_t s_bits[4][NU];
   __shared__ int s_kstart[4][NU];
@@ -286,6 +287,8 @@ __global__ void __launch_bounds__(512, 1) dq_kernel(DQArgs p) {
     mbar_init(smem_u32(&mb_qk_done),     1);
     mbar_init(smem_u32(&mb_ds_ready),    256);
     mbar_init(smem_u32(&mb_dq_all_done), 1);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) mbar_init(smem_u32(&mb_meta_ready[i]), 16);
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   }
   if (warp == 0) {
@@ -402,6 +405,7 @@ __global__ void __launch_bounds__(512, 1) dq_kernel(DQArgs p) {
 
     #pragma unroll
     for (int j = 0; j < 32; ++j) dp_r[j] -= dl_val;
+    mbar_wait(smem_u32(&mb_meta_ready[0]), 0u);
     uint32_t allow = build_mask32(s_bits[0], s_kstart[0], blk_base, slot_bit, lim_key_p1);
 
     for (int iter = 0; iter < n_iters; ++iter) {
@@ -420,7 +424,9 @@ __global__ void __launch_bounds__(512, 1) dq_kernel(DQArgs p) {
         const float p1 = (allow & (1u << (j+1))) ? fast_exp2(fmaf(qk_r[j+1], qk_scale, neg_lse)) : 0.0f;
         ds_p[p_idx] = pack_bf16x2(p0 * dp_r[j+0], p1 * dp_r[j+1]);
       }
+      asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
       asm volatile("bar.sync 1, 256;" ::: "memory");
+      asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
       tmem_st_32x32b_x16(tmem_ds_st, ds_p);
       asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
       asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
@@ -436,6 +442,7 @@ __global__ void __launch_bounds__(512, 1) dq_kernel(DQArgs p) {
         mbar_arrive(smem_u32(&mb_dp_read));
         #pragma unroll
         for (int j = 0; j < 32; ++j) dp_r[j] -= dl_val;
+        mbar_wait(smem_u32(&mb_meta_ready[next_ms]), (uint32_t)(((iter + 1) >> 2) & 1));
         allow = build_mask32(s_bits[next_ms], s_kstart[next_ms], blk_base, slot_bit, lim_key_p1);
       }
     }
@@ -494,9 +501,9 @@ __global__ void __launch_bounds__(512, 1) dq_kernel(DQArgs p) {
       if (lane < 4) {
         s_kstart[ms][b0 + lane] = ks_l;
         s_bits[ms][b0 + lane]   = ok_l ? (uint32_t)p.Q_BITS[ent] : 0u;
+        mbar_arrive(smem_u32(&mb_meta_ready[ms]));
       }
       __syncwarp();
-      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
       #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const int b = b0 + j;
@@ -558,6 +565,7 @@ __global__ void __launch_bounds__(512, 1) dq_kernel(DQArgs p) {
     if (elect_one()) {
       uint32_t pv_r_mask = 0u;
       uint32_t pk_r_mask = 0u;
+      uint32_t pk_f_mma  = 0u;
 
       mbar_wait(smem_u32(&mb_v_ready[0]), 0u); pv_r_mask ^= 1u;
       asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -592,6 +600,9 @@ __global__ void __launch_bounds__(512, 1) dq_kernel(DQArgs p) {
                        (iter == 0) ? 0u : 1u, smem_u32(&mb_k_free[st_k]));
 
         if (iter + 1 < n_iters) {
+          // P0-PTX-02: wait for DQ[iter] (128x256) to finish reading TMEM_DS before QK[iter+1] (128x64) writes aliased TMEM_QK
+          mbar_wait(smem_u32(&mb_k_free[st_k]), (pk_f_mma >> st_k) & 1u);
+          pk_f_mma ^= (1u << st_k);
           mbar_wait(smem_u32(&mb_k_ready[nst_k]), (pk_r_mask >> nst_k) & 1u);
           pk_r_mask ^= (1u << nst_k);
           asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -661,6 +672,14 @@ extern "C" int launch_dq(
     int HQ, int G, int T_q, int n_q_tiles, int kv_heads,
     cudaStream_t stream) {
   if (n_q_tiles <= 0 || kv_heads <= 0 || n_queries <= 0) return 0;
+  if (T_q <= 0 || T_q > 32 || (G != 6 && G != 12) || T_q * G > 128 || kv_heads > 65535) return -6;
+  if (((uintptr_t)Q & 15) != 0 || ((uintptr_t)K & 15) != 0 || ((uintptr_t)V & 15) != 0 ||
+      ((uintptr_t)DO & 15) != 0 || ((uintptr_t)DQ & 15) != 0) return -7;
+  if ((stride_qs & 7) != 0 || (stride_qh & 7) != 0 ||
+      (stride_ks & 7) != 0 || (stride_kh & 7) != 0 ||
+      (stride_vs & 7) != 0 || (stride_vh & 7) != 0 ||
+      (stride_dos & 7) != 0 || (stride_doh & 7) != 0 ||
+      (stride_dqs & 7) != 0 || (stride_dqh & 7) != 0) return -7;
   DQArgs p{};
   p.Q = Q; p.K = K; p.V = V; p.DO = DO;
   p.LSE = LSE; p.DELTA = DELTA; p.DQ = DQ;

@@ -175,6 +175,7 @@ int launch_qsa_mark_v2(
     int64_t stride_b, int32_t n_queries, int32_t n_q_tiles, int32_t n_k_tiles,
     int32_t q_words, int32_t k_words, int32_t K, int32_t QT, int32_t NUK, cudaStream_t stream) {
   if (n_queries <= 0) return 0;
+  if (n_q_tiles <= 0 || n_k_tiles <= 0 || q_words <= 0 || k_words <= 0 || QT <= 0 || NUK <= 0 || K < 0) return -1;
   size_t smem_q = (size_t)q_words * sizeof(uint32_t);
   size_t smem_k = (size_t)n_k_tiles * sizeof(uint32_t);
   static size_t s_max_q[32] = {0};
@@ -182,13 +183,14 @@ int launch_qsa_mark_v2(
   int dev = 0;
   cudaGetDevice(&dev);
   int slot = (dev >= 0 && dev < 32) ? dev : 0;
-  if (smem_q > 48 * 1024 && smem_q > s_max_q[slot]) {
+  // P0-PTX-05: threshold 40 KiB accounts for static SMEM (32 B s_warp_cnt) before hitting 48 KiB default cap
+  if (smem_q > 40 * 1024 && smem_q > s_max_q[slot]) {
     cudaError_t err = cudaFuncSetAttribute(
         qsa_mark_q_zero_atomic_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_q);
     if (err != cudaSuccess) return (int)err;
     s_max_q[slot] = smem_q;
   }
-  if (smem_k > 48 * 1024 && smem_k > s_max_k[slot]) {
+  if (smem_k > 40 * 1024 && smem_k > s_max_k[slot]) {
     cudaError_t err = cudaFuncSetAttribute(
         qsa_mark_k_zero_atomic_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_k);
     if (err != cudaSuccess) return (int)err;
@@ -198,6 +200,8 @@ int launch_qsa_mark_v2(
       (const int32_t*)blocks, (const int32_t*)tail, (const int8_t*)inside,
       (const int32_t*)row_first, (const int32_t*)row_whole,
       (int32_t*)qmap, (int8_t*)dense, stride_b, n_queries, q_words, K, QT);
+  cudaError_t k1_err = cudaGetLastError();
+  if (k1_err != cudaSuccess) return (int)k1_err;
   qsa_mark_k_zero_atomic_kernel<<<k_words, 256, smem_k, stream>>>(
       (const int32_t*)blocks, (const int32_t*)tail, (const int8_t*)inside,
       (const int32_t*)row_first, (const int32_t*)row_whole, (const int8_t*)dense,

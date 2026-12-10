@@ -678,6 +678,7 @@ __global__ void __launch_bounds__(320, 1) dkdv_splitq_kernel(
         if (iter >= STAGES) {
           mbar_wait(smem_u32(&mb_dv_done[st]), phase ^ 1u);
         }
+        __syncwarp();  // P0-PTX-01: prevent lane 1..9 WAR overwrite of s_y_tmp[1..9] before lane 0 Q TMA finishes
         if (lane < 10) {
           s_bits[st][lane]    = bts_l;
           s_lastkey[st][lane] = lkv_l;
@@ -933,9 +934,17 @@ __global__ void build_dkdv_split_tasks_kernel(
     int* __restrict__ split_part_start,
     int* __restrict__ split_part_count) {
   if (threadIdx.x != 0) return;
+  if (chunk_q <= 0 || max_tasks < n_tiles) {
+    d_counters[0] = 0;
+    d_counters[1] = 0;
+    d_counters[2] = 0;
+    return;
+  }
   int n_tasks = 0;
   int n_split = 0;
   int n_part  = 0;
+  // P0-PTX-04: reserve 1 guaranteed task slot per tile; only spend extra_budget on splits
+  int extra_budget = max_tasks - n_tiles;
 
   // Pass 1: hot tiles (len > chunk_q) emitted FIRST in exact K_ORDER order (Wave 0!)
   for (int i = 0; i < n_tiles; ++i) {
@@ -945,7 +954,7 @@ __global__ void build_dkdv_split_tasks_kernel(
     const int len = hi - lo;
     if (len > chunk_q) {
       const int s = (len + chunk_q - 1) / chunk_q;
-      if (n_part + s <= max_partials && n_split < max_split_tiles && n_tasks + s <= max_tasks) {
+      if (s > 1 && (s - 1) <= extra_budget && n_part + s <= max_partials && n_split < max_split_tiles) {
         split_tile[n_split] = t;
         split_part_start[n_split] = n_part;
         split_part_count[n_split] = s;
@@ -958,9 +967,10 @@ __global__ void build_dkdv_split_tasks_kernel(
           task_part[n_tasks] = n_part + c;
           ++n_tasks;
         }
+        extra_budget -= (s - 1);
         n_part += s;
         ++n_split;
-      } else if (n_tasks < max_tasks) {
+      } else {
         task_tile[n_tasks] = t;
         task_lo[n_tasks]   = lo;
         task_hi[n_tasks]   = hi;
@@ -975,7 +985,7 @@ __global__ void build_dkdv_split_tasks_kernel(
     const int t = K_ORDER[i];
     const int lo = K_OFFSETS[t];
     const int hi = K_OFFSETS[t + 1];
-    if (hi - lo <= chunk_q && n_tasks < max_tasks) {
+    if (hi - lo <= chunk_q) {
       task_tile[n_tasks] = t;
       task_lo[n_tasks]   = lo;
       task_hi[n_tasks]   = hi;
@@ -1091,6 +1101,7 @@ extern "C" int launch_dkdv_splitq(
     cudaStream_t stream) {
   if (n_tiles <= 0 || kv_heads <= 0 || n_queries <= 0 || n_keys <= 0) return 0;
   if (G != 6 && G != 12) return -5;
+  if (chunk_q <= 0 || max_tasks < n_tiles) return -7;
 
   build_dkdv_split_tasks_kernel<<<1, 1, 0, stream>>>(
       K_OFFSETS, K_ORDER, n_tiles, chunk_q, max_partials, max_tasks, max_split_tiles,

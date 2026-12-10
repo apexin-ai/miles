@@ -278,16 +278,17 @@ __global__ void __launch_bounds__(320) hc_norm_bwd_c2560_kernel(
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
       float dn = (dm[k] * inv_n) * fast_sigmoid(zf[k]) + pf[k];
-      acc[k] += dn * (xf[k] * rstd);
+      float xh = xf[k] * rstd;
+      acc[k] += dn * xh;
       gg[k] = dn * w1[k];
-      dot_local += gg[k] * xf[k];
+      dot_local += gg[k] * xh;
     }
     float dot = block_reduce_sum_320(dot_local, s_warp);
-    float coeff = (rstd * rstd * rstd) * (dot * (1.0f / 2560.0f));
+    float coeff = dot * (1.0f / 2560.0f);
     float dxf[8];
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
-      dxf[k] = rstd * gg[k] - xf[k] * coeff;
+      dxf[k] = rstd * (gg[k] - (xf[k] * rstd) * coeff);
     }
     dx_ptr[tc * 320 + tid] = pack_bf16x8(dxf);
   }
@@ -361,22 +362,24 @@ __global__ void __launch_bounds__(320, 4) hc_norm_bwd_c2560_v2_kernel(
         const float2 d01 = __bfloat1622float2(dmp[0]);
         float dn0 = (d01.x * inv_n) * fast_sigmoid(z0.x) + p0.x;
         float dn1 = (d01.y * inv_n) * fast_sigmoid(z0.y) + p0.y;
-        s_dw[c][0 * 320 + tid] += dn0 * (x01.x * rstd);
-        s_dw[c][1 * 320 + tid] += dn1 * (x01.y * rstd);
+        float xh0 = x01.x * rstd, xh1 = x01.y * rstd;
+        s_dw[c][0 * 320 + tid] += dn0 * xh0;
+        s_dw[c][1 * 320 + tid] += dn1 * xh1;
         gg[0] = dn0 * (1.0f + w01.x);
         gg[1] = dn1 * (1.0f + w01.y);
-        dot_local += gg[0] * x01.x + gg[1] * x01.y;
+        dot_local += gg[0] * xh0 + gg[1] * xh1;
 
         const float2 x23 = __bfloat1622float2(xp[1]);
         const float2 w23 = __bfloat1622float2(wp[1]);
         const float2 d23 = __bfloat1622float2(dmp[1]);
         float dn2 = (d23.x * inv_n) * fast_sigmoid(z0.z) + p0.z;
         float dn3 = (d23.y * inv_n) * fast_sigmoid(z0.w) + p0.w;
-        s_dw[c][2 * 320 + tid] += dn2 * (x23.x * rstd);
-        s_dw[c][3 * 320 + tid] += dn3 * (x23.y * rstd);
+        float xh2 = x23.x * rstd, xh3 = x23.y * rstd;
+        s_dw[c][2 * 320 + tid] += dn2 * xh2;
+        s_dw[c][3 * 320 + tid] += dn3 * xh3;
         gg[2] = dn2 * (1.0f + w23.x);
         gg[3] = dn3 * (1.0f + w23.y);
-        dot_local += gg[2] * x23.x + gg[3] * x23.y;
+        dot_local += gg[2] * xh2 + gg[3] * xh3;
       }
       {
         const float4 z1 = __ldg(z2_ptr + tc * 640 + tid * 2 + 1);
@@ -386,39 +389,41 @@ __global__ void __launch_bounds__(320, 4) hc_norm_bwd_c2560_v2_kernel(
         const float2 d45 = __bfloat1622float2(dmp[2]);
         float dn4 = (d45.x * inv_n) * fast_sigmoid(z1.x) + p1.x;
         float dn5 = (d45.y * inv_n) * fast_sigmoid(z1.y) + p1.y;
-        s_dw[c][4 * 320 + tid] += dn4 * (x45.x * rstd);
-        s_dw[c][5 * 320 + tid] += dn5 * (x45.y * rstd);
+        float xh4 = x45.x * rstd, xh5 = x45.y * rstd;
+        s_dw[c][4 * 320 + tid] += dn4 * xh4;
+        s_dw[c][5 * 320 + tid] += dn5 * xh5;
         gg[4] = dn4 * (1.0f + w45.x);
         gg[5] = dn5 * (1.0f + w45.y);
-        dot_local += gg[4] * x45.x + gg[5] * x45.y;
+        dot_local += gg[4] * xh4 + gg[5] * xh5;
 
         const float2 x67 = __bfloat1622float2(xp[3]);
         const float2 w67 = __bfloat1622float2(wp[3]);
         const float2 d67 = __bfloat1622float2(dmp[3]);
         float dn6 = (d67.x * inv_n) * fast_sigmoid(z1.z) + p1.z;
         float dn7 = (d67.y * inv_n) * fast_sigmoid(z1.w) + p1.w;
-        s_dw[c][6 * 320 + tid] += dn6 * (x67.x * rstd);
-        s_dw[c][7 * 320 + tid] += dn7 * (x67.y * rstd);
+        float xh6 = x67.x * rstd, xh7 = x67.y * rstd;
+        s_dw[c][6 * 320 + tid] += dn6 * xh6;
+        s_dw[c][7 * 320 + tid] += dn7 * xh7;
         gg[6] = dn6 * (1.0f + w67.x);
         gg[7] = dn7 * (1.0f + w67.y);
-        dot_local += gg[6] * x67.x + gg[7] * x67.y;
+        dot_local += gg[6] * xh6 + gg[7] * xh7;
       }
 
       float dot = block_reduce_sum_320(dot_local, s_warp);
-      float coeff = (rstd * rstd * rstd) * (dot * (1.0f / 2560.0f));
+      float coeff = dot * (1.0f / 2560.0f);
       float dxf[8];
       const float2 x01 = __bfloat1622float2(xp[0]);
       const float2 x23 = __bfloat1622float2(xp[1]);
       const float2 x45 = __bfloat1622float2(xp[2]);
       const float2 x67 = __bfloat1622float2(xp[3]);
-      dxf[0] = rstd * gg[0] - x01.x * coeff;
-      dxf[1] = rstd * gg[1] - x01.y * coeff;
-      dxf[2] = rstd * gg[2] - x23.x * coeff;
-      dxf[3] = rstd * gg[3] - x23.y * coeff;
-      dxf[4] = rstd * gg[4] - x45.x * coeff;
-      dxf[5] = rstd * gg[5] - x45.y * coeff;
-      dxf[6] = rstd * gg[6] - x67.x * coeff;
-      dxf[7] = rstd * gg[7] - x67.y * coeff;
+      dxf[0] = rstd * (gg[0] - (x01.x * rstd) * coeff);
+      dxf[1] = rstd * (gg[1] - (x01.y * rstd) * coeff);
+      dxf[2] = rstd * (gg[2] - (x23.x * rstd) * coeff);
+      dxf[3] = rstd * (gg[3] - (x23.y * rstd) * coeff);
+      dxf[4] = rstd * (gg[4] - (x45.x * rstd) * coeff);
+      dxf[5] = rstd * (gg[5] - (x45.y * rstd) * coeff);
+      dxf[6] = rstd * (gg[6] - (x67.x * rstd) * coeff);
+      dxf[7] = rstd * (gg[7] - (x67.y * rstd) * coeff);
       if constexpr (HAS_RES_ADD) {
         const uint4 dr_v = __ldg(dout_res_ptr + tc * 320 + tid);
         const __nv_bfloat162* drp = reinterpret_cast<const __nv_bfloat162*>(&dr_v);
@@ -691,6 +696,7 @@ int launch_hc_norm_bwd_n4_c2560(
     const void* z2, const void* p, const void* x, const void* w, const float* rstd, const void* dm,
     void* dx, void* dw_part, int T, int block_t, cudaStream_t stream) {
   if (T <= 0) return 0;
+  if (block_t <= 0) return -2;
   int n_tb = (T + block_t - 1) / block_t;
   dim3 grid(n_tb, 4);
   hc_norm_bwd_c2560_kernel<4><<<grid, 320, 0, stream>>>(
@@ -703,6 +709,7 @@ int launch_hc_norm_bwd_n4_c2560_v2(
     const void* z2, const void* p, const void* x, const void* w, const float* rstd, const void* dm,
     void* dx, void* dw_part, int T, int block_t, cudaStream_t stream) {
   if (T <= 0) return 0;
+  if (block_t <= 0) return -2;
   int n_tb = (T + block_t - 1) / block_t;
   hc_norm_bwd_c2560_v2_kernel<4, false><<<n_tb, 320, 0, stream>>>(
       (const float4*)z2, (const float4*)p, (const uint4*)x, (const uint4*)w,
@@ -714,6 +721,7 @@ int launch_hc_norm_bwd_n4_c2560_v2_resadd(
     const void* z2, const void* p, const void* x, const void* w, const float* rstd, const void* dm,
     const void* dout_res, void* dx, void* dw_part, int T, int block_t, cudaStream_t stream) {
   if (T <= 0) return 0;
+  if (block_t <= 0) return -2;
   int n_tb = (T + block_t - 1) / block_t;
   if (dout_res != nullptr) {
     hc_norm_bwd_c2560_v2_kernel<4, true><<<n_tb, 320, 0, stream>>>(

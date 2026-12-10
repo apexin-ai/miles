@@ -25,9 +25,9 @@ __global__ void __launch_bounds__(256) moe_topk512_f32_kernel(
     int64_t* __restrict__ out_idx,    // [T, K]
     int T,
     int K) {
-  const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int64_t warp_id = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
-  if (warp_id >= T) return;
+  if (warp_id >= (int64_t)T) return;
 
   const float* row = logits + (size_t)warp_id * 512u;
   // Coalesced vectorized load: 4 x float4 per lane = 16 floats/lane across 32 lanes = 512 floats
@@ -97,7 +97,7 @@ extern "C" int launch_moe_topk512_f32(
   if (T <= 0 || K <= 0 || K > 16) return (T <= 0) ? 0 : -1;
   if (((uintptr_t)logits & 15) != 0) return -3;
   // 256 threads = 8 warps = 8 rows per CTA
-  int grid = (T + 7) / 8;
+  int grid = (int)(((int64_t)T + 7) / 8);
   moe_topk512_f32_kernel<16><<<grid, 256, 0, stream>>>(logits, out_vals, out_idx, T, K);
   return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
 }

@@ -667,6 +667,7 @@ __global__ void __launch_bounds__(320, 1) dkdv_kernel(
         if (iter >= STAGES) {
           mbar_wait(smem_u32(&mb_dv_done[st]), phase ^ 1u);
         }
+        __syncwarp();  // P0-PTX-01: prevent lane 1..9 WAR overwrite of s_y_tmp[1..9] before lane 0 Q TMA finishes
         if (lane < 10) {
           s_bits[st][lane]    = bts_l;
           s_lastkey[st][lane] = lkv_l;

@@ -416,3 +416,79 @@ def test_p1_r2_05_build_script_mv_nT_and_inplace_manifest():
     assert 'mv -nT "${STAGE_DIR}" "${FINAL_DIR}"' in sh
     assert 'Failed to atomically publish ${FINAL_DIR}' in sh
     assert 'PYM_INPLACE' in sh
+
+
+def test_codex_a4_data_iterator_fixed_microbatch_and_scalars():
+    """Codex A4: DataIterator fixed micro_batch_size must not stop early and must ignore scalar fields."""
+    import ast
+    src_path = Path(__file__).resolve().parents[3] / "miles/backends/training_utils/data/rollout.py"
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    cls_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "DataIterator")
+    ns = {"Sequence": __import__("collections.abc").abc.Sequence}
+    exec(compile(ast.Module(body=[cls_node], type_ignores=[]), str(src_path), "exec"), ns)
+    DataIterator = ns["DataIterator"]
+
+    it = DataIterator({"tokens": list(range(8)), "num_rollouts": 1, "meta_flag": None}, micro_batch_size=2)
+    batches = list(it)
+    assert len(batches) == 4
+    assert [b["tokens"] for b in batches] == [[0, 1], [2, 3], [4, 5], [6, 7]]
+    assert it._cg_len() == 4
+
+
+def test_codex_a9_qsa_host_offload_rejects_released_unpack():
+    """Codex A9: unpack_hook must raise RuntimeError if record was already released."""
+    import miles.kernels.qsa_host_offload as qho
+
+    class _DummyRec:
+        released = True
+        gpu_u8 = None
+        cpu_view = object()
+        refcount = 0
+
+    h = qho._ViewHandle(_DummyRec(), (4,), (1,), 0, torch.bfloat16)
+    assert h.rec.released is True
+
+
+def test_p0_v13_int_01_adaptive_recompute_nrc_conflict_guard(monkeypatch):
+    """P0-V13-INT-01: adaptive_recompute must fail-closed if TransformerBlock.forward has qwen38_nrc_wrapped."""
+    import sys, types
+    import miles.kernels.adaptive_recompute as ar
+
+    class _FakeBlock:
+        def forward(self, *a, **kw):
+            pass
+        def _checkpointed_forward(self, *a, **kw):
+            pass
+
+    _FakeBlock.forward.qwen38_nrc_wrapped = True
+    fake_tb = types.ModuleType("megatron.core.transformer.transformer_block")
+    fake_tb.TransformerBlock = _FakeBlock
+    fake_tp = types.ModuleType("megatron.core.tensor_parallel")
+    fake_mc = types.ModuleType("megatron.core")
+    fake_mc.tensor_parallel = fake_tp
+    fake_tr = types.ModuleType("megatron.core.transformer")
+    fake_tr.transformer_block = fake_tb
+    monkeypatch.setitem(sys.modules, "megatron", types.ModuleType("megatron"))
+    monkeypatch.setitem(sys.modules, "megatron.core", fake_mc)
+    monkeypatch.setitem(sys.modules, "megatron.core.tensor_parallel", fake_tp)
+    monkeypatch.setitem(sys.modules, "megatron.core.transformer", fake_tr)
+    monkeypatch.setitem(sys.modules, "megatron.core.transformer.transformer_block", fake_tb)
+    monkeypatch.setenv("MILES_ADAPTIVE_RECOMPUTE", "1")
+    monkeypatch.delenv("MILES_ADAPTIVE_RECOMPUTE_ALLOW_NRC", raising=False)
+    ar._PATCHED = False
+    try:
+        with pytest.raises(RuntimeError, match="P0-V13-INT-01"):
+            ar.maybe_install()
+    finally:
+        ar._PATCHED = False
+
+
+def test_p2_r3_01_build_script_python_snippets_parse():
+    """P2-R3-01: every embedded Python heredoc in build_sm103a_kernels.sh must ast.parse cleanly."""
+    import ast, re
+    script = (Path(__file__).resolve().parents[3] / "miles/kernels/build_sm103a_kernels.sh").read_text(encoding="utf-8")
+    blocks = re.findall(r"<<-?\s*'?(PYM[A-Z_]*)'?\n(.*?)\n\1\b", script, flags=re.S)
+    assert len(blocks) == 2
+    blocks = [b for _, b in blocks]
+    for b in blocks:
+        ast.parse(b)

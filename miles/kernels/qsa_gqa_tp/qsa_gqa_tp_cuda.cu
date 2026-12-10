@@ -227,7 +227,12 @@ int launch_gqa_unpack_qkvg_bf16(
     int64_t T, int sub_tp, int sub_rank, int d_local, int q_my, int kv_dim, int has_gate,
     cudaStream_t stream) {
   if (T <= 0) return 0;
+  if (sub_tp <= 0 || sub_rank < 0 || sub_rank >= sub_tp || d_local <= 0 || q_my <= 0 || kv_dim <= 0) return -2;
+  if (has_gate && g_out == nullptr) return -2;
   if ((d_local & 7) != 0 || (q_my & 7) != 0 || (kv_dim & 7) != 0) return -2;
+  if (((uintptr_t)gathered & 15) != 0 || ((uintptr_t)q_out & 15) != 0 ||
+      (has_gate && ((uintptr_t)g_out & 15) != 0) ||
+      ((uintptr_t)k_out & 15) != 0 || ((uintptr_t)v_out & 15) != 0) return -3;
   int blocks = (T < 1184) ? (int)T : 1184;
   if (sub_tp == 2 && d_local == 3328 && q_my == 1536 && kv_dim == 256 && has_gate == 1) {
     gqa_unpack_qkvg_tp4g2_kernel<<<blocks, 448, 0, stream>>>(
@@ -245,7 +250,11 @@ int launch_gqa_pack_dqkvg_bf16(
     int64_t T, int sub_tp, int sub_rank, int d_local, int q_my, int kv_dim, int has_gate,
     cudaStream_t stream) {
   if (T <= 0) return 0;
+  if (sub_tp <= 0 || sub_rank < 0 || sub_rank >= sub_tp || d_local <= 0 || q_my <= 0 || kv_dim <= 0) return -2;
+  if (has_gate && dg == nullptr) return -2;
   if ((d_local & 7) != 0 || (q_my & 7) != 0 || (kv_dim & 7) != 0) return -2;
+  if (((uintptr_t)dq & 15) != 0 || (has_gate && ((uintptr_t)dg & 15) != 0) ||
+      ((uintptr_t)dk & 15) != 0 || ((uintptr_t)dv & 15) != 0 || ((uintptr_t)rs_buf & 15) != 0) return -3;
   int blocks = (T < 1184) ? (int)T : 1184;
   if (sub_tp == 2 && d_local == 3328 && q_my == 1536 && kv_dim == 256 && has_gate == 1) {
     gqa_pack_dqkvg_tp4g2_kernel<<<blocks, 416, 0, stream>>>(

@@ -198,13 +198,10 @@ for d, kernels in by_dir.items():
         "kernels": kernels,
     }
     m_tmp = d / f"MANIFEST.json.tmp.{os.getpid()}"
-    m_tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "
-", encoding="utf-8")
+    m_tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(m_tmp, d / "MANIFEST.json")
     s_tmp = d / f"SHA256SUMS.tmp.{os.getpid()}"
-    s_tmp.write_text("
-".join(sums_by_dir[d]) + "
-", encoding="utf-8")
+    s_tmp.write_text("\n".join(sums_by_dir[d]) + "\n", encoding="utf-8")
     os.replace(s_tmp, d / "SHA256SUMS")
 PYM_INPLACE
   echo "[BUILD] All 19 sm_103a CUDA kernels built in-place with per-directory MANIFEST.json!"

@@ -19,10 +19,10 @@ __device__ __forceinline__ int find_seq_idx_i32(const int32_t* __restrict__ cu, 
 
 template <bool IS_BWD>
 __global__ void __launch_bounds__(256) fused_rope_thd_d256_r64_u4_kernel(
-    const __nv_bfloat16* __restrict__ in_ptr,
+    const __nv_bfloat16* in_ptr,
     const float* __restrict__ freqs_ptr,
     const int32_t* __restrict__ cu_seqlens,
-    __nv_bfloat16* __restrict__ out_ptr,
+    __nv_bfloat16* out_ptr,
     int T,
     int H,
     int num_seqs,
@@ -40,10 +40,10 @@ __global__ void __launch_bounds__(256) fused_rope_thd_d256_r64_u4_kernel(
                       (((uintptr_t)in_ptr & 15) == 0) && (((uintptr_t)out_ptr & 15) == 0);
 
   int pos = t;
-  if (cu_seqlens != nullptr && num_seqs > 0) {
-    int first_start = __ldg(cu_seqlens);
-    int last_end = __ldg(cu_seqlens + num_seqs);
-    if (t < first_start || t >= last_end) {
+  if (cu_seqlens != nullptr) {
+    int first_start = (num_seqs > 0) ? __ldg(cu_seqlens) : 0;
+    int last_end = (num_seqs > 0) ? __ldg(cu_seqlens + num_seqs) : 0;
+    if (num_seqs <= 0 || t < first_start || t >= last_end) {
       if (out_ptr != in_ptr) {
         for (int h = 0; h < H; ++h) {
           const __nv_bfloat16* src_h = in_ptr + (int64_t)t * in_stride_t + (int64_t)h * in_stride_h;
@@ -95,8 +95,8 @@ __global__ void __launch_bounds__(256) fused_rope_thd_d256_r64_u4_kernel(
           dst_u4[lane] = __ldg(src_u4 + lane);
         }
       } else if (lane < 4) {
-        uint4 u0 = __ldg(src_u4 + lane);
-        uint4 u1 = __ldg(src_u4 + lane + 4);
+        uint4 u0 = src_u4[lane];
+        uint4 u1 = src_u4[lane + 4];
         const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&u0);
         const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&u1);
         uint4 o_u0, o_u1;

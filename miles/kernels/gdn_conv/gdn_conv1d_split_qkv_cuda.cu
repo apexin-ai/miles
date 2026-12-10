@@ -208,7 +208,8 @@ __global__ void __launch_bounds__(160, 4) gdn_conv1d_merge_qkv_bwd_tp4_kernel(
       float p1 = fmaf(wc.x, v3.y, fmaf(wc.y, v2.y, fmaf(wd.x, v1.y, wd.y * v0.y)));
       dpre_u.x = dy.x * silu_bwd(p0);
       dpre_u.y = dy.y * silu_bwd(p1);
-      if (acc) {
+      const bool valid_seq = (cu_seqlens == nullptr || num_seqs <= 0 || seq_idx < num_seqs);
+      if (acc && valid_seq) {
         dw0.x = fmaf(dpre_u.x, v3.x, dw0.x); dw0.y = fmaf(dpre_u.y, v3.y, dw0.y);
         dw1.x = fmaf(dpre_u.x, v2.x, dw1.x); dw1.y = fmaf(dpre_u.y, v2.y, dw1.y);
         dw2.x = fmaf(dpre_u.x, v1.x, dw2.x); dw2.y = fmaf(dpre_u.y, v1.y, dw2.y);
@@ -226,7 +227,8 @@ __global__ void __launch_bounds__(160, 4) gdn_conv1d_merge_qkv_bwd_tp4_kernel(
       float p3 = fmaf(wc.x, v3.y, fmaf(wc.y, v2.y, fmaf(wd.x, v1.y, wd.y * v0.y)));
       dpre_u.z = dy.x * silu_bwd(p2);
       dpre_u.w = dy.y * silu_bwd(p3);
-      if (acc) {
+      const bool valid_seq2 = (cu_seqlens == nullptr || num_seqs <= 0 || seq_idx < num_seqs);
+      if (acc && valid_seq2) {
         dw0.z = fmaf(dpre_u.z, v3.x, dw0.z); dw0.w = fmaf(dpre_u.w, v3.y, dw0.w);
         dw1.z = fmaf(dpre_u.z, v2.x, dw1.z); dw1.w = fmaf(dpre_u.w, v2.y, dw1.w);
         dw2.z = fmaf(dpre_u.z, v1.x, dw2.z); dw2.w = fmaf(dpre_u.w, v1.y, dw2.w);
@@ -240,25 +242,25 @@ __global__ void __launch_bounds__(160, 4) gdn_conv1d_merge_qkv_bwd_tp4_kernel(
 
     if (u >= t_start + 3) {
       const int64_t t = u - 3;
-      const float m1 = (s1 == s0) ? 1.0f : 0.0f;
-      const float m2 = (s2 == s0) ? 1.0f : 0.0f;
-      const float m3 = (s3 == s0) ? 1.0f : 0.0f;
+      const bool b1 = (s1 == s0);
+      const bool b2 = (s2 == s0);
+      const bool b3 = (s3 == s0);
       uint2 dx_out;
       __nv_bfloat162* ox = reinterpret_cast<__nv_bfloat162*>(&dx_out);
       {
         const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wr0);
         float2 wa = __bfloat1622float2(wp[0]), wb = __bfloat1622float2(wp[1]);
         float2 wc = __bfloat1622float2(wp[2]), wd = __bfloat1622float2(wp[3]);
-        float rx = fmaf(wb.y, dp0.x, fmaf(m1 * wb.x, dp1.x, fmaf(m2 * wa.y, dp2.x, m3 * wa.x * dp3.x)));
-        float ry = fmaf(wd.y, dp0.y, fmaf(m1 * wd.x, dp1.y, fmaf(m2 * wc.y, dp2.y, m3 * wc.x * dp3.y)));
+        float rx = fmaf(wb.y, dp0.x, fmaf(wb.x, b1 ? dp1.x : 0.0f, fmaf(wa.y, b2 ? dp2.x : 0.0f, wa.x * (b3 ? dp3.x : 0.0f))));
+        float ry = fmaf(wd.y, dp0.y, fmaf(wd.x, b1 ? dp1.y : 0.0f, fmaf(wc.y, b2 ? dp2.y : 0.0f, wc.x * (b3 ? dp3.y : 0.0f))));
         ox[0] = __floats2bfloat162_rn(rx, ry);
       }
       {
         const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wr1);
         float2 wa = __bfloat1622float2(wp[0]), wb = __bfloat1622float2(wp[1]);
         float2 wc = __bfloat1622float2(wp[2]), wd = __bfloat1622float2(wp[3]);
-        float rx = fmaf(wb.y, dp0.z, fmaf(m1 * wb.x, dp1.z, fmaf(m2 * wa.y, dp2.z, m3 * wa.x * dp3.z)));
-        float ry = fmaf(wd.y, dp0.w, fmaf(m1 * wd.x, dp1.w, fmaf(m2 * wc.y, dp2.w, m3 * wc.x * dp3.w)));
+        float rx = fmaf(wb.y, dp0.z, fmaf(wb.x, b1 ? dp1.z : 0.0f, fmaf(wa.y, b2 ? dp2.z : 0.0f, wa.x * (b3 ? dp3.z : 0.0f))));
+        float ry = fmaf(wd.y, dp0.w, fmaf(wd.x, b1 ? dp1.w : 0.0f, fmaf(wc.y, b2 ? dp2.w : 0.0f, wc.x * (b3 ? dp3.w : 0.0f))));
         ox[1] = __floats2bfloat162_rn(rx, ry);
       }
       dxp[t * 640] = dx_out;
@@ -273,8 +275,8 @@ __global__ void __launch_bounds__(160, 4) gdn_conv1d_merge_qkv_bwd_tp4_kernel(
       s0 = s1;   s1 = s2;   s2 = s3;   s3 = -1;
       if (u >= t_start + 3) {
         const int64_t t = u - 3;
-        const float m1 = (s1 == s0) ? 1.0f : 0.0f;
-        const float m2 = (s2 == s0) ? 1.0f : 0.0f;
+        const bool b1 = (s1 == s0);
+        const bool b2 = (s2 == s0);
         uint2 dx_out;
         __nv_bfloat162* ox = reinterpret_cast<__nv_bfloat162*>(&dx_out);
         const uint4 wr0 = s_w[0][tid], wr1 = s_w[1][tid];
@@ -283,16 +285,16 @@ __global__ void __launch_bounds__(160, 4) gdn_conv1d_merge_qkv_bwd_tp4_kernel(
           float2 wa = __bfloat1622float2(wp[0]), wb = __bfloat1622float2(wp[1]);
           float2 wc = __bfloat1622float2(wp[2]), wd = __bfloat1622float2(wp[3]);
           ox[0] = __floats2bfloat162_rn(
-              fmaf(wb.y, dp0.x, fmaf(m1 * wb.x, dp1.x, m2 * wa.y * dp2.x)),
-              fmaf(wd.y, dp0.y, fmaf(m1 * wd.x, dp1.y, m2 * wc.y * dp2.y)));
+              fmaf(wb.y, dp0.x, fmaf(wb.x, b1 ? dp1.x : 0.0f, wa.y * (b2 ? dp2.x : 0.0f))),
+              fmaf(wd.y, dp0.y, fmaf(wd.x, b1 ? dp1.y : 0.0f, wc.y * (b2 ? dp2.y : 0.0f))));
         }
         {
           const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wr1);
           float2 wa = __bfloat1622float2(wp[0]), wb = __bfloat1622float2(wp[1]);
           float2 wc = __bfloat1622float2(wp[2]), wd = __bfloat1622float2(wp[3]);
           ox[1] = __floats2bfloat162_rn(
-              fmaf(wb.y, dp0.z, fmaf(m1 * wb.x, dp1.z, m2 * wa.y * dp2.z)),
-              fmaf(wd.y, dp0.w, fmaf(m1 * wd.x, dp1.w, m2 * wc.y * dp2.w)));
+              fmaf(wb.y, dp0.z, fmaf(wb.x, b1 ? dp1.z : 0.0f, wa.y * (b2 ? dp2.z : 0.0f))),
+              fmaf(wd.y, dp0.w, fmaf(wd.x, b1 ? dp1.w : 0.0f, wc.y * (b2 ? dp2.w : 0.0f))));
         }
         dxp[t * 640] = dx_out;
       }
@@ -360,6 +362,8 @@ int launch_gdn_conv1d_split_qkv_fwd_tp4(
     int64_t T, int64_t row_stride_bf16, cudaStream_t stream) {
   if (T <= 0) return 0;
   if ((row_stride_bf16 & 7) != 0) return -2;
+  if (((uintptr_t)x & 15) != 0 || ((uintptr_t)w & 15) != 0 ||
+      ((uintptr_t)q & 15) != 0 || ((uintptr_t)k & 15) != 0 || ((uintptr_t)v & 15) != 0) return -3;
   const int64_t row_stride_u4 = row_stride_bf16 >> 3;
   const int64_t chunk_len = 64;
   int blocks = (int)((T + chunk_len - 1) / chunk_len);
@@ -381,7 +385,10 @@ int launch_gdn_conv1d_merge_qkv_bwd_tp4(
     void* dx, float* dw_part, void* dw_out,
     int64_t T, int64_t row_stride_bf16, int max_t_blocks, cudaStream_t stream) {
   if (T <= 0) return 0;
-  if ((row_stride_bf16 & 3) != 0) return -2;
+  if (max_t_blocks <= 0 || (row_stride_bf16 & 3) != 0) return -2;
+  if (((uintptr_t)x & 7) != 0 || ((uintptr_t)w & 15) != 0 ||
+      ((uintptr_t)dq & 7) != 0 || ((uintptr_t)dk & 7) != 0 || ((uintptr_t)dv & 7) != 0 ||
+      ((uintptr_t)dx & 7) != 0) return -3;
   const int64_t row_stride_u2 = row_stride_bf16 >> 2;
   int64_t chunk_len = (T + max_t_blocks - 1) / max_t_blocks;
   if (chunk_len < 32) chunk_len = 32;
