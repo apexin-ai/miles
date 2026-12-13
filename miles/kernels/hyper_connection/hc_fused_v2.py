@@ -175,49 +175,6 @@ def _fused_gate_mean_v2_kernel(
 
 
 
-_HC_W_F32_CACHE: dict = {}
-_HC_W_CACHE_LOGGED = False
-
-
-def clear_hc_weight_f32_cache() -> None:
-    _HC_W_F32_CACHE.clear()
-
-
-def _get_hc_weights_f32(w_down: torch.Tensor, w_up: torch.Tensor, w_inject: torch.Tensor | None):
-    """Per-step cached FP32 weights (w_down_f32, w_up_f32, w_both_f32).
-    Zero-copy view w_down_f32 = w_both_f32[:R] when w_inject is present.
-    Keyed on (data_ptr, _version) AND cleared explicitly on optimizer.step().
-    """
-    global _HC_W_CACHE_LOGGED
-    if __import__("os").environ.get("MILES_HC_WEIGHT_F32_CACHE", "0") != "1":
-        return None
-    if not _HC_W_CACHE_LOGGED:
-        _HC_W_CACHE_LOGGED = True
-        print(f"[HC-WEIGHT-F32-CACHE] Enabled per-step FP32 weight cache (pid={__import__('os').getpid()})", flush=True)
-    key = (
-        id(w_down), w_down.data_ptr(), w_down._version,
-        id(w_up), w_up.data_ptr(), w_up._version,
-        (id(w_inject), w_inject.data_ptr(), w_inject._version) if w_inject is not None else None,
-    )
-    entry = _HC_W_F32_CACHE.get(key)
-    if entry is not None:
-        return entry
-    # Evict stale versions for the same w_down id if any
-    stale = [k for k in _HC_W_F32_CACHE if k[0] == id(w_down)]
-    for k in stale:
-        del _HC_W_F32_CACHE[k]
-    w_up_f32 = w_up.float()
-    if w_inject is not None:
-        w_both_f32 = torch.cat([w_down, w_inject], dim=0).float()
-        w_down_f32 = w_both_f32[: w_down.shape[0]]
-    else:
-        w_down_f32 = w_down.float()
-        w_both_f32 = None
-    entry = (w_down_f32, w_up_f32, w_both_f32)
-    _HC_W_F32_CACHE[key] = entry
-    return entry
-
-
 class _HCMixInjectFusedV2(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x2d, weight, w_down, w_up, w_inject, n, eps, precision="fp32", res_slot=None, save_z2=False):
@@ -251,15 +208,14 @@ class _HCMixInjectFusedV2(torch.autograd.Function):
 
         save_z2 = bool(save_z2) and (not bf16) and (0 < T <= 65536)
 
-        w_cached = None if bf16 else _get_hc_weights_f32(w_down, w_up, w_inject if has_inject else None)
         with _tf32_scope(precision):
-            a = torch.nn.functional.linear(mm_in, w_cached[0]) if w_cached is not None else _linear(mm_in, w_down, precision)
+            a = _linear(mm_in, w_down, precision)
             if not save_z2:
                 del mm_in
             s1 = torch.empty(a.shape, dtype=mm_dtype, device=dev)
             if a.numel() > 0:
                 _fused_silu_kernel[_small_grid(a.numel())](a, s1, a.numel(), N=n, BLOCK=_FUSED_SMALL_BLOCK)
-            z2 = torch.nn.functional.linear(s1, w_cached[1]) if w_cached is not None else _linear(s1, w_up, precision)
+            z2 = _linear(s1, w_up, precision)
 
         mixed = torch.empty(T, C, dtype=x2d.dtype, device=dev)
         if T > 0:
@@ -302,10 +258,9 @@ class _HCMixInjectFusedV2(torch.autograd.Function):
         from miles.kernels.hyper_connection import hc_fused_cuda as _hc_cu
         use_cu = _hc_cu.can_use_n4_c2560(x2d, n, C, bf16) and weight.dtype == torch.bfloat16 and dmixed.dtype == torch.bfloat16
 
-        w_cached = None if bf16 else _get_hc_weights_f32(w_down, w_up, w_inject if has_inject else None)
         with _tf32_scope(precision):
             if saved_z2:
-                w_up_f32 = w_cached[1] if w_cached is not None else w_up.float()
+                w_up_f32 = w_up.float()
                 if T > 0 and use_cu:
                     dz2 = torch.empty(T, W, dtype=mm_dtype, device=dev)
                     _hc_cu.mix_bwd_only(z2, mm_in, dmixed, dz2, T)
@@ -322,7 +277,7 @@ class _HCMixInjectFusedV2(torch.autograd.Function):
                 if bf16:
                     z2 = _linear(s1, w_up, precision)
                 else:
-                    w_up_f32 = w_cached[1] if w_cached is not None else w_up.float()
+                    w_up_f32 = w_up.float()
                     z2 = torch.nn.functional.linear(s1, w_up_f32)
 
                 # 2. Single-pass norm recompute + mix_bwd (amortizes w_c, zero winj read!)
@@ -360,16 +315,12 @@ class _HCMixInjectFusedV2(torch.autograd.Function):
                 dw_down = dw_both[:R]
                 dw_inject = dw_both[R:].to(w_inject.dtype)
                 # Merge p = dz1 @ w_down + du @ w_inject into 1 GEMM (removes winj/du from norm_bwd!)
-                if w_cached is not None and w_cached[2] is not None:
-                    p = dz1_du @ w_cached[2]
-                    del dz1_du, dw_both, du, du_mm
-                else:
-                    w_both = torch.cat([w_down, w_inject], dim=0)
-                    p = _mm(dz1_du, w_both, precision)
-                    del dz1_du, dw_both, w_both, du, du_mm
+                w_both = torch.cat([w_down, w_inject], dim=0)
+                p = _mm(dz1_du, w_both, precision)
+                del dz1_du, dw_both, w_both, du, du_mm
             else:
                 dw_down = _mm(dz1.t(), mm_in, precision)
-                p = (dz1 @ w_cached[0]) if w_cached is not None else _mm(dz1, w_down, precision)
+                p = _mm(dz1, w_down, precision)
                 dw_inject = None
             del dz1
         del mm_in

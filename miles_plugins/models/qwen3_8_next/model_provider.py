@@ -110,8 +110,6 @@ def _install_qwen38_perf_hooks(model) -> None:
     maybe_install_qsa_gqa_tp(num_query_groups=nqg)
     from miles.kernels.moe_router.shared_expert_gate_cuda import maybe_install as maybe_install_shared_gate
     maybe_install_shared_gate()
-    from miles.kernels.gdn_norm.gdn_rms_norm_gated_cuda import maybe_install as maybe_install_gdn_norm
-    maybe_install_gdn_norm()
     from miles.kernels.rope.fused_rope_thd_cuda import maybe_install as maybe_install_rope_thd
     maybe_install_rope_thd()
     from miles.kernels.adaptive_recompute import maybe_install as maybe_install_adaptive_recompute

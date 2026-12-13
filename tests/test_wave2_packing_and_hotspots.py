@@ -195,7 +195,7 @@ def test_moe_chunk_sort_wrapper_and_sm103a_artifact():
     assert hasattr(moe_chunk_sort, "_cuda_sort_chunks_by_map")
     assert hasattr(moe_chunk_sort, "maybe_install")
     sha16 = loader.cu_tree_sha16()
-    assert sha16 == "c3fd02e989421d85"
+    assert sha16 == "fb86d6172f5bcec2"
 
     # Check either /work or /root/shared_data/zhoujunwei mount for prebuilt sm_103a artifact matching current tree SHA
     candidates = [
@@ -213,14 +213,13 @@ def test_moe_chunk_sort_wrapper_and_sm103a_artifact():
         assert (artifact_dir / "lib_hc_fused_cuda.so").is_file()
 
 
-def test_hc_weight_f32_cache_defaults_off():
-    """P0-W2-05: MILES_HC_WEIGHT_F32_CACHE must default OFF ('0') to prevent stale cached weights."""
+def test_hc_weight_f32_cache_purged():
+    """P1-10 cleanup: MILES_HC_WEIGHT_F32_CACHE and its dead cache helpers must be completely removed."""
     from miles.kernels.hyper_connection import hc_fused_v2
 
-    env_no_cache = {k: v for k, v in os.environ.items() if k != "MILES_HC_WEIGHT_F32_CACHE"}
-    with mock.patch.dict(os.environ, env_no_cache, clear=True):
-        w = torch.randn(4, 4, dtype=torch.bfloat16)
-        assert hc_fused_v2._get_hc_weights_f32(w, w, None) is None
+    assert not hasattr(hc_fused_v2, "_HC_W_F32_CACHE")
+    assert not hasattr(hc_fused_v2, "clear_hc_weight_f32_cache")
+    assert not hasattr(hc_fused_v2, "_get_hc_weights_f32")
 
 
 def test_moe_chunk_sort_rejects_bad_shapes_and_devices():

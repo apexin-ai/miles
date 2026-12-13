@@ -230,123 +230,8 @@ def setup_model_and_optimizer(
             provider_func = wrap_model_provider_with_lora(provider_func, args)
             if args.offload_train:
                 patch_param_grad_buffer_for_colocate_mode_lora()
-        import os as _os
-
-        if _os.environ.get('Q38_CG_STATIC') == '1' and str(
-            getattr(args.backend, 'cuda_graph_impl', 'none')
-        ) == 'local':
-            from megatron.core.transformer.enums import CudaGraphModule as _CGM
-
-            if _CGM.moe in (getattr(args.backend, 'cuda_graph_modules', None) or []):
-                from megatron.core.transformer.transformer_layer import (
-                    HyperConnectionTransformerLayer as _HC,
-                    MoETransformerLayer as _MoE,
-                )
-
-                _HC.create_mcore_cudagraph_manager = _MoE.create_mcore_cudagraph_manager
-
-                from megatron.core.transformer.transformer_layer import (
-                    TransformerLayer as _TL,
-                    MoETransformerLayer as _MoE2,
-                )
-
-                _orig_scope = _TL._get_submodules_under_cudagraphs
-                _diag_left = [2]
-
-                def _scope_with_moe_detection(self):
-                    if not getattr(self, 'is_moe_layer', False):
-                        _mlp = getattr(self, 'mlp', None)
-                        if _mlp is not None and any(
-                            'MoE' in type(_m).__name__ for _m in _mlp.modules()
-                        ):
-                            self.is_moe_layer = True
-                    _subs = _orig_scope(self)
-                    if _diag_left[0] > 0 and is_first_replica_megatron_main_rank():
-                        _diag_left[0] -= 1
-                        logger.warning(
-                            'graph scope: cls=%s is_moe_layer=%s mlp=%s submodules=%s'
-                            % (
-                                type(self).__name__,
-                                getattr(self, 'is_moe_layer', None),
-                                type(getattr(self, 'mlp', None)).__name__,
-                                [type(s).__name__ for s in _subs],
-                            )
-                        )
-                    return _subs
-
-                _TL._get_submodules_under_cudagraphs = _scope_with_moe_detection
-                _MoE2._get_submodules_under_cudagraphs = _scope_with_moe_detection
-                import megatron.core.transformer.cuda_graphs as _cgmod
-
-                _orig_check = _cgmod._check_supported_type
-
-                _seen_tuple_types = set()
-
-                def _check_supported_type_lenient(meta):
-                    try:
-                        return _orig_check(meta)
-                    except AssertionError:
-                        val = getattr(meta, 'value', None)
-                        if isinstance(val, tuple):
-                            kinds = tuple(type(v).__name__ for v in val)
-                            if kinds not in _seen_tuple_types:
-                                _seen_tuple_types.add(kinds)
-                                if is_first_replica_megatron_main_rank():
-                                    logger.warning(f'graph input tuple allowed: {kinds}')
-                            return
-                        raise
-
-                _cgmod._check_supported_type = _check_supported_type_lenient
-                if is_first_replica_megatron_main_rank():
-                    logger.warning(
-                        'mHC layer now installs the MoE cuda graph manager '
-                        '(tuple inputs of tensors allowed)'
-                    )
-
         with args.backend.mutable():
             model = get_model(provider_func, ModelType.encoder_or_decoder)
-
-        if _os.environ.get('Q38_CG_STATIC') == '1' and str(
-            getattr(args.backend, 'cuda_graph_impl', 'none')
-        ) == 'local':
-            from megatron.core.transformer.enums import CudaGraphModule as _CGM2
-
-            if _CGM2.moe in (getattr(args.backend, 'cuda_graph_modules', None) or []):
-                _fixed = 0
-                for _chunk in model:
-                    for _layer in getattr(getattr(_chunk, 'decoder', None), 'layers', []):
-                        if getattr(_layer, 'is_moe_layer', False):
-                            continue
-                        _mlp = getattr(_layer, 'mlp', None)
-                        if _mlp is not None and 'MoE' in type(_mlp).__name__ or (
-                            _mlp is not None and 'moe' in type(_mlp).__name__.lower()
-                        ):
-                            _layer.is_moe_layer = True
-                            _fixed += 1
-                if _fixed and is_first_replica_megatron_main_rank():
-                    logger.warning(f'marked {_fixed} layer(s) as MoE for graph scoping')
-                if is_first_replica_megatron_main_rank():
-                    _chunk0 = model[0]
-                    _layers0 = getattr(getattr(_chunk0, 'decoder', None), 'layers', [])
-                    for _idx, _l in enumerate(_layers0[:2]):
-                        logger.warning(
-                            'graph scope diag layer %d: cls=%s is_moe_layer=%s mlp=%s '
-                            'has_mgr=%s scope_fn=%s'
-                            % (
-                                _idx,
-                                type(_l).__name__,
-                                getattr(_l, 'is_moe_layer', None),
-                                type(getattr(_l, 'mlp', None)).__name__,
-                                hasattr(_l, 'cudagraph_manager'),
-                                hasattr(_l, '_get_submodules_under_cudagraphs'),
-                            )
-                        )
-        import os as _os
-
-        if _os.environ.get('Q38_COMPILE') == '1':
-            from miles.utils.q38_compile import install as _q38_compile_install
-
-            _q38_compile_install(model)
     for model_chunk in model:
         model_chunk.lora_attached = lora_attached
 
@@ -858,11 +743,6 @@ def run_forward_backward_pass(
                 # buffers make the pack length constant, so read it once and reuse it.
                 if cu_seqlens_cpu is not None:
                     return int(cu_seqlens_cpu[-1])
-                from miles.backends.training_utils.data import rollout as _rollout_mod
-
-                published = getattr(_rollout_mod, '_CG_PACK_TOTAL', None)
-                if published is not None:
-                    return published
                 key = (cu_seqlens.data_ptr(), chunk_size)
                 cached = _cg_total_cache.get(key)
                 if cached is None:
@@ -1267,8 +1147,6 @@ def train_one_step(
     if not disable_optimizer and valid_step:
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
         assert update_successful
-        from miles.kernels.hyper_connection.hc_fused_v2 import clear_hc_weight_f32_cache
-        clear_hc_weight_f32_cache()
         ModelCompanionWeightVersionUtils.bump_weight_version(model)
         opt_param_scheduler.step(increment=num_rollouts)
     f8_guard.end_step(grad_norm if valid_step else None)  # F8 guards: (b) compare, (c) grad-norm alert

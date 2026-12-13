@@ -66,7 +66,6 @@ build attention/qsa/cuda/qsa_mark_v2.cu           attention/qsa/cuda/lib_qsa_mar
 build hyper_connection/hc_fused_cuda.cu           hyper_connection/lib_hc_fused_cuda.so
 build gdn_conv/gdn_conv1d_split_qkv_cuda.cu       gdn_conv/lib_gdn_conv1d_split_qkv.so
 build gdn_layout/gdn_layout_cuda.cu               gdn_layout/lib_gdn_layout_cuda.so
-build gdn_norm/gdn_rms_norm_gated_cuda.cu         gdn_norm/lib_gdn_rms_norm_gated.so
 build rope/fused_rope_thd_cuda.cu                 rope/lib_fused_rope_thd_cuda.so
 build qsa_gqa_tp/qsa_gqa_tp_cuda.cu               qsa_gqa_tp/lib_qsa_gqa_tp_cuda.so
 build moe_router/moe_topk512_fp32.cu              moe_router/lib_moe_topk512.so
@@ -204,5 +203,5 @@ for d, kernels in by_dir.items():
     s_tmp.write_text("\n".join(sums_by_dir[d]) + "\n", encoding="utf-8")
     os.replace(s_tmp, d / "SHA256SUMS")
 PYM_INPLACE
-  echo "[BUILD] All 19 sm_103a CUDA kernels built in-place with per-directory MANIFEST.json!"
+  echo "[BUILD] All 18 sm_103a CUDA kernels built in-place with per-directory MANIFEST.json!"
 fi

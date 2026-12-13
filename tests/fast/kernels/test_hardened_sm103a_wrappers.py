@@ -322,7 +322,6 @@ def test_p1_07_09_misc_wrappers_and_bias_preservation():
 def test_p1_10_high_risk_opt_ins_default_off():
     root = Path(_arch.__file__).resolve().parents[2]
     checks = [
-        ("miles/kernels/gdn_norm/gdn_rms_norm_gated_cuda.py", 'os.environ.get("MILES_GDN_NORM_CUDA", "0")'),
         ("miles/kernels/moe_router/moe_chunk_sort.py", 'os.environ.get("MILES_MOE_PINNED_DTOH", "0")'),
         ("miles/kernels/adaptive_recompute.py", 'os.environ.get("MILES_QSA_HOST_OFFLOAD", "0")'),
         ("miles_plugins/models/qwen3_8_next/ops/attention.py", 'os.environ.get("MILES_QSA_INDEXER_RECOMPUTE_CACHE", "0")'),
@@ -331,6 +330,23 @@ def test_p1_10_high_risk_opt_ins_default_off():
     ]
     for rel, needle in checks:
         assert needle in (root / rel).read_text(encoding="utf-8"), f"Missing default-OFF {needle} in {rel}"
+    # Dead P1-10 modules/switches must be completely purged from the tree
+    assert not (root / "miles/utils/q38_compile.py").exists()
+    assert not (root / "miles/kernels/gdn_norm/gdn_rms_norm_gated_cuda.py").exists()
+    assert not (root / "miles/kernels/gdn_norm/gdn_rms_norm_gated_cuda.cu").exists()
+    assert "lib_gdn_rms_norm_gated.so" not in _arch.KERNEL_CU_SOURCES
+    for rel in (
+        "miles/backends/megatron_utils/model.py",
+        "miles/backends/megatron_utils/hdo_group_step.py",
+        "miles/backends/training_utils/data/rollout.py",
+        "miles/kernels/adaptive_recompute.py",
+        "miles/kernels/hyper_connection/hc_fused_v2.py",
+        "miles_plugins/models/qwen3_8_next/model_provider.py",
+        "miles_plugins/models/qwen3_8_next/vision_inputs.py",
+    ):
+        src = (root / rel).read_text(encoding="utf-8")
+        for forbidden in ("Q38_CG_STATIC", "Q38_COMPILE", "MILES_GDN_NORM_CUDA", "MILES_HC_WEIGHT_F32_CACHE"):
+            assert forbidden not in src, f"Dead switch {forbidden} still present in {rel}"
 
 
 def test_p0_r2_01_p1_r2_03_model_unwrap_import_and_chunked_lm_head_guards():

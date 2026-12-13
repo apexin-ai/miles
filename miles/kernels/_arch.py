@@ -49,7 +49,6 @@ KERNEL_CU_SOURCES: Dict[str, str] = {
     "lib_hc_fused_cuda.so": "hyper_connection/hc_fused_cuda.cu",
     "lib_gdn_conv1d_split_qkv.so": "gdn_conv/gdn_conv1d_split_qkv_cuda.cu",
     "lib_gdn_layout_cuda.so": "gdn_layout/gdn_layout_cuda.cu",
-    "lib_gdn_rms_norm_gated.so": "gdn_norm/gdn_rms_norm_gated_cuda.cu",
     "lib_fused_rope_thd_cuda.so": "rope/fused_rope_thd_cuda.cu",
     "lib_qsa_gqa_tp_cuda.so": "qsa_gqa_tp/qsa_gqa_tp_cuda.cu",
     "lib_moe_topk512.so": "moe_router/moe_topk512_fp32.cu",
@@ -76,7 +75,7 @@ def sha256_file(path: Path) -> str:
 
 
 def compute_cu_tree_sha256(kernels_root: Optional[Path] = None) -> str:
-    """Deterministic SHA256 over all 19 .cu sources and build_sm103a_kernels.sh."""
+    """Deterministic SHA256 over all 18 .cu sources and build_sm103a_kernels.sh."""
     global _CU_TREE_SHA256
     if kernels_root is None and _CU_TREE_SHA256 is not None:
         return _CU_TREE_SHA256

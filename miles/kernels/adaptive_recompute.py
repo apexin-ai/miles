@@ -120,7 +120,7 @@ def _extract_local_mb_tokens(data_iterator, num_microbatches: int, model, args):
     """Pure local extraction of padded per-microbatch token counts (never calls collectives)."""
     try:
         m_count = int(num_microbatches)
-        if m_count <= 0 or os.environ.get("Q38_CG_STATIC") == "1":
+        if m_count <= 0:
             return None, 1
         qkv_format = getattr(args, "qkv_format", "thd") if args is not None else "thd"
         if qkv_format != "thd":
