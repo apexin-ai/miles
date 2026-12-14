@@ -61,12 +61,12 @@ __device__ __forceinline__ float block_reduce_sum_320(float val, float* s_warp) 
 // -----------------------------------------------------------------------------
 // 1. hc_norm_inject_fwd_kernel (N=4, C=2560, bf16 x/w/winj -> fp32 mm_in, rstd, h_post)
 // -----------------------------------------------------------------------------
-template <int N, bool HAS_INJECT>
+template <int N, bool HAS_INJECT, bool OUT_BF16 = false>
 __global__ void __launch_bounds__(320) hc_norm_inject_fwd_c2560_kernel(
     const uint4* __restrict__ x_ptr,     // bf16 [T, N, 320]
     const uint4* __restrict__ w_ptr,     // bf16 [N, 320]
     const uint4* __restrict__ winj_ptr,  // bf16 [N, N, 320] (if HAS_INJECT)
-    float4* __restrict__ mm_ptr,         // fp32 [T, N, 640]
+    void* __restrict__ mm_raw,           // fp32 [T, N, 640] or bf16 [T, N, 320]
     float* __restrict__ rstd_ptr,        // fp32 [T, N]
     float* __restrict__ hpost_ptr,       // fp32 [T, N] (if HAS_INJECT)
     int T,
@@ -103,9 +103,19 @@ __global__ void __launch_bounds__(320) hc_norm_inject_fwd_c2560_kernel(
     #pragma unroll
     for (int k = 0; k < 8; ++k) nrm[k] = xf[k] * rstd * (1.0f + wf[k]);
 
-    float4* mm_dst = mm_ptr + ((int64_t)t * N + c) * 640 + tid * 2;
-    mm_dst[0] = make_float4(nrm[0], nrm[1], nrm[2], nrm[3]);
-    mm_dst[1] = make_float4(nrm[4], nrm[5], nrm[6], nrm[7]);
+    if constexpr (OUT_BF16) {
+      uint4* mm_dst = reinterpret_cast<uint4*>(mm_raw) + ((int64_t)t * N + c) * 320 + tid;
+      uint4 packed = pack_bf16x8(nrm);
+      *mm_dst = packed;
+      if constexpr (HAS_INJECT) {
+        // Match _HCMixInject bf16 contract: h_post uses rounded bf16 mm_in!
+        unpack_bf16x8(packed, nrm);
+      }
+    } else {
+      float4* mm_dst = reinterpret_cast<float4*>(mm_raw) + ((int64_t)t * N + c) * 640 + tid * 2;
+      mm_dst[0] = make_float4(nrm[0], nrm[1], nrm[2], nrm[3]);
+      mm_dst[1] = make_float4(nrm[4], nrm[5], nrm[6], nrm[7]);
+    }
 
     if constexpr (HAS_INJECT) {
       #pragma unroll
@@ -137,6 +147,57 @@ __global__ void __launch_bounds__(320) hc_norm_inject_fwd_c2560_kernel(
       #pragma unroll
       for (int w = 0; w < 10; ++w) tot += s_u[tid][w];
       hpost_ptr[(int64_t)t * N + tid] = 2.0f * fast_sigmoid(tot * (1.0f / (float)N));
+    }
+  }
+}
+
+// 1b. hc_norm_only_fwd_c2560_kernel: persistent per-(tb, c) norm-only, 0 w_inject reads!
+template <int N, bool OUT_BF16 = false>
+__global__ void __launch_bounds__(320, 4) hc_norm_only_fwd_c2560_kernel(
+    const uint4* __restrict__ x_ptr,     // bf16 [T, N, 320]
+    const uint4* __restrict__ w_ptr,     // bf16 [N, 320]
+    void* __restrict__ mm_raw,           // fp32 [T, N, 640] or bf16 [T, N, 320]
+    float* __restrict__ rstd_ptr,        // fp32 [T, N]
+    int T,
+    float eps,
+    int block_t) {
+  const int c = blockIdx.y;
+  const int tid = threadIdx.x;
+  __shared__ float s_warp[11];
+  const uint4 w_v = __ldg(w_ptr + c * 320 + tid);
+  const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&w_v);
+  const float2 w01 = __bfloat1622float2(wp[0]);
+  const float2 w23 = __bfloat1622float2(wp[1]);
+  const float2 w45 = __bfloat1622float2(wp[2]);
+  const float2 w67 = __bfloat1622float2(wp[3]);
+  const float w1_0 = 1.0f + w01.x, w1_1 = 1.0f + w01.y;
+  const float w1_2 = 1.0f + w23.x, w1_3 = 1.0f + w23.y;
+  const float w1_4 = 1.0f + w45.x, w1_5 = 1.0f + w45.y;
+  const float w1_6 = 1.0f + w67.x, w1_7 = 1.0f + w67.y;
+
+  const int t0 = blockIdx.x * block_t;
+  const int t1 = (t0 + block_t < T) ? (t0 + block_t) : T;
+  for (int t = t0; t < t1; ++t) {
+    const int64_t tc = (int64_t)t * N + c;
+    float xf[8];
+    unpack_bf16x8(__ldg(x_ptr + tc * 320 + tid), xf);
+    float sq = xf[0]*xf[0] + xf[1]*xf[1] + xf[2]*xf[2] + xf[3]*xf[3]
+             + xf[4]*xf[4] + xf[5]*xf[5] + xf[6]*xf[6] + xf[7]*xf[7];
+    float sum_sq = block_reduce_sum_320(sq, s_warp);
+    float rstd = rsqrtf(sum_sq * (1.0f / 2560.0f) + eps);
+    if (tid == 0) rstd_ptr[tc] = rstd;
+
+    float nrm[8];
+    nrm[0] = xf[0] * rstd * w1_0; nrm[1] = xf[1] * rstd * w1_1;
+    nrm[2] = xf[2] * rstd * w1_2; nrm[3] = xf[3] * rstd * w1_3;
+    nrm[4] = xf[4] * rstd * w1_4; nrm[5] = xf[5] * rstd * w1_5;
+    nrm[6] = xf[6] * rstd * w1_6; nrm[7] = xf[7] * rstd * w1_7;
+    if constexpr (OUT_BF16) {
+      reinterpret_cast<uint4*>(mm_raw)[tc * 320 + tid] = pack_bf16x8(nrm);
+    } else {
+      float4* mm_dst = reinterpret_cast<float4*>(mm_raw) + tc * 640 + tid * 2;
+      mm_dst[0] = make_float4(nrm[0], nrm[1], nrm[2], nrm[3]);
+      mm_dst[1] = make_float4(nrm[4], nrm[5], nrm[6], nrm[7]);
     }
   }
 }
@@ -180,52 +241,97 @@ __global__ void __launch_bounds__(320) hc_gate_mean_fwd_c2560_kernel(
 }
 
 // -----------------------------------------------------------------------------
-// 3. hc_norm_and_mix_bwd_kernel (N=4, C=2560, reads dmixed[t] ONCE!)
+// 3. hc_norm_and_mix_bwd_kernel (N=4, C=2560, zero-spill SMEM s_w, reads dmixed[t] ONCE!)
 // -----------------------------------------------------------------------------
-template <int N>
-__global__ void __launch_bounds__(320) hc_norm_and_mix_bwd_c2560_kernel(
+template <int N, bool OUT_BF16 = false>
+__global__ void __launch_bounds__(320, 4) hc_norm_and_mix_bwd_c2560_kernel(
     const float4* __restrict__ z2_ptr,   // fp32 [T, N, 640]
     const uint4* __restrict__ x_ptr,     // bf16 [T, N, 320]
     const uint4* __restrict__ w_ptr,     // bf16 [N, 320]
     const float* __restrict__ rstd_ptr,  // fp32 [T, N]
     const uint4* __restrict__ dm_ptr,    // bf16 [T, 320]
-    float4* __restrict__ mm_ptr,         // fp32 [T, N, 640]
-    float4* __restrict__ dz2_ptr,        // fp32 [T, N, 640]
-    int T) {
-  const int t = blockIdx.x;
-  if (t >= T) return;
+    void* __restrict__ mm_raw,           // fp32 [T, N, 640] or bf16 [T, N, 320]
+    void* __restrict__ dz2_raw,          // fp32 [T, N, 640] or bf16 [T, N, 320]
+    int T,
+    int block_t) {
+  __shared__ uint4 s_w[N][320];  // 20 KB static SMEM -> 4+ CTAs/SM, 0 spills!
   const int tid = threadIdx.x;
-
-  float dm[8];
-  unpack_bf16x8(__ldg(dm_ptr + (int64_t)t * 320 + tid), dm);
-  const float inv_n = 1.0f / (float)N;
-  #pragma unroll
-  for (int k = 0; k < 8; ++k) dm[k] *= inv_n;
-
   #pragma unroll
   for (int c = 0; c < N; ++c) {
-    const int64_t tc = (int64_t)t * N + c;
-    float rstd = __ldg(rstd_ptr + tc);
-    float xf[8], wf[8];
-    unpack_bf16x8(__ldg(x_ptr + tc * 320 + tid), xf);
-    unpack_bf16x8(__ldg(w_ptr + c * 320 + tid), wf);
-    float4 z0 = __ldg(z2_ptr + tc * 640 + tid * 2);
-    float4 z1 = __ldg(z2_ptr + tc * 640 + tid * 2 + 1);
-    float zf[8] = {z0.x, z0.y, z0.z, z0.w, z1.x, z1.y, z1.z, z1.w};
+    s_w[c][tid] = __ldg(w_ptr + c * 320 + tid);
+  }
+  const int t0 = blockIdx.x * block_t;
+  const int t1 = (t0 + block_t < T) ? (t0 + block_t) : T;
+  if (t0 >= T) return;
+  const float inv_n = 1.0f / (float)N;
 
-    float nrm[8], dz[8];
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-      nrm[k] = xf[k] * rstd * (1.0f + wf[k]);
-      float g = fast_sigmoid(zf[k]);
-      dz[k] = (dm[k] * nrm[k]) * g * (1.0f - g);
+  for (int t = t0; t < t1; ++t) {
+    const uint4 dm_v = __ldg(dm_ptr + (int64_t)t * 320 + tid);
+    const __nv_bfloat162* dmp = reinterpret_cast<const __nv_bfloat162*>(&dm_v);
+
+    #pragma unroll 1
+    for (int c = 0; c < N; ++c) {
+      const int64_t tc = (int64_t)t * N + c;
+      const float rstd = __ldg(rstd_ptr + tc);
+      const uint4 x_v = __ldg(x_ptr + tc * 320 + tid);
+      const uint4 w_v = s_w[c][tid];
+      const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&x_v);
+      const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&w_v);
+
+      float nrm[8], dz[8];
+      {
+        const float4 z0 = __ldg(z2_ptr + tc * 640 + tid * 2);
+        const float2 x01 = __bfloat1622float2(xp[0]);
+        const float2 w01 = __bfloat1622float2(wp[0]);
+        const float2 d01 = __bfloat1622float2(dmp[0]);
+        float g0 = fast_sigmoid(z0.x), g1 = fast_sigmoid(z0.y);
+        nrm[0] = x01.x * rstd * (1.0f + w01.x);
+        nrm[1] = x01.y * rstd * (1.0f + w01.y);
+        dz[0] = (d01.x * inv_n * nrm[0]) * g0 * (1.0f - g0);
+        dz[1] = (d01.y * inv_n * nrm[1]) * g1 * (1.0f - g1);
+
+        const float2 x23 = __bfloat1622float2(xp[1]);
+        const float2 w23 = __bfloat1622float2(wp[1]);
+        const float2 d23 = __bfloat1622float2(dmp[1]);
+        float g2 = fast_sigmoid(z0.z), g3 = fast_sigmoid(z0.w);
+        nrm[2] = x23.x * rstd * (1.0f + w23.x);
+        nrm[3] = x23.y * rstd * (1.0f + w23.y);
+        dz[2] = (d23.x * inv_n * nrm[2]) * g2 * (1.0f - g2);
+        dz[3] = (d23.y * inv_n * nrm[3]) * g3 * (1.0f - g3);
+      }
+      {
+        const float4 z1 = __ldg(z2_ptr + tc * 640 + tid * 2 + 1);
+        const float2 x45 = __bfloat1622float2(xp[2]);
+        const float2 w45 = __bfloat1622float2(wp[2]);
+        const float2 d45 = __bfloat1622float2(dmp[2]);
+        float g4 = fast_sigmoid(z1.x), g5 = fast_sigmoid(z1.y);
+        nrm[4] = x45.x * rstd * (1.0f + w45.x);
+        nrm[5] = x45.y * rstd * (1.0f + w45.y);
+        dz[4] = (d45.x * inv_n * nrm[4]) * g4 * (1.0f - g4);
+        dz[5] = (d45.y * inv_n * nrm[5]) * g5 * (1.0f - g5);
+
+        const float2 x67 = __bfloat1622float2(xp[3]);
+        const float2 w67 = __bfloat1622float2(wp[3]);
+        const float2 d67 = __bfloat1622float2(dmp[3]);
+        float g6 = fast_sigmoid(z1.z), g7 = fast_sigmoid(z1.w);
+        nrm[6] = x67.x * rstd * (1.0f + w67.x);
+        nrm[7] = x67.y * rstd * (1.0f + w67.y);
+        dz[6] = (d67.x * inv_n * nrm[6]) * g6 * (1.0f - g6);
+        dz[7] = (d67.y * inv_n * nrm[7]) * g7 * (1.0f - g7);
+      }
+
+      if constexpr (OUT_BF16) {
+        reinterpret_cast<uint4*>(mm_raw)[tc * 320 + tid] = pack_bf16x8(nrm);
+        reinterpret_cast<uint4*>(dz2_raw)[tc * 320 + tid] = pack_bf16x8(dz);
+      } else {
+        float4* mm_dst = reinterpret_cast<float4*>(mm_raw) + tc * 640 + tid * 2;
+        float4* dz_dst = reinterpret_cast<float4*>(dz2_raw) + tc * 640 + tid * 2;
+        mm_dst[0] = make_float4(nrm[0], nrm[1], nrm[2], nrm[3]);
+        mm_dst[1] = make_float4(nrm[4], nrm[5], nrm[6], nrm[7]);
+        dz_dst[0] = make_float4(dz[0], dz[1], dz[2], dz[3]);
+        dz_dst[1] = make_float4(dz[4], dz[5], dz[6], dz[7]);
+      }
     }
-    float4* mm_dst = mm_ptr + tc * 640 + tid * 2;
-    float4* dz_dst = dz2_ptr + tc * 640 + tid * 2;
-    mm_dst[0] = make_float4(nrm[0], nrm[1], nrm[2], nrm[3]);
-    mm_dst[1] = make_float4(nrm[4], nrm[5], nrm[6], nrm[7]);
-    dz_dst[0] = make_float4(dz[0], dz[1], dz[2], dz[3]);
-    dz_dst[1] = make_float4(dz[4], dz[5], dz[6], dz[7]);
   }
 }
 
@@ -594,12 +700,12 @@ __global__ void __launch_bounds__(320, 4) hc_gate_mean_fwd_c2560_v2_kernel(
 
 // 3b. hc_mix_bwd_only_c2560_kernel (P14A):
 // When 1-layer recompute saves (mm_in, s1, z2), compute dz2 directly from saved mm_in & z2 (no x/w/rstd read, no mm_in write!)
-template <int N>
+template <int N, bool MM_BF16 = false>
 __global__ void __launch_bounds__(320) hc_mix_bwd_only_c2560_kernel(
     const float4* __restrict__ z2_ptr,   // fp32 [T, N, 640]
-    const float4* __restrict__ mm_ptr,   // fp32 [T, N, 640]
+    const void* __restrict__ mm_raw,     // fp32 [T, N, 640] or bf16 [T, N, 320]
     const uint4* __restrict__ dm_ptr,    // bf16 [T, 320]
-    float4* __restrict__ dz2_ptr,        // fp32 [T, N, 640]
+    void* __restrict__ dz2_raw,          // fp32 [T, N, 640] or bf16 [T, N, 320]
     int T) {
   const int t = blockIdx.x;
   if (t >= T) return;
@@ -613,24 +719,33 @@ __global__ void __launch_bounds__(320) hc_mix_bwd_only_c2560_kernel(
 
   #pragma unroll
   for (int c = 0; c < N; ++c) {
-    const int64_t off = ((int64_t)t * N + c) * 640 + tid * 2;
+    const int64_t tc = (int64_t)t * N + c;
+    const int64_t off = tc * 640 + tid * 2;
     const float4 z0 = __ldg(z2_ptr + off);
-    const float4 m0 = __ldg(mm_ptr + off);
-    float g0 = fast_sigmoid(z0.x), g1 = fast_sigmoid(z0.y), g2 = fast_sigmoid(z0.z), g3 = fast_sigmoid(z0.w);
-    dz2_ptr[off] = make_float4(
-        (dm[0] * m0.x) * g0 * (1.0f - g0),
-        (dm[1] * m0.y) * g1 * (1.0f - g1),
-        (dm[2] * m0.z) * g2 * (1.0f - g2),
-        (dm[3] * m0.w) * g3 * (1.0f - g3));
-
     const float4 z1 = __ldg(z2_ptr + off + 1);
-    const float4 m1 = __ldg(mm_ptr + off + 1);
-    float g4 = fast_sigmoid(z1.x), g5 = fast_sigmoid(z1.y), g6 = fast_sigmoid(z1.z), g7 = fast_sigmoid(z1.w);
-    dz2_ptr[off + 1] = make_float4(
-        (dm[4] * m1.x) * g4 * (1.0f - g4),
-        (dm[5] * m1.y) * g5 * (1.0f - g5),
-        (dm[6] * m1.z) * g6 * (1.0f - g6),
-        (dm[7] * m1.w) * g7 * (1.0f - g7));
+    float zf[8] = {z0.x, z0.y, z0.z, z0.w, z1.x, z1.y, z1.z, z1.w};
+    float mf[8];
+    if constexpr (MM_BF16) {
+      unpack_bf16x8(__ldg(reinterpret_cast<const uint4*>(mm_raw) + tc * 320 + tid), mf);
+    } else {
+      const float4 m0 = __ldg(reinterpret_cast<const float4*>(mm_raw) + off);
+      const float4 m1 = __ldg(reinterpret_cast<const float4*>(mm_raw) + off + 1);
+      mf[0] = m0.x; mf[1] = m0.y; mf[2] = m0.z; mf[3] = m0.w;
+      mf[4] = m1.x; mf[5] = m1.y; mf[6] = m1.z; mf[7] = m1.w;
+    }
+    float dz[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      float g = fast_sigmoid(zf[k]);
+      dz[k] = (dm[k] * mf[k]) * g * (1.0f - g);
+    }
+    if constexpr (MM_BF16) {
+      reinterpret_cast<uint4*>(dz2_raw)[tc * 320 + tid] = pack_bf16x8(dz);
+    } else {
+      float4* dz_dst = reinterpret_cast<float4*>(dz2_raw) + off;
+      dz_dst[0] = make_float4(dz[0], dz[1], dz[2], dz[3]);
+      dz_dst[1] = make_float4(dz[4], dz[5], dz[6], dz[7]);
+    }
   }
 }
 
@@ -642,13 +757,36 @@ int launch_hc_norm_inject_fwd_n4_c2560(
     int T, float eps, int has_inject, cudaStream_t stream) {
   if (T <= 0) return 0;
   if (has_inject) {
-    hc_norm_inject_fwd_c2560_kernel<4, true><<<T, 320, 0, stream>>>(
+    hc_norm_inject_fwd_c2560_kernel<4, true, false><<<T, 320, 0, stream>>>(
         (const uint4*)x, (const uint4*)w, (const uint4*)winj,
-        (float4*)mm_in, rstd, h_post, T, eps);
+        mm_in, rstd, h_post, T, eps);
   } else {
-    hc_norm_inject_fwd_c2560_kernel<4, false><<<T, 320, 0, stream>>>(
+    int n_tb = (T < 148) ? T : 148;
+    int block_t = (T + n_tb - 1) / n_tb;
+    n_tb = (T + block_t - 1) / block_t;
+    dim3 grid(n_tb, 4);
+    hc_norm_only_fwd_c2560_kernel<4, false><<<grid, 320, 0, stream>>>(
+        (const uint4*)x, (const uint4*)w, mm_in, rstd, T, eps, block_t);
+  }
+  return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
+int launch_hc_norm_inject_fwd_n4_c2560_bf16(
+    const void* x, const void* w, const void* winj,
+    void* mm_in, float* rstd, float* h_post,
+    int T, float eps, int has_inject, cudaStream_t stream) {
+  if (T <= 0) return 0;
+  if (has_inject) {
+    hc_norm_inject_fwd_c2560_kernel<4, true, true><<<T, 320, 0, stream>>>(
         (const uint4*)x, (const uint4*)w, (const uint4*)winj,
-        (float4*)mm_in, rstd, h_post, T, eps);
+        mm_in, rstd, h_post, T, eps);
+  } else {
+    int n_tb = (T < 148) ? T : 148;
+    int block_t = (T + n_tb - 1) / n_tb;
+    n_tb = (T + block_t - 1) / block_t;
+    dim3 grid(n_tb, 4);
+    hc_norm_only_fwd_c2560_kernel<4, true><<<grid, 320, 0, stream>>>(
+        (const uint4*)x, (const uint4*)w, mm_in, rstd, T, eps, block_t);
   }
   return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
 }
@@ -678,17 +816,41 @@ int launch_hc_norm_and_mix_bwd_n4_c2560(
     const void* z2, const void* x, const void* w, const float* rstd, const void* dm,
     void* mm_in, void* dz2, int T, cudaStream_t stream) {
   if (T <= 0) return 0;
-  hc_norm_and_mix_bwd_c2560_kernel<4><<<T, 320, 0, stream>>>(
+  int n_tb = (T < 592) ? T : 592;
+  int block_t = (T + n_tb - 1) / n_tb;
+  n_tb = (T + block_t - 1) / block_t;
+  hc_norm_and_mix_bwd_c2560_kernel<4, false><<<n_tb, 320, 0, stream>>>(
       (const float4*)z2, (const uint4*)x, (const uint4*)w, rstd, (const uint4*)dm,
-      (float4*)mm_in, (float4*)dz2, T);
+      mm_in, dz2, T, block_t);
+  return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
+int launch_hc_norm_and_mix_bwd_n4_c2560_bf16(
+    const void* z2, const void* x, const void* w, const float* rstd, const void* dm,
+    void* mm_in, void* dz2, int T, cudaStream_t stream) {
+  if (T <= 0) return 0;
+  int n_tb = (T < 592) ? T : 592;
+  int block_t = (T + n_tb - 1) / n_tb;
+  n_tb = (T + block_t - 1) / block_t;
+  hc_norm_and_mix_bwd_c2560_kernel<4, true><<<n_tb, 320, 0, stream>>>(
+      (const float4*)z2, (const uint4*)x, (const uint4*)w, rstd, (const uint4*)dm,
+      mm_in, dz2, T, block_t);
   return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
 }
 
 int launch_hc_mix_bwd_only_n4_c2560(
     const void* z2, const void* mm_in, const void* dm, void* dz2, int T, cudaStream_t stream) {
   if (T <= 0) return 0;
-  hc_mix_bwd_only_c2560_kernel<4><<<T, 320, 0, stream>>>(
-      (const float4*)z2, (const float4*)mm_in, (const uint4*)dm, (float4*)dz2, T);
+  hc_mix_bwd_only_c2560_kernel<4, false><<<T, 320, 0, stream>>>(
+      (const float4*)z2, mm_in, (const uint4*)dm, dz2, T);
+  return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
+int launch_hc_mix_bwd_only_n4_c2560_bf16(
+    const void* z2, const void* mm_in, const void* dm, void* dz2, int T, cudaStream_t stream) {
+  if (T <= 0) return 0;
+  hc_mix_bwd_only_c2560_kernel<4, true><<<T, 320, 0, stream>>>(
+      (const float4*)z2, mm_in, (const uint4*)dm, dz2, T);
   return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
 }
 

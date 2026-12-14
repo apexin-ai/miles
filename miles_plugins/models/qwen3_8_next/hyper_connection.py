@@ -103,6 +103,9 @@ class Qwen38NextHyperConnection(MegatronModule):
             and __import__("os").environ.get("MILES_HC_FUSED_V2", "1") == "1"
         ):
             res_slot = {"res_id": id(hidden_states), "dout": None}
+        extra_kwargs = dict(self.hc_fused_kwargs)
+        if res_slot is not None:
+            extra_kwargs["residual_grad_slot"] = res_slot
         aggregated, h_post = hc_mix_inject(
             hidden_states,
             self.hc_norm_weight,
@@ -112,8 +115,7 @@ class Qwen38NextHyperConnection(MegatronModule):
             self.n,
             self.norm_eps,
             matmul_precision=self.matmul_precision,
-            residual_grad_slot=res_slot,
-            **self.hc_fused_kwargs,
+            **extra_kwargs,
         )
         if res_slot is not None:
             h_post._hc_res_slot = res_slot

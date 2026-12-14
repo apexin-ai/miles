@@ -713,8 +713,7 @@ def hc_mix_inject(
         from miles.kernels.hyper_connection.hc_fused_v2 import _HCMixInjectFusedV2
         save_z2 = False
         if (
-            matmul_precision != "bf16"
-            and 0 < x2d.shape[0] <= 65536
+            0 < x2d.shape[0] <= 65536
             and __import__("os").environ.get("MILES_HC_RECOMPUTE_SAVE_Z2", "0") == "1"
             and torch.is_grad_enabled()
         ):

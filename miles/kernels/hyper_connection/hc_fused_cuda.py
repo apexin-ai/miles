@@ -14,10 +14,13 @@ _LOCAL_SO = Path(__file__).resolve().parent / "lib_hc_fused_cuda.so"
 _LOCAL_CU = Path(__file__).resolve().parent / "hc_fused_cuda.cu"
 _REQ_SYMS = (
     "launch_hc_norm_inject_fwd_n4_c2560",
+    "launch_hc_norm_inject_fwd_n4_c2560_bf16",
     "launch_hc_gate_mean_fwd_n4_c2560",
     "launch_hc_gate_mean_fwd_n4_c2560_v2",
     "launch_hc_norm_and_mix_bwd_n4_c2560",
+    "launch_hc_norm_and_mix_bwd_n4_c2560_bf16",
     "launch_hc_mix_bwd_only_n4_c2560",
+    "launch_hc_mix_bwd_only_n4_c2560_bf16",
     "launch_hc_norm_bwd_n4_c2560",
     "launch_hc_norm_bwd_n4_c2560_v2",
     "launch_hc_norm_bwd_n4_c2560_v2_resadd",
@@ -43,6 +46,8 @@ def _get_lib():
             ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_void_p,
         ]
         lib.launch_hc_norm_inject_fwd_n4_c2560.restype = ctypes.c_int
+        lib.launch_hc_norm_inject_fwd_n4_c2560_bf16.argtypes = lib.launch_hc_norm_inject_fwd_n4_c2560.argtypes
+        lib.launch_hc_norm_inject_fwd_n4_c2560_bf16.restype = ctypes.c_int
 
         lib.launch_hc_gate_mean_fwd_n4_c2560.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -58,11 +63,15 @@ def _get_lib():
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
         ]
         lib.launch_hc_norm_and_mix_bwd_n4_c2560.restype = ctypes.c_int
+        lib.launch_hc_norm_and_mix_bwd_n4_c2560_bf16.argtypes = lib.launch_hc_norm_and_mix_bwd_n4_c2560.argtypes
+        lib.launch_hc_norm_and_mix_bwd_n4_c2560_bf16.restype = ctypes.c_int
 
         lib.launch_hc_mix_bwd_only_n4_c2560.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
         ]
         lib.launch_hc_mix_bwd_only_n4_c2560.restype = ctypes.c_int
+        lib.launch_hc_mix_bwd_only_n4_c2560_bf16.argtypes = lib.launch_hc_mix_bwd_only_n4_c2560.argtypes
+        lib.launch_hc_mix_bwd_only_n4_c2560_bf16.restype = ctypes.c_int
 
         lib.launch_hc_norm_bwd_n4_c2560.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -100,7 +109,6 @@ def can_use_n4_c2560(x: torch.Tensor, n: int, c: int, bf16_mm: bool) -> bool:
         is_enabled()
         and n == 4
         and c == 2560
-        and not bf16_mm
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
@@ -111,7 +119,12 @@ def can_use_n4_c2560(x: torch.Tensor, n: int, c: int, bf16_mm: bool) -> bool:
 @torch.compiler.disable
 def norm_inject_fwd(x2d, weight, w_inject, mm_in, rstd, h_post, T, eps, has_inject):
     stream = torch.cuda.current_stream(x2d.device).cuda_stream
-    rc = _get_lib().launch_hc_norm_inject_fwd_n4_c2560(
+    fn = (
+        _get_lib().launch_hc_norm_inject_fwd_n4_c2560_bf16
+        if mm_in.dtype == torch.bfloat16
+        else _get_lib().launch_hc_norm_inject_fwd_n4_c2560
+    )
+    rc = fn(
         x2d.data_ptr(),
         weight.data_ptr(),
         w_inject.data_ptr() if has_inject else 0,
@@ -143,7 +156,12 @@ def gate_mean_fwd(z2, x2d, weight, rstd, out, T):
 @torch.compiler.disable
 def norm_and_mix_bwd(z2, x2d, weight, rstd, dmixed, mm_in, dz2, T):
     stream = torch.cuda.current_stream(x2d.device).cuda_stream
-    rc = _get_lib().launch_hc_norm_and_mix_bwd_n4_c2560(
+    fn = (
+        _get_lib().launch_hc_norm_and_mix_bwd_n4_c2560_bf16
+        if mm_in.dtype == torch.bfloat16
+        else _get_lib().launch_hc_norm_and_mix_bwd_n4_c2560
+    )
+    rc = fn(
         z2.data_ptr(), x2d.data_ptr(), weight.data_ptr(), rstd.data_ptr(), dmixed.data_ptr(),
         mm_in.data_ptr(), dz2.data_ptr(), int(T), ctypes.c_void_p(stream),
     )
@@ -154,7 +172,12 @@ def norm_and_mix_bwd(z2, x2d, weight, rstd, dmixed, mm_in, dz2, T):
 @torch.compiler.disable
 def mix_bwd_only(z2, mm_in, dmixed, dz2, T):
     stream = torch.cuda.current_stream(z2.device).cuda_stream
-    rc = _get_lib().launch_hc_mix_bwd_only_n4_c2560(
+    fn = (
+        _get_lib().launch_hc_mix_bwd_only_n4_c2560_bf16
+        if mm_in.dtype == torch.bfloat16
+        else _get_lib().launch_hc_mix_bwd_only_n4_c2560
+    )
+    rc = fn(
         z2.data_ptr(), mm_in.data_ptr(), dmixed.data_ptr(), dz2.data_ptr(), int(T), ctypes.c_void_p(stream),
     )
     if rc != 0:

@@ -340,4 +340,90 @@ int launch_swiglu_bwd_bf16_d640(const void* g, const void* y, void* dy, int64_t 
   return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
 }
 
+// Generic unweighted SwiGLU (any d_ff % 4 == 0, e.g. d_ff=160 for TP=4 SharedExpert or d_ff=640 for TP=1)
+__global__ void __launch_bounds__(256) swiglu_fwd_generic_kernel(
+    const uint2* __restrict__ y_ptr,
+    uint2* __restrict__ out_ptr,
+    int64_t M,
+    int d_vec) {
+  const int64_t total_vec = M * (int64_t)d_vec;
+  const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+  for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total_vec; idx += stride) {
+    const int64_t m = idx / d_vec;
+    const int c = (int)(idx - m * d_vec);
+    const uint2* y_row = y_ptr + m * (2 * d_vec);
+    float y1[4], y2[4], out[4];
+    unpack_bf16x4(__ldg(y_row + c), y1);
+    unpack_bf16x4(__ldg(y_row + d_vec + c), y2);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      out[k] = (y1[k] * fast_sigmoid(y1[k])) * y2[k];
+    }
+    out_ptr[idx] = pack_bf16x4(out);
+  }
+}
+
+__global__ void __launch_bounds__(256) swiglu_bwd_generic_kernel(
+    const uint2* __restrict__ g_ptr,
+    const uint2* __restrict__ y_ptr,
+    uint2* __restrict__ dy_ptr,
+    int64_t M,
+    int d_vec) {
+  const int64_t total_vec = M * (int64_t)d_vec;
+  const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+  for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total_vec; idx += stride) {
+    const int64_t m = idx / d_vec;
+    const int c = (int)(idx - m * d_vec);
+    const uint2* y_row = y_ptr + m * (2 * d_vec);
+    float gf[4], y1[4], y2[4], dy1[4], dy2[4];
+    unpack_bf16x4(__ldg(g_ptr + idx), gf);
+    unpack_bf16x4(__ldg(y_row + c), y1);
+    unpack_bf16x4(__ldg(y_row + d_vec + c), y2);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      float sig = fast_sigmoid(y1[k]);
+      float silu = y1[k] * sig;
+      dy1[k] = gf[k] * (sig * (1.0f + y1[k] * (1.0f - sig))) * y2[k];
+      dy2[k] = gf[k] * silu;
+    }
+    uint2* dy_row = dy_ptr + m * (2 * d_vec);
+    dy_row[c] = pack_bf16x4(dy1);
+    dy_row[d_vec + c] = pack_bf16x4(dy2);
+  }
+}
+
+int launch_swiglu_fwd_bf16(const void* y, void* out, int64_t M, int d_ff, cudaStream_t stream) {
+  if (M <= 0 || d_ff <= 0) return 0;
+  if ((d_ff & 3) != 0) return -2;
+  if (((uintptr_t)y & 7) != 0 || ((uintptr_t)out & 7) != 0) return -3;
+  if (d_ff == 640) {
+    int blocks = (M < 1776) ? (int)M : 1776;
+    swiglu_fwd_d640_kernel<<<blocks, 160, 0, stream>>>((const uint2*)y, (uint2*)out, M);
+  } else {
+    int d_vec = d_ff >> 2;
+    int64_t total_vec = M * (int64_t)d_vec;
+    int64_t need = (total_vec + 255) / 256;
+    int blocks = (need < 1776) ? (int)need : 1776;
+    swiglu_fwd_generic_kernel<<<blocks, 256, 0, stream>>>((const uint2*)y, (uint2*)out, M, d_vec);
+  }
+  return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
+int launch_swiglu_bwd_bf16(const void* g, const void* y, void* dy, int64_t M, int d_ff, cudaStream_t stream) {
+  if (M <= 0 || d_ff <= 0) return 0;
+  if ((d_ff & 3) != 0) return -2;
+  if (((uintptr_t)g & 7) != 0 || ((uintptr_t)y & 7) != 0 || ((uintptr_t)dy & 7) != 0) return -3;
+  if (d_ff == 640) {
+    int blocks = (M < 1776) ? (int)M : 1776;
+    swiglu_bwd_d640_kernel<<<blocks, 160, 0, stream>>>((const uint2*)g, (const uint2*)y, (uint2*)dy, M);
+  } else {
+    int d_vec = d_ff >> 2;
+    int64_t total_vec = M * (int64_t)d_vec;
+    int64_t need = (total_vec + 255) / 256;
+    int blocks = (need < 1776) ? (int)need : 1776;
+    swiglu_bwd_generic_kernel<<<blocks, 256, 0, stream>>>((const uint2*)g, (const uint2*)y, (uint2*)dy, M, d_vec);
+  }
+  return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
 }  // extern "C"

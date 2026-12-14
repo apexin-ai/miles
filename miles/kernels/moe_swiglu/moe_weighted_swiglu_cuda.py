@@ -18,6 +18,8 @@ _REQ_SYMS = (
     "launch_weighted_swiglu_bwd_bf16",
     "launch_swiglu_fwd_bf16_d640",
     "launch_swiglu_bwd_bf16_d640",
+    "launch_swiglu_fwd_bf16",
+    "launch_swiglu_bwd_bf16",
 )
 
 
@@ -49,6 +51,14 @@ def _get_lib():
                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
             ]
             lib.launch_swiglu_bwd_bf16_d640.restype = ctypes.c_int
+            lib.launch_swiglu_fwd_bf16.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int, ctypes.c_void_p,
+            ]
+            lib.launch_swiglu_fwd_bf16.restype = ctypes.c_int
+            lib.launch_swiglu_bwd_bf16.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int, ctypes.c_void_p,
+            ]
+            lib.launch_swiglu_bwd_bf16.restype = ctypes.c_int
             _LIB = lib
     return _LIB
 
@@ -133,19 +143,23 @@ def fast_weighted_swiglu_bwd(
 
 
 @torch.compiler.disable
-def fast_swiglu_fwd_d640(y: torch.Tensor) -> torch.Tensor | None:
+def fast_swiglu_fwd(y: torch.Tensor) -> torch.Tensor | None:
     lib = _get_lib()
-    if lib is None or not y.is_cuda or y.dim() != 2 or y.dtype != torch.bfloat16 or y.shape[-1] != 1280:
+    if lib is None or not y.is_cuda or y.dim() < 2 or y.dtype != torch.bfloat16 or (y.shape[-1] % 8) != 0:
         return None
     y_c = y.contiguous()
     if (y_c.data_ptr() & 7) != 0:
         return None
-    M = y_c.shape[0]
-    out = torch.empty((M, 640), dtype=torch.bfloat16, device=y_c.device)
+    d_ff = y_c.shape[-1] // 2
+    out_shape = (*y_c.shape[:-1], d_ff)
+    M = y_c.numel() // y_c.shape[-1]
+    out = torch.empty(out_shape, dtype=torch.bfloat16, device=y_c.device)
     if M > 0:
+        if (out.data_ptr() & 7) != 0:
+            return None
         stream = torch.cuda.current_stream(y_c.device).cuda_stream
-        rc = lib.launch_swiglu_fwd_bf16_d640(
-            y_c.data_ptr(), out.data_ptr(), int(M), ctypes.c_void_p(stream)
+        rc = lib.launch_swiglu_fwd_bf16(
+            y_c.data_ptr(), out.data_ptr(), int(M), int(d_ff), ctypes.c_void_p(stream)
         )
         if rc != 0:
             return None
@@ -153,24 +167,42 @@ def fast_swiglu_fwd_d640(y: torch.Tensor) -> torch.Tensor | None:
 
 
 @torch.compiler.disable
-def fast_swiglu_bwd_d640(g: torch.Tensor, y: torch.Tensor) -> torch.Tensor | None:
+def fast_swiglu_bwd(g: torch.Tensor, y: torch.Tensor) -> torch.Tensor | None:
     lib = _get_lib()
-    if lib is None or not y.is_cuda or not g.is_cuda or y.dim() != 2 or g.dim() != 2 or y.dtype != torch.bfloat16 or g.dtype != torch.bfloat16 or y.shape[-1] != 1280 or g.shape != (y.shape[0], 640):
+    if (
+        lib is None
+        or not y.is_cuda
+        or not g.is_cuda
+        or y.dim() < 2
+        or g.dim() != y.dim()
+        or y.dtype != torch.bfloat16
+        or g.dtype != torch.bfloat16
+        or (y.shape[-1] % 8) != 0
+        or g.shape != (*y.shape[:-1], y.shape[-1] // 2)
+    ):
         return None
     g_c = g.contiguous()
     y_c = y.contiguous()
     if (y_c.data_ptr() & 7) != 0 or (g_c.data_ptr() & 7) != 0:
         return None
-    M = y_c.shape[0]
+    d_ff = y_c.shape[-1] // 2
+    M = y_c.numel() // y_c.shape[-1]
     dy = torch.empty_like(y_c)
     if M > 0:
+        if (dy.data_ptr() & 7) != 0:
+            return None
         stream = torch.cuda.current_stream(y_c.device).cuda_stream
-        rc = lib.launch_swiglu_bwd_bf16_d640(
-            g_c.data_ptr(), y_c.data_ptr(), dy.data_ptr(), int(M), ctypes.c_void_p(stream)
+        rc = lib.launch_swiglu_bwd_bf16(
+            g_c.data_ptr(), y_c.data_ptr(), dy.data_ptr(), int(M), int(d_ff), ctypes.c_void_p(stream)
         )
         if rc != 0:
             return None
     return dy
+
+
+# Backward-compat aliases
+fast_swiglu_fwd_d640 = fast_swiglu_fwd
+fast_swiglu_bwd_d640 = fast_swiglu_bwd
 
 
 def maybe_install() -> bool:
@@ -198,17 +230,19 @@ def maybe_install() -> bool:
         return res if res is not None else orig_w_bwd(g, y, weights)
 
     def _patched_swiglu(y):
-        res = fast_swiglu_fwd_d640(y)
+        res = fast_swiglu_fwd(y)
         return res if res is not None else orig_fwd(y)
 
     def _patched_swiglu_back(g, y):
-        res = fast_swiglu_bwd_d640(g, y)
+        res = fast_swiglu_bwd(g, y)
         return res if res is not None else orig_bwd(g, y)
 
-    # Note: torch.compile jit_fuser forward already hits 6.5 TB/s (0.114ms vs 0.125ms).
-    # Hook ONLY backward where our single-pass 5-warp CUDA kernel fuses dy+dw (2.58x weighted, 2.06x shared)!
+    # Hook BOTH forward and backward so dynamic-shape THD batches avoid TorchDynamo guard
+    # lookup stalls (~196ms GPU idle/step) on SharedExpert (3D [T,1,320]) & MoE SwiGLU.
+    fbs.weighted_swiglu = _patched_weighted_swiglu
     fbs.weighted_swiglu_back = _patched_weighted_swiglu_back
+    fbs.swiglu = _patched_swiglu
     fbs.swiglu_back = _patched_swiglu_back
     _INSTALLED = True
-    print(f"[MOE-SWIGLU-CUDA] Installed sm_103a single-pass CUDA SwiGLU backward (2.58x weighted / 2.06x shared) (pid={os.getpid()})", flush=True)
+    print(f"[MOE-SWIGLU-CUDA] Installed sm_103a single-pass CUDA SwiGLU fwd+bwd (zero-Dynamo) (pid={os.getpid()})", flush=True)
     return True

@@ -203,15 +203,23 @@ def scatter_image_embeddings(
         raise ValueError("Qwen image SFT requires micro-batch-size 1")
     if token_positions.numel() != image_embeddings.shape[0]:
         raise ValueError("Image embeddings and expanded placeholder counts differ")
-    local = token_positions.to(decoder_input.device)
+    # Compute index selection on CPU so GPU forward & backward avoid boolean-mask
+    # aten::nonzero (which forces a hard cudaStreamSynchronize on every microbatch).
+    local_cpu = token_positions.detach().to(device="cpu", dtype=torch.long)
     if window_start is not None:
-        local = local - window_start
+        local_cpu = local_cpu - int(window_start)
     if sequence_parallel:
-        local = local - tp_rank * decoder_input.shape[0]
-    selected = (local >= 0) & (local < decoder_input.shape[0])
-    if not sequence_parallel and window_start is None and not selected.all():
+        local_cpu = local_cpu - int(tp_rank) * decoder_input.shape[0]
+    selected_cpu = (local_cpu >= 0) & (local_cpu < decoder_input.shape[0])
+    if not sequence_parallel and window_start is None and not bool(selected_cpu.all()):
         raise ValueError("An image token lies outside the decoder input")
+    sel_idx_cpu = torch.nonzero(selected_cpu, as_tuple=False).flatten()
     output = decoder_input.clone()
-    output[local[selected], 0] = image_embeddings[selected].to(output.dtype)
+    if sel_idx_cpu.numel() > 0:
+        dev = decoder_input.device
+        nb = dev.type == "cuda"
+        dst_idx = local_cpu[sel_idx_cpu].to(device=dev, non_blocking=nb)
+        src_idx = sel_idx_cpu.to(device=dev, non_blocking=nb)
+        output[:, 0].index_copy_(0, dst_idx, image_embeddings.index_select(0, src_idx).to(output.dtype))
     # Even a TP or CP slice without image tokens must participate in visual gradient reduction.
     return output + image_embeddings.sum().to(output.dtype) * 0
