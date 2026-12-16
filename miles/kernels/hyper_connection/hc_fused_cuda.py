@@ -155,6 +155,9 @@ def gate_mean_fwd(z2, x2d, weight, rstd, out, T):
 
 @torch.compiler.disable
 def norm_and_mix_bwd(z2, x2d, weight, rstd, dmixed, mm_in, dz2, T):
+    assert dz2.dtype == mm_in.dtype, f"dz2.dtype={dz2.dtype} != mm_in.dtype={mm_in.dtype}"
+    if T > 0 and mm_in.dtype == torch.bfloat16:
+        assert (mm_in.data_ptr() & 15) == 0 and (dz2.data_ptr() & 15) == 0 and (z2.data_ptr() & 15) == 0
     stream = torch.cuda.current_stream(x2d.device).cuda_stream
     fn = (
         _get_lib().launch_hc_norm_and_mix_bwd_n4_c2560_bf16
@@ -171,6 +174,9 @@ def norm_and_mix_bwd(z2, x2d, weight, rstd, dmixed, mm_in, dz2, T):
 
 @torch.compiler.disable
 def mix_bwd_only(z2, mm_in, dmixed, dz2, T):
+    assert dz2.dtype == mm_in.dtype, f"dz2.dtype={dz2.dtype} != mm_in.dtype={mm_in.dtype}"
+    if T > 0 and mm_in.dtype == torch.bfloat16:
+        assert (mm_in.data_ptr() & 15) == 0 and (dz2.data_ptr() & 15) == 0 and (z2.data_ptr() & 15) == 0
     stream = torch.cuda.current_stream(z2.device).cuda_stream
     fn = (
         _get_lib().launch_hc_mix_bwd_only_n4_c2560_bf16

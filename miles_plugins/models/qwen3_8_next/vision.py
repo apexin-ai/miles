@@ -252,7 +252,8 @@ def wire_visual(model, hf_config, *, scope, recompute, freeze_language, data="im
                     return_dict=True,
                 )
             # images in row order, rows in pack order: the tower's outputs line up with the pad tokens
-            image_positions = _to_device((ids_host == hf_config["image_token_id"]).nonzero().flatten(), ids.device)
+            # Keep image_positions on CPU so scatter_image_embeddings (main & MTP) avoids blocking D2H syncs.
+            image_positions = (ids_host == hf_config["image_token_id"]).nonzero().flatten()
             # under CP each rank keeps the image tokens of its own slice (positions are global)
             tp_rank = parallel_state.get_tensor_model_parallel_rank()
             window_start = local_rows(total)[0] if cp else None

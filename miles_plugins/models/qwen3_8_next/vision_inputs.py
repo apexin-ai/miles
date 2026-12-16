@@ -205,7 +205,7 @@ def scatter_image_embeddings(
         raise ValueError("Image embeddings and expanded placeholder counts differ")
     # Compute index selection on CPU so GPU forward & backward avoid boolean-mask
     # aten::nonzero (which forces a hard cudaStreamSynchronize on every microbatch).
-    local_cpu = token_positions.detach().to(device="cpu", dtype=torch.long)
+    local_cpu = token_positions.detach().to(device="cpu", dtype=torch.long).reshape(-1)
     if window_start is not None:
         local_cpu = local_cpu - int(window_start)
     if sequence_parallel:
@@ -217,9 +217,19 @@ def scatter_image_embeddings(
     output = decoder_input.clone()
     if sel_idx_cpu.numel() > 0:
         dev = decoder_input.device
-        nb = dev.type == "cuda"
-        dst_idx = local_cpu[sel_idx_cpu].to(device=dev, non_blocking=nb)
-        src_idx = sel_idx_cpu.to(device=dev, non_blocking=nb)
+        dst_cpu = local_cpu[sel_idx_cpu]
+        src_cpu = sel_idx_cpu
+        if dev.type == "cuda":
+            if torch.cuda.is_available():
+                if not dst_cpu.is_pinned():
+                    dst_cpu = dst_cpu.pin_memory()
+                if not src_cpu.is_pinned():
+                    src_cpu = src_cpu.pin_memory()
+            dst_idx = dst_cpu.to(device=dev, non_blocking=True)
+            src_idx = src_cpu.to(device=dev, non_blocking=True)
+        else:
+            dst_idx = dst_cpu.to(device=dev)
+            src_idx = src_cpu.to(device=dev)
         output[:, 0].index_copy_(0, dst_idx, image_embeddings.index_select(0, src_idx).to(output.dtype))
     # Even a TP or CP slice without image tokens must participate in visual gradient reduction.
     return output + image_embeddings.sum().to(output.dtype) * 0

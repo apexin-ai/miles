@@ -60,8 +60,10 @@ def gdn_kernel(backend: str):
             from fla.ops.gated_delta_rule import chunk_gated_delta_rule
         except ImportError as exc:
             raise ImportError("GDN backend 'fla' requires flash-linear-attention.") from exc
-        if __import__("os").environ.get("MILES_GDN_BYPASS_DYNAMO", "1") == "1":
-            chunk_gated_delta_rule = getattr(chunk_gated_delta_rule, "__wrapped__", chunk_gated_delta_rule)
+        if os.environ.get("MILES_GDN_BYPASS_DYNAMO", "1") == "1":
+            chunk_gated_delta_rule = getattr(
+                chunk_gated_delta_rule, "_torchdynamo_orig_callable", chunk_gated_delta_rule
+            )
         return chunk_gated_delta_rule
 
     if backend == "flashqla":

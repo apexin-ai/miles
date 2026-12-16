@@ -73,8 +73,10 @@ def fast_weighted_swiglu_fwd(y: torch.Tensor, weights: torch.Tensor) -> torch.Te
         or y.dim() != 2
         or y.dtype != torch.bfloat16
         or weights.dtype not in (torch.float32, torch.bfloat16)
+        or y.shape[-1] <= 0
         or (y.shape[-1] % 8) != 0
         or weights.numel() != y.shape[0]
+        or (torch.is_grad_enabled() and (y.requires_grad or weights.requires_grad))
     ):
         return None
     y_c = y.contiguous()
@@ -114,9 +116,11 @@ def fast_weighted_swiglu_bwd(
         or y.dtype != torch.bfloat16
         or g.dtype != torch.bfloat16
         or weights.dtype not in (torch.float32, torch.bfloat16)
+        or y.shape[-1] <= 0
         or (y.shape[-1] % 8) != 0
         or g.shape != (y.shape[0], y.shape[-1] // 2)
         or weights.numel() != y.shape[0]
+        or (torch.is_grad_enabled() and (g.requires_grad or y.requires_grad or weights.requires_grad))
     ):
         return None
     g_c = g.contiguous()
@@ -145,7 +149,15 @@ def fast_weighted_swiglu_bwd(
 @torch.compiler.disable
 def fast_swiglu_fwd(y: torch.Tensor) -> torch.Tensor | None:
     lib = _get_lib()
-    if lib is None or not y.is_cuda or y.dim() < 2 or y.dtype != torch.bfloat16 or (y.shape[-1] % 8) != 0:
+    if (
+        lib is None
+        or not y.is_cuda
+        or y.dim() < 2
+        or y.dtype != torch.bfloat16
+        or y.shape[-1] <= 0
+        or (y.shape[-1] % 8) != 0
+        or (torch.is_grad_enabled() and y.requires_grad)
+    ):
         return None
     y_c = y.contiguous()
     if (y_c.data_ptr() & 7) != 0:
@@ -177,8 +189,10 @@ def fast_swiglu_bwd(g: torch.Tensor, y: torch.Tensor) -> torch.Tensor | None:
         or g.dim() != y.dim()
         or y.dtype != torch.bfloat16
         or g.dtype != torch.bfloat16
+        or y.shape[-1] <= 0
         or (y.shape[-1] % 8) != 0
         or g.shape != (*y.shape[:-1], y.shape[-1] // 2)
+        or (torch.is_grad_enabled() and (g.requires_grad or y.requires_grad))
     ):
         return None
     g_c = g.contiguous()

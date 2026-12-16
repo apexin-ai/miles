@@ -375,7 +375,7 @@ class _HCMixInjectFusedV2(torch.autograd.Function):
                     _hc_cu.mix_bwd_only(z2, mm_in, dmixed, dz2, T)
                 elif T > 0:
                     g = torch.sigmoid(z2)
-                    dz2 = ((dmixed.float() / n).repeat(1, n) * mm_in) * g * (1.0 - g)
+                    dz2 = (((dmixed.float() / n).repeat(1, n) * mm_in) * g * (1.0 - g)).to(mm_dtype)
                 else:
                     dz2 = torch.empty(0, W, dtype=mm_dtype, device=dev)
             else:
