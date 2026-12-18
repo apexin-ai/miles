@@ -123,6 +123,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
     def _save_checkpoint(self, rollout_id: int) -> None:
         raise NotImplementedError
 
+    def finalize_pending_async_save(self, terminate: bool = False) -> None:
+        return None
+
     @timer
     def sleep(self) -> None:
         if self.args.offload_train:

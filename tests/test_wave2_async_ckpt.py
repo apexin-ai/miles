@@ -602,3 +602,323 @@ def test_two_rank_gloo_empty_bucket_no_deadlock_and_node_ram_sum(tmp_path: Path)
     # Node-level sum (16 + 16 = 32 MiB * 1.25 = 40 MiB > 35 MiB) forced BOTH ranks to sync_fallback!
     assert r0["mode_b"] == "sync_fallback"
     assert r1["mode_b"] == "sync_fallback"
+
+
+# ==============================================================================
+# V19 Stage 1: Fork-free async_save preservation across Megatron validate_args,
+# fail-closed worker guard, background thread error propagation, & exit drain.
+# ==============================================================================
+
+
+def test_v19_should_preserve_async_save_only_when_forkfree_explicit(monkeypatch):
+    """V19-ASYNC-01: preserve --async-save without --use-persistent-ckpt-worker ONLY when MILES_FORKFREE_ASYNC_SAVE=1."""
+    from types import SimpleNamespace
+    from miles.backends.megatron_utils import async_ckpt
+
+    args = SimpleNamespace(use_dist_ckpt=True, async_save=True, use_persistent_ckpt_worker=False)
+
+    monkeypatch.setenv("MILES_FORKFREE_ASYNC_SAVE", "1")
+    assert async_ckpt.should_preserve_async_save_without_persistent_worker(args) is True
+
+    monkeypatch.setenv("MILES_FORKFREE_ASYNC_SAVE", "0")
+    assert async_ckpt.should_preserve_async_save_without_persistent_worker(args) is False
+
+    monkeypatch.delenv("MILES_FORKFREE_ASYNC_SAVE", raising=False)
+    assert async_ckpt.should_preserve_async_save_without_persistent_worker(args) is False
+
+    monkeypatch.setenv("MILES_FORKFREE_ASYNC_SAVE", "1")
+    assert async_ckpt.should_preserve_async_save_without_persistent_worker(
+        SimpleNamespace(use_dist_ckpt=True, async_save=True, use_persistent_ckpt_worker=True)
+    ) is False
+    assert async_ckpt.should_preserve_async_save_without_persistent_worker(
+        SimpleNamespace(use_dist_ckpt=False, async_save=True, use_persistent_ckpt_worker=False)
+    ) is False
+    assert async_ckpt.should_preserve_async_save_without_persistent_worker(
+        SimpleNamespace(use_dist_ckpt=True, async_save=False, use_persistent_ckpt_worker=False)
+    ) is False
+
+
+def test_v19_arguments_preserves_async_save_across_megatron_validate_args(monkeypatch):
+    """V19-ASYNC-02: miles/utils/arguments.py preserves args.async_save=True under MILES_FORKFREE_ASYNC_SAVE=1
+    while keeping non-forkfree disabling AND still enforcing downstream Megatron async_save assertions."""
+    from types import SimpleNamespace
+    from miles.backends.megatron_utils import async_ckpt
+
+    def fake_megatron_validate_args(a):
+        if a.use_dist_ckpt and a.async_save:
+            if not a.use_persistent_ckpt_worker:
+                a.async_save = False
+        if getattr(a, "chunked_offload_conflict", False) and a.async_save:
+            raise AssertionError("chunked optimizer state offload does not support --async-save")
+
+    def run_wrapper(a):
+        preserve = async_ckpt.should_preserve_async_save_without_persistent_worker(a)
+        if preserve:
+            a.use_persistent_ckpt_worker = True
+        try:
+            fake_megatron_validate_args(a)
+        finally:
+            if preserve:
+                a.use_persistent_ckpt_worker = False
+
+    monkeypatch.setenv("MILES_FORKFREE_ASYNC_SAVE", "1")
+    a_ok = SimpleNamespace(use_dist_ckpt=True, async_save=True, use_persistent_ckpt_worker=False)
+    run_wrapper(a_ok)
+    assert a_ok.async_save is True
+    assert a_ok.use_persistent_ckpt_worker is False
+
+    a_bad = SimpleNamespace(
+        use_dist_ckpt=True, async_save=True, use_persistent_ckpt_worker=False, chunked_offload_conflict=True
+    )
+    with pytest.raises(AssertionError, match="does not support --async-save"):
+        run_wrapper(a_bad)
+    assert a_bad.use_persistent_ckpt_worker is False
+
+    monkeypatch.setenv("MILES_FORKFREE_ASYNC_SAVE", "0")
+    a_off = SimpleNamespace(use_dist_ckpt=True, async_save=True, use_persistent_ckpt_worker=False)
+    run_wrapper(a_off)
+    assert a_off.async_save is False
+    assert a_off.use_persistent_ckpt_worker is False
+
+    args_src = (Path(__file__).resolve().parent.parent / "miles" / "utils" / "arguments.py").read_text()
+    assert "should_preserve_async_save_without_persistent_worker(args)" in args_src
+    assert "args.use_persistent_ckpt_worker = True" in args_src
+    assert "args.use_persistent_ckpt_worker = False" in args_src
+
+
+def test_v19_background_thread_exception_aborts_finalize_and_post_save():
+    """V19-ASYNC-03: background writer thread failure raises on finalize and NEVER runs finalize_fns or post_save."""
+    from collections import namedtuple
+    from types import SimpleNamespace
+    from miles.backends.megatron_utils import async_ckpt
+
+    _Active = namedtuple("_ActiveAsyncRequest", ["idx", "async_caller", "async_request"])
+
+    class _FakeAsyncReq(SimpleNamespace):
+        _fields = ("async_fn", "async_fn_args", "async_fn_kwargs", "finalize_fns", "preload_fn", "call_idx")
+
+        def _asdict(self):
+            return {k: getattr(self, k) for k in self._fields}
+
+        def freeze(self):
+            return self
+
+        def _replace(self, **kw):
+            d = self._asdict()
+            d.update(kw)
+            return _FakeAsyncReq(**d)
+
+    q = async_ckpt.ForkFreeAsyncCallsQueue()
+    events = []
+
+    def failing_writer(*args, **kwargs):
+        time.sleep(0.03)
+        raise OSError("simulated CPFS ENOSPC")
+
+    req = _FakeAsyncReq(
+        async_fn=failing_writer,
+        async_fn_args=([],),
+        async_fn_kwargs={},
+        finalize_fns=[lambda: events.append("finalize_fn_ran")],
+        preload_fn=None,
+        call_idx=0,
+    )
+    with mock.patch(
+        "megatron.core.dist_checkpointing.strategies.async_utils.AsyncRequest",
+        _FakeAsyncReq,
+        create=True,
+    ), mock.patch(
+        "megatron.core.dist_checkpointing.strategies.async_utils._ActiveAsyncRequest",
+        _Active,
+        create=True,
+    ):
+        q.schedule_async_request(req)
+        assert q.register_post_finalize_fn(lambda: events.append("post_save_ran")) is True
+        with pytest.raises(OSError, match="simulated CPFS ENOSPC"):
+            q.maybe_finalize_async_calls(blocking=True, no_dist=True)
+
+    assert events == []
+    assert q.get_num_unfinalized_calls() == 0
+    assert q._post_finalize_fns == {}
+
+
+def _gloo_peer_error_worker(rank: int, world_size: int, store_file: str, out_dir: str):
+    import json
+    import sys
+    import types
+    from collections import namedtuple
+    from types import SimpleNamespace
+    import torch.distributed as dist
+    from miles.backends.megatron_utils import async_ckpt
+
+    _Active = namedtuple("_ActiveAsyncRequest", ["idx", "async_caller", "async_request"])
+
+    class _FakeAsyncReq(SimpleNamespace):
+        _fields = ("async_fn", "async_fn_args", "async_fn_kwargs", "finalize_fns", "preload_fn", "call_idx")
+
+        def _asdict(self):
+            return {k: getattr(self, k) for k in self._fields}
+
+        def freeze(self):
+            return self
+
+        def _replace(self, **kw):
+            d = self._asdict()
+            d.update(kw)
+            return _FakeAsyncReq(**d)
+
+    # Pure 0-GPU stub for megatron.core.dist_checkpointing.strategies.async_utils (no libcuda.so.1 required)
+    for mod_name in (
+        "megatron",
+        "megatron.core",
+        "megatron.core.dist_checkpointing",
+        "megatron.core.dist_checkpointing.strategies",
+        "megatron.core.dist_checkpointing.strategies.async_utils",
+    ):
+        if mod_name not in sys.modules:
+            sys.modules[mod_name] = types.ModuleType(mod_name)
+    au_mod = sys.modules["megatron.core.dist_checkpointing.strategies.async_utils"]
+    au_mod.AsyncRequest = _FakeAsyncReq
+    au_mod._ActiveAsyncRequest = _Active
+
+    store = dist.FileStore(store_file, world_size)
+    dist.init_process_group(backend="gloo", store=store, rank=rank, world_size=world_size)
+    try:
+        q = async_ckpt.ForkFreeAsyncCallsQueue()
+        events = []
+
+        def writer(*args, **kwargs):
+            time.sleep(0.05)
+            if rank == 1:
+                raise OSError("rank1_disk_full")
+
+        req = _FakeAsyncReq(
+            async_fn=writer,
+            async_fn_args=(rank, []),
+            async_fn_kwargs={},
+            finalize_fns=[lambda: events.append("finalize")],
+            preload_fn=None,
+            call_idx=0,
+        )
+        q.schedule_async_request(req)
+        q.register_post_finalize_fn(lambda: events.append("post_save"))
+        err_type = None
+        err_msg = None
+        try:
+            q.maybe_finalize_async_calls(blocking=True, no_dist=False)
+        except BaseException as exc:
+            err_type = type(exc).__name__
+            err_msg = str(exc)
+
+        Path(out_dir, f"rank_{rank}.json").write_text(
+            json.dumps({
+                "rank": rank,
+                "err_type": err_type,
+                "err_msg": err_msg,
+                "events": events,
+                "remaining": q.get_num_unfinalized_calls(),
+            })
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_v19_two_rank_gloo_peer_thread_error_aborts_both_ranks(tmp_path: Path):
+    """V19-ASYNC-04 (REAL 2-process Gloo): rank 1 write failure aborts rank 0 too; neither runs finalize/post_save."""
+    import json
+    import torch.multiprocessing as mp
+
+    store_file = str(tmp_path / "gloo_err_store")
+    out_dir = str(tmp_path / "err_out")
+    os.makedirs(out_dir, exist_ok=True)
+    mp.spawn(_gloo_peer_error_worker, args=(2, store_file, out_dir), nprocs=2, join=True)
+
+    r0 = json.loads(Path(out_dir, "rank_0.json").read_text())
+    r1 = json.loads(Path(out_dir, "rank_1.json").read_text())
+    assert r1["err_type"] == "OSError" and "rank1_disk_full" in r1["err_msg"]
+    assert r0["err_type"] == "RuntimeError" and "peer rank" in r0["err_msg"]
+    assert r0["events"] == [] and r1["events"] == []
+    assert r0["remaining"] == 0 and r1["remaining"] == 0
+
+
+def test_v19_trainer_controller_dispose_and_finalize_lifecycle():
+    """V19-ASYNC-05: TrainerController.dispose() drains pending async saves on alive cells before teardown."""
+    import asyncio
+    from types import SimpleNamespace
+    from miles.ray.train.group import TrainerController
+
+    calls = []
+
+    class _FakeCell:
+        def __init__(self, idx: int, alive: bool):
+            self.cell_index = idx
+            self.is_alive = alive
+
+        async def execute(self, fn_name: str, **kwargs):
+            calls.append((fn_name, kwargs))
+            return [None]
+
+    async def _run():
+        g = TrainerController.__new__(TrainerController)
+        g.args = SimpleNamespace(backend=SimpleNamespace(async_save=True))
+        g._cells_by_id = {"c0": _FakeCell(0, alive=True), "c1": _FakeCell(1, alive=False)}
+        watcher_stopped = []
+
+        async def _stop_watcher():
+            watcher_stopped.append(len(calls))
+
+        g._watcher_disposer = _stop_watcher
+        await g.dispose()
+        assert calls == [("finalize_pending_async_save", {"terminate": True})]
+        assert watcher_stopped == [1]
+
+        # Explicit finalize_pending_async_save propagates cell error loudly
+        class _FailingCell:
+            cell_index = 0
+            is_alive = True
+
+            async def execute(self, fn_name: str, **kwargs):
+                raise RuntimeError("async_io_boom")
+
+        g_err = TrainerController.__new__(TrainerController)
+        g_err.args = SimpleNamespace(backend=SimpleNamespace(async_save=True))
+        g_err._cells_by_id = {"c0": _FailingCell()}
+        with pytest.raises(RuntimeError, match="async_io_boom"):
+            await g_err.finalize_pending_async_save(terminate=True)
+
+        # When async_save=False, dispose() does not issue finalize RPC
+        calls.clear()
+        g2 = TrainerController.__new__(TrainerController)
+        g2.args = SimpleNamespace(backend=SimpleNamespace(async_save=False))
+        g2._cells_by_id = {"c0": _FakeCell(0, alive=True)}
+        g2._watcher_disposer = None
+        await g2.dispose()
+        assert calls == []
+
+    asyncio.run(_run())
+
+
+def test_v19_atexit_drain_joins_local_writer_thread_and_train_py_wiring():
+    """V19-ASYNC-06: atexit drain joins active local writer thread; train.py drains & forces sync on debug_exit."""
+    from types import SimpleNamespace
+    from miles.backends.megatron_utils import async_ckpt
+
+    done = threading.Event()
+    caller = async_ckpt.ThreadedAsyncCaller()
+    t = threading.Thread(target=lambda: (time.sleep(0.05), done.set()), daemon=False)
+    t.start()
+    caller._thread = t
+    fake_q = SimpleNamespace(async_calls=[SimpleNamespace(async_caller=caller)])
+
+    with mock.patch("megatron.training.async_utils._async_calls_queue", fake_q, create=True):
+        async_ckpt._drain_local_async_threads_on_exit()
+    assert done.is_set()
+    assert caller._thread is None
+
+    train_src = (Path(__file__).resolve().parent.parent / "train.py").read_text()
+    assert "is_debug_exit_step" in train_src
+    assert "await actor_model.finalize_pending_async_save(terminate=True)" in train_src
+
+    actor_src = (Path(__file__).resolve().parent.parent / "miles" / "backends" / "megatron_utils" / "actor.py").read_text()
+    assert "def finalize_pending_async_save(" in actor_src
+    assert "disabling async_save (fail-closed)" in actor_src

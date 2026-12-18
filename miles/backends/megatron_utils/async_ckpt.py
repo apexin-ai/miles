@@ -27,6 +27,7 @@ This module provides:
 
 from __future__ import annotations
 
+import atexit
 import concurrent.futures
 import copy
 import inspect
@@ -48,9 +49,16 @@ import torch.distributed as dist
 logger = logging.getLogger(__name__)
 
 _INSTALLED = False
+_ATEXIT_REGISTERED = False
 _ORIGINAL_ASYNC_QUEUE = None
 _ORIGINAL_FS_METHODS: Dict[str, Any] = {}
 _INSTALL_LOCK = threading.Lock()
+
+
+def is_explicitly_enabled() -> bool:
+    """True iff ``MILES_FORKFREE_ASYNC_SAVE`` is explicitly opted in (1/true/yes/on)."""
+    raw = os.environ.get("MILES_FORKFREE_ASYNC_SAVE", "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 def is_enabled(async_save_requested: bool = False) -> bool:
@@ -65,6 +73,23 @@ def is_enabled(async_save_requested: bool = False) -> bool:
     if raw in ("1", "true", "yes", "on"):
         return True
     return bool(async_save_requested)
+
+
+def should_preserve_async_save_without_persistent_worker(args: Any) -> bool:
+    """Return True iff fork-free async save should keep ``args.async_save=True`` across Megatron validate_args.
+
+    Megatron's ``validate_args()`` silently disables ``--async-save`` whenever ``--use-dist-ckpt`` is set
+    without ``--use-persistent-ckpt-worker`` because Megatron's built-in ``TemporalAsyncCaller`` uses ``fork()``.
+    When ``MILES_FORKFREE_ASYNC_SAVE=1`` is explicitly enabled, miles installs an in-process fork-free threaded
+    writer that does NOT use ``PersistentAsyncCaller`` (avoiding spawn + /dev/shm pickling), so ``args.async_save``
+    must remain True. Non-forkfree paths keep Megatron's original safety guard completely unchanged.
+    """
+    return bool(
+        getattr(args, "use_dist_ckpt", False)
+        and getattr(args, "async_save", False)
+        and not getattr(args, "use_persistent_ckpt_worker", False)
+        and is_explicitly_enabled()
+    )
 
 
 def _dist_sync_device() -> torch.device:
@@ -453,6 +478,7 @@ class ThreadedAsyncCaller:
     def __init__(self) -> None:
         self._thread: Optional[threading.Thread] = None
         self._cancel_event: Optional[threading.Event] = None
+        self._thread_exc: Optional[BaseException] = None
         self.start_time: Optional[float] = None
         self.last_mode: str = "idle"
 
@@ -550,16 +576,36 @@ class ThreadedAsyncCaller:
         if "cancel_event" in sig.parameters:
             kwargs["cancel_event"] = self._cancel_event
 
+        self._thread_exc = None
         self.start_time = time.perf_counter()
         self.last_mode = "async_thread"
+
+        def _run_async_fn() -> None:
+            try:
+                async_req.async_fn(*async_fn_args, **kwargs)
+            except BaseException as exc:
+                self._thread_exc = exc
+                logger.exception("ForkFreeAsyncSave background thread failed")
+
         self._thread = threading.Thread(
-            target=async_req.async_fn,
-            args=tuple(async_fn_args),
-            kwargs=kwargs,
+            target=_run_async_fn,
             name=f"miles-async-ckpt-r{dist.get_rank() if dist.is_initialized() else 0}",
             daemon=False,
         )
         self._thread.start()
+
+    def _raise_if_thread_failed(self, no_dist: bool) -> None:
+        local_exc = self._thread_exc
+        any_failed = local_exc is not None
+        if not no_dist and dist.is_initialized():
+            err_flag = torch.tensor([1 if any_failed else 0], dtype=torch.int32, device=_dist_sync_device())
+            dist.all_reduce(err_flag, op=dist.ReduceOp.MAX)
+            any_failed = int(err_flag.item()) > 0
+        self._thread_exc = None
+        if local_exc is not None:
+            raise local_exc
+        if any_failed:
+            raise RuntimeError("ForkFreeAsyncSave background writer failed on a peer rank; aborting finalization")
 
     def is_current_async_call_done(self, blocking: bool = False, no_dist: bool = False) -> bool:
         if blocking:
@@ -568,12 +614,14 @@ class ThreadedAsyncCaller:
             self.close(abort=False)
             if not no_dist:
                 self.sync_all_async_calls(0)
+            self._raise_if_thread_failed(no_dist=no_dist)
             return True
 
         is_alive = int(self._thread is not None and self._thread.is_alive())
         is_done = (not is_alive) if no_dist else self.sync_all_async_calls(is_alive)
         if is_done:
             self.close(abort=False)
+            self._raise_if_thread_failed(no_dist=no_dist)
         return is_done
 
     def close(self, abort: bool = False) -> None:
@@ -634,7 +682,15 @@ class ForkFreeAsyncCallsQueue:
     def maybe_finalize_async_calls(self, blocking: bool = False, no_dist: bool = False) -> List[int]:
         call_idx_finalized: List[int] = []
         while self.async_calls:
-            next_async_done = self.async_calls[0].async_caller.is_current_async_call_done(blocking, no_dist)
+            try:
+                next_async_done = self.async_calls[0].async_caller.is_current_async_call_done(blocking, no_dist)
+            except BaseException:
+                # Fail closed: discard the failed save so finalize_fns (.metadata / latest_checkpointed_iteration.txt)
+                # and post_save hooks NEVER run on a partial/failed distcp write.
+                failed_item = self.async_calls.popleft()
+                self._post_finalize_fns.pop(failed_item.idx, None)
+                failed_item.async_caller.close(abort=True)
+                raise
             if not next_async_done:
                 break
             call_idx, _, async_request = self.async_calls.popleft()
@@ -789,8 +845,31 @@ def install_forkfree_async_ckpt(*, force: bool = False) -> bool:
         fs_async.FileSystemWriterAsync.preload_tensors = staticmethod(_forkfree_preload_tensors)
         mt_async.init_persistent_async_worker = _forkfree_init_persistent_async_worker
 
+        global _ATEXIT_REGISTERED
+        if not _ATEXIT_REGISTERED:
+            atexit.register(_drain_local_async_threads_on_exit)
+            _ATEXIT_REGISTERED = True
+
         _INSTALLED = True
         rank = dist.get_rank() if dist.is_initialized() else 0
         if rank == 0:
             logger.info("[WAVE2-ASYNC-CKPT] Installed fork-free Host-RAM threaded async distcp writer (pid=%d)", os.getpid())
         return True
+
+
+def _drain_local_async_threads_on_exit() -> None:
+    """Last-resort process exit guard: join any local writer thread without invoking collective dist ops."""
+    try:
+        import megatron.training.async_utils as mt_async
+    except Exception:
+        return
+    q = getattr(mt_async, "_async_calls_queue", None)
+    if q is None or not hasattr(q, "async_calls"):
+        return
+    for item in list(q.async_calls):
+        caller = getattr(item, "async_caller", None)
+        if caller is not None and hasattr(caller, "close"):
+            try:
+                caller.close(abort=False)
+            except Exception:
+                pass

@@ -324,7 +324,24 @@ def parse_args_and_get_parser(
 
     if backend == "megatron":
         previous_arg_names = set(vars(args))
-        megatron_validate_args(args)
+        from miles.backends.megatron_utils import async_ckpt as _async_ckpt
+
+        preserve_forkfree_async = _async_ckpt.should_preserve_async_save_without_persistent_worker(args)
+        if preserve_forkfree_async:
+            # Megatron validate_args() disables --async-save when --use-persistent-ckpt-worker is False.
+            # Temporarily satisfy that single check so all other Megatron async_save assertions still execute
+            # while keeping args.use_persistent_ckpt_worker=False for our in-process fork-free threaded writer.
+            args.use_persistent_ckpt_worker = True
+        try:
+            megatron_validate_args(args)
+        finally:
+            if preserve_forkfree_async:
+                args.use_persistent_ckpt_worker = False
+        if preserve_forkfree_async and args.async_save:
+            logger.info(
+                "[WAVE2-ASYNC-CKPT] Preserved --async-save=True without --use-persistent-ckpt-worker "
+                "(MILES_FORKFREE_ASYNC_SAVE=1)."
+            )
         validate_lora_args_after_megatron(args)
 
         # always use varlen

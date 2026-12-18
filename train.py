@@ -99,7 +99,11 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             await actor_model.log_memory()
 
     async def save(rollout_id, force_sync=False):
-        force_sync = force_sync or rollout_id == args.num_rollout - 1
+        is_debug_exit_step = (
+            args.debug_exit_after_rollout is not None
+            and (rollout_id - args.start_rollout_id + 1) >= args.debug_exit_after_rollout
+        )
+        force_sync = force_sync or rollout_id == args.num_rollout - 1 or is_debug_exit_step
 
         async def save_training_model(model):
             if args.use_critic and args.offload_train:
@@ -202,6 +206,11 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 rollout_id,
             )
             break
+
+    # Explicitly drain any in-flight async saves before normal loop exit so finalize/post-save errors propagate.
+    await actor_model.finalize_pending_async_save(terminate=True)
+    if args.use_critic:
+        await critic_model.finalize_pending_async_save(terminate=True)
 
 
 if __name__ == "__main__":

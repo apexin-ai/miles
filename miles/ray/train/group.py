@@ -173,6 +173,10 @@ class TrainerController:
         return cell
 
     async def dispose(self) -> None:
+        try:
+            await self.finalize_pending_async_save(terminate=True, raise_on_error=False)
+        except Exception:
+            logger.exception("Error while draining pending async save during TrainerController.dispose()")
         if (disposer := self._watcher_disposer) is not None:
             await disposer()
             self._watcher_disposer = None
@@ -413,6 +417,22 @@ class TrainerController:
             lambda _: self._execute_first_alive("save_model", rollout_id=rollout_id, force_sync=force_sync),
             max_attempts=_RETRY_MAX_ATTEMPTS,
         )
+
+    async def finalize_pending_async_save(self, terminate: bool = False, *, raise_on_error: bool = True) -> None:
+        """Drain any in-flight async checkpoint saves across all alive cells."""
+        if not getattr(getattr(self.args, "backend", None), "async_save", False):
+            return
+        if not any(c.is_alive for c in self._cells):
+            return
+        _, outputs = await self._execute_all_alive_and_catch(
+            "finalize_pending_async_save",
+            check_recoverable=False,
+            terminate=terminate,
+        )
+        if raise_on_error:
+            first_err = _first_exception(outputs)
+            if first_err is not None:
+                raise first_err
 
     async def export_hf(self, rollout_id: int, path: str) -> None:
         """Export current weights as an HF checkpoint. Only cell 0 exports to avoid file write conflicts."""

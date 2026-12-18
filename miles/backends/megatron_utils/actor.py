@@ -453,7 +453,22 @@ class MegatronTrainRayActor(TrainRayActor):
 
         from miles.backends.megatron_utils import async_ckpt as _async_ckpt
 
-        if _async_ckpt.is_enabled(async_save_requested=bool(self.args.backend.async_save)):
+        if self.args.backend.async_save:
+            if _async_ckpt.is_enabled(async_save_requested=True):
+                installed = _async_ckpt.install_forkfree_async_ckpt()
+                if not installed and not getattr(self.args.backend, "use_persistent_ckpt_worker", False):
+                    logger.warning(
+                        "[WAVE2-ASYNC-CKPT] Failed to install fork-free async writer without "
+                        "--use-persistent-ckpt-worker; disabling async_save (fail-closed)."
+                    )
+                    self.args.backend.async_save = False
+            elif not getattr(self.args.backend, "use_persistent_ckpt_worker", False):
+                logger.warning(
+                    "[WAVE2-ASYNC-CKPT] MILES_FORKFREE_ASYNC_SAVE is disabled without "
+                    "--use-persistent-ckpt-worker; disabling async_save (fail-closed)."
+                )
+                self.args.backend.async_save = False
+        elif _async_ckpt.is_enabled(async_save_requested=False):
             _async_ckpt.install_forkfree_async_ckpt()
 
         # empty cache after initialization
@@ -479,11 +494,15 @@ class MegatronTrainRayActor(TrainRayActor):
             if self.args.update_weights_interval == 1:
                 self.weights_backuper.backup("rollout_actor")
 
-    def _finalize_pending_async_save(self) -> None:
+    def _finalize_pending_async_save(self, *, terminate: bool = False) -> None:
         if not self.args.backend.async_save:
             return
 
-        maybe_finalize_async_save(blocking=True)
+        maybe_finalize_async_save(blocking=True, terminate=terminate)
+
+    def finalize_pending_async_save(self, terminate: bool = False) -> None:
+        """Collectively block until any in-flight async checkpoint save finishes and runs post-save hooks."""
+        self._finalize_pending_async_save(terminate=terminate)
 
     def _poll_pending_async_save(self) -> None:
         if not self.args.backend.async_save:
