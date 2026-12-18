@@ -453,23 +453,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
         from miles.backends.megatron_utils import async_ckpt as _async_ckpt
 
-        if self.args.backend.async_save:
-            if _async_ckpt.is_enabled(async_save_requested=True):
-                installed = _async_ckpt.install_forkfree_async_ckpt()
-                if not installed and not getattr(self.args.backend, "use_persistent_ckpt_worker", False):
-                    logger.warning(
-                        "[WAVE2-ASYNC-CKPT] Failed to install fork-free async writer without "
-                        "--use-persistent-ckpt-worker; disabling async_save (fail-closed)."
-                    )
-                    self.args.backend.async_save = False
-            elif not getattr(self.args.backend, "use_persistent_ckpt_worker", False):
-                logger.warning(
-                    "[WAVE2-ASYNC-CKPT] MILES_FORKFREE_ASYNC_SAVE is disabled without "
-                    "--use-persistent-ckpt-worker; disabling async_save (fail-closed)."
-                )
-                self.args.backend.async_save = False
-        elif _async_ckpt.is_enabled(async_save_requested=False):
-            _async_ckpt.install_forkfree_async_ckpt()
+        self._init_forkfree_async_ckpt(_async_ckpt)
 
         # empty cache after initialization
         clear_memory()
@@ -493,6 +477,32 @@ class MegatronTrainRayActor(TrainRayActor):
             # Create rollout_actor as a copy of current actor
             if self.args.update_weights_interval == 1:
                 self.weights_backuper.backup("rollout_actor")
+
+    def _disable_async_save_fail_closed(self) -> None:
+        if hasattr(self.args.backend, "force_all_mutable"):
+            with self.args.backend.force_all_mutable():
+                self.args.backend.async_save = False
+        else:
+            self.args.backend.async_save = False
+
+    def _init_forkfree_async_ckpt(self, async_ckpt_mod) -> None:
+        if self.args.backend.async_save:
+            if async_ckpt_mod.is_enabled(async_save_requested=True):
+                installed = async_ckpt_mod.install_forkfree_async_ckpt()
+                if not installed and not getattr(self.args.backend, "use_persistent_ckpt_worker", False):
+                    logger.warning(
+                        "[WAVE2-ASYNC-CKPT] Failed to install fork-free async writer without "
+                        "--use-persistent-ckpt-worker; disabling async_save (fail-closed)."
+                    )
+                    self._disable_async_save_fail_closed()
+            elif not getattr(self.args.backend, "use_persistent_ckpt_worker", False):
+                logger.warning(
+                    "[WAVE2-ASYNC-CKPT] MILES_FORKFREE_ASYNC_SAVE is disabled without "
+                    "--use-persistent-ckpt-worker; disabling async_save (fail-closed)."
+                )
+                self._disable_async_save_fail_closed()
+        elif async_ckpt_mod.is_enabled(async_save_requested=False):
+            async_ckpt_mod.install_forkfree_async_ckpt()
 
     def _finalize_pending_async_save(self, *, terminate: bool = False) -> None:
         if not self.args.backend.async_save:
@@ -521,6 +531,7 @@ class MegatronTrainRayActor(TrainRayActor):
             logger.info("sleep() called while already offloaded; skipping")
             return
 
+        self._finalize_pending_async_save()
         self._clear_quantized_weight_workspaces()
         clear_memory(clear_host_memory=True)
         print_memory("before offload model")

@@ -922,3 +922,141 @@ def test_v19_atexit_drain_joins_local_writer_thread_and_train_py_wiring():
     actor_src = (Path(__file__).resolve().parent.parent / "miles" / "backends" / "megatron_utils" / "actor.py").read_text()
     assert "def finalize_pending_async_save(" in actor_src
     assert "disabling async_save (fail-closed)" in actor_src
+
+
+def test_v19_actor_init_fail_closed_with_real_megatron_args_namespace(monkeypatch):
+    """P0-V19-MILES-01: real immutable MegatronArgsNamespace safely disables async_save on both fail-closed paths."""
+    from types import SimpleNamespace
+    from miles.backends.megatron_utils import async_ckpt
+    from miles.backends.megatron_utils.actor import MegatronTrainRayActor
+    from miles.backends.megatron_utils.megatron_config import MegatronArgsNamespace
+
+    def _make_actor(*, async_save: bool = True, persistent: bool = False):
+        backend = MegatronArgsNamespace(async_save=async_save, use_persistent_ckpt_worker=persistent)
+        # Prove backend is genuinely immutable before our helper runs
+        with pytest.raises(AttributeError, match="immutable"):
+            backend.async_save = not async_save
+        actor = MegatronTrainRayActor.__new__(MegatronTrainRayActor)
+        actor.args = SimpleNamespace(backend=backend)
+        return actor
+
+    # Branch 1: forkfree enabled, install_forkfree_async_ckpt() returns False -> fail-closed disables async_save
+    monkeypatch.setenv("MILES_FORKFREE_ASYNC_SAVE", "1")
+    a1 = _make_actor(async_save=True, persistent=False)
+    with mock.patch.object(async_ckpt, "install_forkfree_async_ckpt", return_value=False):
+        a1._init_forkfree_async_ckpt(async_ckpt)
+    assert a1.args.backend.async_save is False
+
+    # Branch 2: forkfree explicitly disabled without persistent worker -> fail-closed disables async_save
+    monkeypatch.setenv("MILES_FORKFREE_ASYNC_SAVE", "0")
+    a2 = _make_actor(async_save=True, persistent=False)
+    a2._init_forkfree_async_ckpt(async_ckpt)
+    assert a2.args.backend.async_save is False
+
+    # Control: persistent worker explicitly enabled with forkfree disabled -> preserves async_save=True
+    a3 = _make_actor(async_save=True, persistent=True)
+    a3._init_forkfree_async_ckpt(async_ckpt)
+    assert a3.args.backend.async_save is True
+
+
+def test_v19_actor_sleep_drains_async_save_before_destroying_process_groups():
+    """P1-V19-MILES-02: MegatronTrainRayActor.sleep() drains pending async saves BEFORE destroy_process_groups()."""
+    from types import SimpleNamespace
+    from miles.backends.megatron_utils import actor as actor_mod
+
+    order = []
+    actor = actor_mod.MegatronTrainRayActor.__new__(actor_mod.MegatronTrainRayActor)
+    actor.args = SimpleNamespace(
+        offload_train=True,
+        rematerialize_param_from_master_weight=False,
+        lora_rank=0,
+        lora_adapter_path=None,
+        backend=SimpleNamespace(async_save=True),
+    )
+    actor.role = "actor"
+    actor._asleep = False
+    actor._last_rollout_id = None
+    actor._finalize_pending_async_save = lambda *a, **kw: order.append("finalize_async_save")
+    actor._clear_quantized_weight_workspaces = lambda: order.append("clear_quant_ws")
+
+    # Call the unwrapped sleep method directly (bypassing @with_logs/@timer wrappers if present)
+    sleep_fn = actor_mod.MegatronTrainRayActor.sleep
+    while hasattr(sleep_fn, "__wrapped__"):
+        sleep_fn = sleep_fn.__wrapped__
+
+    fake_tms = SimpleNamespace(pause=lambda *a, **kw: order.append("tms_pause"))
+    with mock.patch.object(actor_mod, "clear_memory", side_effect=lambda *a, **kw: order.append("clear_memory")), \
+         mock.patch.object(actor_mod, "print_memory", side_effect=lambda *a, **kw: None), \
+         mock.patch.object(actor_mod, "is_first_replica_megatron_main_rank", return_value=False), \
+         mock.patch.object(actor_mod, "destroy_process_groups", side_effect=lambda: order.append("destroy_pg")), \
+         mock.patch.object(actor_mod, "lora_rollout_enabled", return_value=False), \
+         mock.patch.object(actor_mod, "torch_memory_saver", fake_tms):
+        sleep_fn(actor)
+
+    assert "finalize_async_save" in order
+    assert "destroy_pg" in order
+    assert "tms_pause" in order
+    assert order.index("finalize_async_save") < order.index("clear_quant_ws")
+    assert order.index("finalize_async_save") < order.index("destroy_pg")
+    assert order.index("finalize_async_save") < order.index("tms_pause")
+
+
+def test_v19_train_async_debug_exit_force_sync_and_explicit_drain(monkeypatch):
+    """P1-V19-MILES-03: train_async.py sets force_sync on debug_exit_after_rollout and explicitly drains on loop exit."""
+    import asyncio
+    import train_async as train_async_driver
+    from tests.fast.test_train_async import _install_driver_fakes, _make_args, _startup_info
+    from miles.utils.async_utils import with_disposer
+
+    events: list[str] = []
+    args = _make_args(num_rollout=5, save_interval=1, debug_exit_after_rollout=1)
+    components = _install_driver_fakes(monkeypatch, args, events)
+
+    save_calls = []
+    orig_save = components.actor_model.save_model
+
+    async def _recording_save(rollout_id: int, force_sync: bool = False) -> None:
+        save_calls.append((rollout_id, force_sync))
+        await orig_save(rollout_id, force_sync=force_sync)
+
+    components.actor_model.save_model = _recording_save
+
+    asyncio.run(with_disposer(train_async_driver.train, _startup_info(args)))
+
+    assert save_calls == [(0, True)]
+    assert getattr(components.actor_model, "finalized_async_saves", []) == [True]
+
+
+def test_v19_trainer_controller_dispose_enforces_bounded_timeout(monkeypatch):
+    """P2-V19-MILES-04: TrainerController.dispose() bounds finalize wait via MILES_ASYNC_SAVE_DISPOSE_TIMEOUT_SEC."""
+    import asyncio
+    from types import SimpleNamespace
+    from miles.ray.train.group import TrainerController
+
+    monkeypatch.setenv("MILES_ASYNC_SAVE_DISPOSE_TIMEOUT_SEC", "0.05")
+
+    class _HungCell:
+        cell_index = 0
+        is_alive = True
+
+        async def execute(self, fn_name: str, **kwargs):
+            await asyncio.sleep(5.0)
+            return [None]
+
+    async def _run():
+        g = TrainerController.__new__(TrainerController)
+        g.args = SimpleNamespace(backend=SimpleNamespace(async_save=True))
+        g._cells_by_id = {"c0": _HungCell()}
+        watcher_stopped = []
+
+        async def _stop_watcher():
+            watcher_stopped.append(True)
+
+        g._watcher_disposer = _stop_watcher
+        t0 = time.perf_counter()
+        await g.dispose()
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 1.0, f"dispose() hung for {elapsed:.2f}s instead of timing out!"
+        assert watcher_stopped == [True]
+
+    asyncio.run(_run())

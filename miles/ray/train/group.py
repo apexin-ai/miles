@@ -1,4 +1,5 @@
 import asyncio
+import os
 import logging
 import time
 from collections.abc import Iterator, Sequence
@@ -173,8 +174,16 @@ class TrainerController:
         return cell
 
     async def dispose(self) -> None:
+        raw_timeout = float(os.environ.get("MILES_ASYNC_SAVE_DISPOSE_TIMEOUT_SEC", "600"))
+        dispose_timeout = raw_timeout if raw_timeout > 0 else None
         try:
-            await self.finalize_pending_async_save(terminate=True, raise_on_error=False)
+            await self.finalize_pending_async_save(terminate=True, raise_on_error=False, timeout=dispose_timeout)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Timed out after %.1fs waiting for pending async save during TrainerController.dispose(); "
+                "proceeding with teardown.",
+                dispose_timeout or 0.0,
+            )
         except Exception:
             logger.exception("Error while draining pending async save during TrainerController.dispose()")
         if (disposer := self._watcher_disposer) is not None:
@@ -418,17 +427,24 @@ class TrainerController:
             max_attempts=_RETRY_MAX_ATTEMPTS,
         )
 
-    async def finalize_pending_async_save(self, terminate: bool = False, *, raise_on_error: bool = True) -> None:
+    async def finalize_pending_async_save(
+        self,
+        terminate: bool = False,
+        *,
+        raise_on_error: bool = True,
+        timeout: float | None = None,
+    ) -> None:
         """Drain any in-flight async checkpoint saves across all alive cells."""
         if not getattr(getattr(self.args, "backend", None), "async_save", False):
             return
         if not any(c.is_alive for c in self._cells):
             return
-        _, outputs = await self._execute_all_alive_and_catch(
+        coro = self._execute_all_alive_and_catch(
             "finalize_pending_async_save",
             check_recoverable=False,
             terminate=terminate,
         )
+        _, outputs = await (asyncio.wait_for(coro, timeout=timeout) if timeout is not None else coro)
         if raise_on_error:
             first_err = _first_exception(outputs)
             if first_err is not None:

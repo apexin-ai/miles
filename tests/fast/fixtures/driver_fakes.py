@@ -139,6 +139,11 @@ class FakeTrainingModel:
         self.train_started[rollout_id].set()
         return self.train_outputs.get(rollout_id, f"{self.role}-values-{rollout_id}")
 
+    async def finalize_pending_async_save(self, terminate: bool = False) -> None:
+        if not hasattr(self, "finalized_async_saves"):
+            self.finalized_async_saves = []
+        self.finalized_async_saves.append(terminate)
+
     async def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
         self.events.append(f"{self.role}_save:{rollout_id}")
         self.saved.append(rollout_id)

@@ -137,7 +137,11 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
 
         external_save = args.save_trigger_sentinel is not None and os.path.exists(args.save_trigger_sentinel)
         if external_save or should_save(args, rollout_id, num_rollout_per_epoch):
-            force_sync = external_save or rollout_id == args.num_rollout - 1
+            is_debug_exit_step = (
+                args.debug_exit_after_rollout is not None
+                and (rollout_id - args.start_rollout_id + 1) >= args.debug_exit_after_rollout
+            )
+            force_sync = external_save or rollout_id == args.num_rollout - 1 or is_debug_exit_step
             await save_training_model(actor_model, rollout_id, force_sync)
             if args.use_critic:
                 await save_training_model(critic_model, rollout_id, force_sync)
@@ -178,6 +182,11 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 rollout_id,
             )
             break
+
+    # Explicitly drain any in-flight async saves before normal loop exit so finalize/post-save errors propagate.
+    await actor_model.finalize_pending_async_save(terminate=True)
+    if args.use_critic:
+        await critic_model.finalize_pending_async_save(terminate=True)
 
 
 if __name__ == "__main__":
