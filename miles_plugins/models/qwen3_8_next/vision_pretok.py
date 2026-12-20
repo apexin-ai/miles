@@ -7,18 +7,21 @@ loads the images and builds the three tensors the vision provider takes (``pixel
 microbatch must carry positions, so the model can check each row against its own tokens.
 
 The offline converter and the training-time loader both use ``load_images`` / ``image_pad_counts``, so N is the
-same in both: images are resized by the same function as the dataset path of image SFT (miles'
-``process_vision_info``, i.e. qwen_vl_utils with the processor's patch size).
+same in both: ``load_images`` decodes raw RGB PIL images (RGBA composited onto white, matching
+``qwen_vl_utils.vision_process.to_rgb``) and lets the checkpoint's native ``processor.image_processor`` perform
+the single canonical resize — avoiding double-resize rounding drift on small (<65,536 px) images.
 """
 
 import hashlib
+import io
 import json
 from functools import lru_cache
 from pathlib import Path
 
 import torch
+from PIL import Image
 
-from miles.utils.processing_utils import load_processor, process_vision_info
+from miles.utils.processing_utils import load_processor
 from miles_plugins.models.qwen3_8_next.vision_inputs import image_rope_positions, text_rope_positions
 
 
@@ -40,21 +43,34 @@ def _entry_path(entry) -> tuple[str, str | None]:
     return entry["path"], entry.get("sha256")
 
 
+def _open_rgb(raw: bytes) -> Image.Image:
+    """Decode raw image bytes to an in-memory RGB PIL image (white-background RGBA composite)."""
+    with Image.open(io.BytesIO(raw)) as pil_image:
+        if pil_image.mode == "RGBA":
+            white = Image.new("RGB", pil_image.size, (255, 255, 255))
+            white.paste(pil_image, mask=pil_image.split()[3])
+            return white
+        return pil_image.convert("RGB").copy()
+
+
 def load_images(entries, processor):
-    """The resized PIL images of ``entries`` (paths, or {"path", "sha256"}), in order.
+    """The raw RGB PIL images of ``entries`` (paths, or {"path", "sha256"}), in order.
 
     A given sha256 must match the file's bytes: the pad counts in the row were computed from those bytes.
+    Reads each file once, verifies sha256 before decoding, and skips ``qwen_vl_utils.process_vision_info``
+    pre-resizing so ``processor.image_processor`` performs the single canonical resize (fixes double-resize
+    grid mismatch on small <65,536 px images seen in V19 data_gate).
     """
-    content = []
+    del processor
+    images = []
     for entry in entries:
         path, sha256 = _entry_path(entry)
+        raw = Path(path).read_bytes()
         if sha256 is not None:
-            actual = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+            actual = hashlib.sha256(raw).hexdigest()
             if actual != sha256:
                 raise ValueError(f"{path}: sha256 {actual} differs from the row's {sha256}")
-        content.append({"type": "image", "image": path})
-    media = process_vision_info([{"role": "user", "content": content}], processor)
-    images = media.get("images") or []
+        images.append(_open_rgb(raw))
     if len(images) != len(entries):
         raise ValueError(f"Resolved {len(images)} images for {len(entries)} image entries")
     return images

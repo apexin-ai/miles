@@ -141,7 +141,7 @@ def test_an_image_whose_bytes_changed_fails_before_it_is_used(tmp_path, monkeypa
     image = tmp_path / "a.png"
     image.write_bytes(b"new bytes")
     called = []
-    monkeypatch.setattr(vision_pretok, "process_vision_info", lambda *a, **k: called.append(1))
+    monkeypatch.setattr(vision_pretok, "_open_rgb", lambda raw: called.append(raw))
     with pytest.raises(ValueError, match="sha256"):
         vision_pretok.load_images([{"path": str(image), "sha256": hashlib.sha256(b"old bytes").hexdigest()}], None)
     assert not called
@@ -195,3 +195,66 @@ def test_text_positions_give_the_same_rope_as_plain_text_rope(monkeypatch, lengt
     actual = mrope(positions, [11, 11, 10])
     assert actual.shape == expected.shape
     assert torch.equal(actual, expected)
+
+
+def test_load_images_skips_double_resize_and_handles_rgba(tmp_path, monkeypatch):
+    """V19 regression: load_images reads each file once, skips process_vision_info, and composites RGBA onto white."""
+    from PIL import Image
+
+    small_rgb = tmp_path / "small.png"
+    Image.new("RGB", (273, 219), (10, 20, 30)).save(small_rgb)
+    small_rgba = tmp_path / "alpha.png"
+    rgba = Image.new("RGBA", (328, 127), (0, 0, 0, 0))
+    rgba.putpixel((0, 0), (200, 100, 50, 255))
+    rgba.save(small_rgba)
+
+    assert not hasattr(vision_pretok, "process_vision_info")
+    entries = [
+        {"path": str(small_rgb), "sha256": hashlib.sha256(small_rgb.read_bytes()).hexdigest()},
+        {"path": str(small_rgba), "sha256": hashlib.sha256(small_rgba.read_bytes()).hexdigest()},
+    ]
+    reads = []
+    real_read_bytes = Path.read_bytes
+
+    def counting_read_bytes(self):
+        reads.append(str(self))
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
+    loaded = vision_pretok.load_images(entries, None)
+    assert reads == [str(small_rgb), str(small_rgba)]
+    assert len(loaded) == 2
+    assert loaded[0].size == (273, 219) and loaded[0].mode == "RGB"
+    assert loaded[1].size == (328, 127) and loaded[1].mode == "RGB"
+    # Transparent pixel composited onto white background; opaque pixel preserved.
+    assert loaded[1].getpixel((10, 10)) == (255, 255, 255)
+    assert loaded[1].getpixel((0, 0)) == (200, 100, 50)
+
+
+@pytest.mark.parametrize(
+    ("wh", "expected_pads"),
+    [((273, 219), 72), ((328, 127), 65), ((330, 121), 70)],
+)
+def test_small_images_match_single_resize_pad_counts(tmp_path, wh, expected_pads):
+    """V19 Row 14 regression: small (<65,536 px) images match native Qwen2VLImageProcessor single-resize grids."""
+    from PIL import Image
+    from transformers import Qwen2VLImageProcessor
+
+    img_path = tmp_path / f"img_{wh[0]}x{wh[1]}.png"
+    Image.new("RGB", wh, (40, 80, 120)).save(img_path)
+    entries = [{"path": str(img_path), "sha256": hashlib.sha256(img_path.read_bytes()).hexdigest()}]
+    image_processor = Qwen2VLImageProcessor(
+        size={"shortest_edge": 65536, "longest_edge": 16777216},
+        patch_size=16,
+        temporal_patch_size=2,
+        merge_size=2,
+    )
+
+    class _Proc:
+        pass
+
+    proc = _Proc()
+    proc.image_processor = image_processor
+    loaded = vision_pretok.load_images(entries, proc)
+    _, grids = vision_pretok.image_tensors(loaded, proc)
+    assert vision_pretok.pad_counts(grids, 2) == [expected_pads]
