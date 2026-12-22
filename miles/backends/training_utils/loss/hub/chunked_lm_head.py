@@ -9,6 +9,7 @@ exact Megatron FP32 main_grad accumulation and DDP grad_added_to_main_grad hook 
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -443,6 +444,33 @@ def chunked_lm_head_fused_log_probs(
 
 _MTP_CE_INSTALLED = False
 _MTP_CE_LOGGED = False
+_MTP_CE_MISSING_LOGGED = False
+_MTP_CE_FALLBACK_HIT = False
+_MTP_CE_FALLBACK_LOGGED = False
+_MAIN_HEAD_CHUNKED_ACTIVE = False
+
+
+@contextmanager
+def chunked_lm_head_runtime_scope(main_active: bool):
+    """Track whether the active ``model()`` forward installed chunked main LM head."""
+    global _MAIN_HEAD_CHUNKED_ACTIVE
+    prev = _MAIN_HEAD_CHUNKED_ACTIVE
+    _MAIN_HEAD_CHUNKED_ACTIVE = bool(main_active)
+    try:
+        yield
+    finally:
+        _MAIN_HEAD_CHUNKED_ACTIVE = prev
+
+
+def is_chunked_mtp_runtime_active() -> bool:
+    """True iff chunked main LM head is active in the current forward, Patch 0008 MTP CE hook is
+    installed, and no unchunked MTP fallback has occurred (P1-KREV-01 fail-closed gate)."""
+    return (
+        is_mtp_enabled()
+        and _MAIN_HEAD_CHUNKED_ACTIVE
+        and _MTP_CE_INSTALLED
+        and not _MTP_CE_FALLBACK_HIT
+    )
 
 
 def chunked_mtp_ce(
@@ -464,7 +492,7 @@ def chunked_mtp_ce(
     skips wgrad) and ``mtp_detach_heads=False`` (accumulates wgrad into ``weight.main_grad`` when
     ``gradient_accumulation_fusion=True``).
     """
-    global _MTP_CE_LOGGED
+    global _MTP_CE_LOGGED, _MTP_CE_FALLBACK_HIT, _MTP_CE_FALLBACK_LOGGED
     weight = output_weight if output_weight is not None else output_layer.weight
     sp = bool(getattr(output_layer, "sequence_parallel", False))
     tp_size = dist.get_world_size(tp_group) if (tp_group is not None and dist.is_initialized()) else 1
@@ -478,6 +506,15 @@ def chunked_mtp_ce(
     )
     if not can_chunk:
         if fallback_fn is not None:
+            _MTP_CE_FALLBACK_HIT = True
+            if not _MTP_CE_FALLBACK_LOGGED:
+                _MTP_CE_FALLBACK_LOGGED = True
+                print(
+                    f"[CHUNKED-MTP-CE] Fallback to unchunked MTP CE (runtime_gather_output={runtime_gather_output}, "
+                    f"hidden={tuple(hidden.shape)}, labels={tuple(labels.shape)}); keeping full-logits reserve "
+                    f"(pid={os.getpid()})",
+                    flush=True,
+                )
             return fallback_fn(output_layer, hidden, output_weight, runtime_gather_output, labels, tp_group)
         raise ValueError(
             f"chunked_mtp_ce requires thd B=1 vocab-parallel inputs, got hidden={tuple(hidden.shape)}, "
@@ -516,15 +553,29 @@ def chunked_mtp_ce(
 
 def maybe_install_chunked_mtp_ce() -> bool:
     """Hook Megatron Patch 0008's ``_q38_checkpointed_mtp_ce`` to use chunked MTP CE when opted in."""
-    global _MTP_CE_INSTALLED
+    global _MTP_CE_INSTALLED, _MTP_CE_MISSING_LOGGED
     if _MTP_CE_INSTALLED or not is_mtp_enabled():
         return _MTP_CE_INSTALLED
     try:
         import megatron.core.transformer.multi_token_prediction as mtp_mod
     except Exception:
+        if not _MTP_CE_MISSING_LOGGED:
+            _MTP_CE_MISSING_LOGGED = True
+            print(
+                f"[CHUNKED-MTP-CE] Cannot import megatron multi_token_prediction; keeping full-logits reserve "
+                f"(pid={os.getpid()})",
+                flush=True,
+            )
         return False
     orig_fn = getattr(mtp_mod, "_q38_checkpointed_mtp_ce", None)
     if orig_fn is None:
+        if not _MTP_CE_MISSING_LOGGED:
+            _MTP_CE_MISSING_LOGGED = True
+            print(
+                f"[CHUNKED-MTP-CE] Patch 0008 _q38_checkpointed_mtp_ce missing; keeping full-logits reserve "
+                f"(pid={os.getpid()})",
+                flush=True,
+            )
         return False
 
     def _chunked_wrapper(output_layer, hidden, output_weight, runtime_gather_output, labels, tp_group):

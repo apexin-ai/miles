@@ -421,6 +421,29 @@ def test_k4_dedup_subset_process_groups_eliminates_redundant_tp_allreduce(monkey
     ar._DEDUP_GROUP_CACHE.clear()
 
 
+def test_k2_3_topk_reference_contract_and_gdn_t0_reference_cpu():
+    """Verify P2-KREV-01 deterministic tie/NaN comparator and P1-KREV-03 GDN T=0 reference shape/grad on CPU."""
+    row = torch.tensor([[5.0, 5.0, 5.0, 5.0, float("nan"), float("inf"), float("-inf"), float("nan")]])
+    vals, idxs = _ref_deterministic_topk_rows(row, 5)
+    assert idxs[0].tolist() == [4, 7, 5, 0, 1]
+    assert torch.isnan(vals[0, 0]) and torch.isnan(vals[0, 1]) and torch.isinf(vals[0, 2])
+    assert vals[0, 3].item() == 5.0 and vals[0, 4].item() == 5.0
+
+    # GDN T=0 reference path must produce valid empty outputs and zero wgrad for all 4 layouts
+    for gl, hl, dim in ((16, 32, 8192), (8, 16, 4096), (4, 8, 2048), (4, 12, 2560)):
+        qkv = torch.zeros((1, 0, dim), dtype=torch.float32, requires_grad=True)
+        w = torch.randn((dim, 4), dtype=torch.float32, requires_grad=True)
+        gv = (hl // gl) * 128
+        group_dim = 256 + gv
+        mixed = qkv.reshape(1, 0, dim) * (w.sum() * 0)
+        q2, k2, v2 = mixed.view(1, 0, gl, group_dim).split([128, 128, gv], dim=-1)
+        v2 = v2.reshape(1, 0, hl, 128)
+        assert q2.shape == (1, 0, gl, 128) and k2.shape == (1, 0, gl, 128) and v2.shape == (1, 0, hl, 128)
+        (q2.sum() + k2.sum() + v2.sum()).backward()
+        assert qkv.grad.shape == (1, 0, dim)
+        assert torch.all(w.grad == 0)
+
+
 # =============================================================================
 # 4. Stage 2A sm_103a GPU Numerical Parity Tests (auto-skipped on CPU CI)
 # =============================================================================
@@ -430,7 +453,7 @@ _BOUNDARY_TS = (0, 1, 7, 255, 256, 1025, 32768)
 
 @pytest.mark.skipif(not _sm103a_available(), reason="Requires sm_103a B300 GPU")
 @pytest.mark.parametrize("C", (2048, 2560))
-@pytest.mark.parametrize("T", (0, 1, 7, 255, 256, 1025))
+@pytest.mark.parametrize("T", (0, 1, 7, 255, 256, 1025, 32768))
 @pytest.mark.parametrize("precision", ("fp32", "bf16"))
 def test_gpu_k2_1_hc_fused_cuda_parity(C, T, precision, monkeypatch):
     from miles.kernels.hyper_connection import hc, hc_fused_cuda as hcu
@@ -469,6 +492,73 @@ def test_gpu_k2_1_hc_fused_cuda_parity(C, T, precision, monkeypatch):
 
 
 @pytest.mark.skipif(not _sm103a_available(), reason="Requires sm_103a B300 GPU")
+@pytest.mark.parametrize("C", (2048, 2560))
+@pytest.mark.parametrize("T", (0, 1, 7, 255, 256, 1025, 32768))
+def test_gpu_k2_1b_hc_combine_and_resadd_parity(C, T, monkeypatch):
+    """P2-KREV-03: verify C=2048/2560 hc_combine fwd/bwd and hc_fused_v2 resadd + save_z2 variants."""
+    from miles.kernels.hyper_connection import hc, hc_fused_cuda as hcu
+    from miles.kernels.hyper_connection.hc_fused_v2 import _HCMixInjectFusedV2
+
+    if not hcu.is_enabled():
+        pytest.skip("lib_hc_fused_cuda.so not built yet")
+    torch.manual_seed(142 + C + T)
+    n, R, eps = 4, 256, 1e-6
+
+    # 1. hc_combine forward + backward parity (C=2048 uses CUDA combine_fwd + combine_bwd)
+    x = torch.randn(T, n * C, device="cuda", dtype=torch.bfloat16)
+    out_sub = torch.randn(T, C, device="cuda", dtype=torch.bfloat16)
+    h_post = torch.randn(T, n, device="cuda", dtype=torch.float32) * 0.25
+    dy = torch.randn(T, n * C, device="cuda", dtype=torch.bfloat16)
+
+    def _run_combine(use_cuda: bool):
+        monkeypatch.setenv("MILES_HC_CUDA", "1" if use_cuda else "0")
+        xi = x.detach().clone().requires_grad_(True)
+        oi = out_sub.detach().clone().requires_grad_(True)
+        hi = h_post.detach().clone().requires_grad_(True)
+        if T == 0:
+            y = xi + (hi.unsqueeze(-1) * oi.float().unsqueeze(1)).reshape(0, n * C).to(torch.bfloat16)
+        else:
+            y = hc.hc_combine(xi, oi, hi, n, fused=True)
+        (y * dy).sum().backward()
+        return y, xi.grad, oi.grad, hi.grad
+
+    c_ref = _run_combine(False)
+    c_cu = _run_combine(True)
+    for idx, (a, b) in enumerate(zip(c_cu, c_ref, strict=True)):
+        torch.testing.assert_close(a.float(), b.float(), atol=2e-2, rtol=2e-2, msg=f"HC combine mismatch {idx} C={C} T={T}")
+
+    # 2. hc_fused_v2 resadd + save_z2=True/False parity (small/medium T)
+    if T <= 1025:
+        w = torch.randn(n * C, device="cuda", dtype=torch.bfloat16) * 0.1
+        wd = torch.randn(R, n * C, device="cuda", dtype=torch.bfloat16) * 0.02
+        wu = torch.randn(n * C, R, device="cuda", dtype=torch.bfloat16) * 0.02
+        wi = torch.randn(n, n * C, device="cuda", dtype=torch.bfloat16) * 0.02
+        res_in = torch.randn(T, n * C, device="cuda", dtype=torch.bfloat16)
+        dm = torch.randn(T, C, device="cuda", dtype=torch.bfloat16)
+        dh = torch.randn(T, n, device="cuda", dtype=torch.float32)
+        for save_z2 in (False, True):
+            def _run_resadd(use_cuda: bool):
+                monkeypatch.setenv("MILES_HC_CUDA", "1" if use_cuda else "0")
+                xi = x.detach().clone().requires_grad_(True)
+                ri = res_in.detach().clone().requires_grad_(True)
+                wi_n = w.detach().clone().requires_grad_(True)
+                wdi = wd.detach().clone().requires_grad_(True)
+                wui = wu.detach().clone().requires_grad_(True)
+                wii = wi.detach().clone().requires_grad_(True)
+                mix, hp = _HCMixInjectFusedV2.apply(xi, wi_n, wdi, wui, wii, n, eps, "fp32", ri, save_z2)
+                (mix * dm).sum().add((hp * dh).sum()).backward()
+                return mix, hp, xi.grad, ri.grad, wi_n.grad, wdi.grad, wui.grad, wii.grad
+
+            r_ref = _run_resadd(False)
+            r_cu = _run_resadd(True)
+            for idx, (a, b) in enumerate(zip(r_cu, r_ref, strict=True)):
+                torch.testing.assert_close(
+                    a.float(), b.float(), atol=2e-2, rtol=2e-2,
+                    msg=f"HC resadd(save_z2={save_z2}) mismatch {idx} C={C} T={T}",
+                )
+
+
+@pytest.mark.skipif(not _sm103a_available(), reason="Requires sm_103a B300 GPU")
 @pytest.mark.parametrize("E", (256, 512))
 @pytest.mark.parametrize("T", (0, 1, 7, 255, 256, 1025, 32768))
 def test_gpu_k2_2_bool_col_sum_bit_exact(E, T):
@@ -483,6 +573,22 @@ def test_gpu_k2_2_bool_col_sum_bit_exact(E, T):
     assert torch.equal(out, ref)
 
 
+def _ref_deterministic_topk_rows(rows_cpu: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reference implementing moe_topk's strict total order: NaN > finite, higher value > lower, lower index breaks ties."""
+    import math
+
+    vals_out = []
+    idx_out = []
+    for row in rows_cpu.tolist():
+        ranked = sorted(
+            range(len(row)),
+            key=lambda i: (0 if math.isnan(row[i]) else 1, 0.0 if math.isnan(row[i]) else -row[i], i),
+        )[:k]
+        vals_out.append([row[i] for i in ranked])
+        idx_out.append(ranked)
+    return torch.tensor(vals_out, dtype=torch.float32), torch.tensor(idx_out, dtype=torch.long)
+
+
 @pytest.mark.skipif(not _sm103a_available(), reason="Requires sm_103a B300 GPU")
 @pytest.mark.parametrize("E,K", ((256, 8), (256, 1), (256, 16), (512, 10)))
 @pytest.mark.parametrize("T", (0, 1, 7, 255, 256, 1025, 32768))
@@ -493,20 +599,35 @@ def test_gpu_k2_3_moe_topk_bit_exact(E, K, T):
         pytest.skip("lib_moe_topk512.so not built yet")
     torch.manual_seed(200 + E + K + T)
     scores = torch.randn((T, E), device="cuda", dtype=torch.float32)
+    # 1. Strictly unique finite rows: exact match against torch.topk on both values and indices
+    s_clean = scores.clone().requires_grad_(True)
+    v_clean_cu, i_clean_cu = mrf.fast_topk(s_clean, K, dim=1)
+    s_clean_ref = scores.clone().requires_grad_(True)
+    v_clean_ref, i_clean_ref = torch.topk(s_clean_ref, K, dim=1)
+    assert torch.equal(v_clean_cu, v_clean_ref)
+    assert torch.equal(i_clean_cu, i_clean_ref)
     if T > 0:
-        # Inject exact ties on row 0 to verify deterministic lower-index tie breaking
-        scores[0, :4] = 5.0
+        g = torch.randn_like(v_clean_cu)
+        (v_clean_cu * g).sum().backward()
+        (v_clean_ref * g).sum().backward()
+        assert torch.equal(s_clean.grad, s_clean_ref.grad)
+
+    # 2. P2-KREV-01: explicit deterministic tie/NaN/Inf contract check on edge rows
     if T >= 7:
-        # Inject +/-inf and NaN on rows 1..2 to verify strict total order matching torch.topk
-        scores[1, 3] = float("inf")
-        scores[1, 17] = float("-inf")
-        scores[2, 5] = float("nan")
-        scores[2, 130] = float("nan")
-    v_cu, i_cu = mrf.fast_topk(scores, K, dim=1)
-    v_ref, i_ref = torch.topk(scores, K, dim=1)
-    assert torch.equal(torch.isnan(v_cu), torch.isnan(v_ref))
-    assert torch.equal(v_cu[~torch.isnan(v_cu)], v_ref[~torch.isnan(v_ref)])
-    assert torch.equal(i_cu, i_ref)
+        edge = scores[:3].clone()
+        edge[0, :4] = 5.0
+        edge[1, 3] = float("inf")
+        edge[1, 17] = float("-inf")
+        edge[2, 5] = float("nan")
+        edge[2, 130] = float("nan")
+        v_cu, i_cu = mrf.fast_topk(edge, K, dim=1)
+        v_exp, i_exp = _ref_deterministic_topk_rows(edge.cpu(), K)
+        v_cu_cpu, i_cu_cpu = v_cu.cpu(), i_cu.cpu()
+        assert torch.equal(torch.isnan(v_cu_cpu), torch.isnan(v_exp))
+        assert torch.equal(v_cu_cpu[~torch.isnan(v_cu_cpu)], v_exp[~torch.isnan(v_exp)])
+        assert torch.equal(i_cu_cpu, i_exp)
+        for r in range(3):
+            assert len(set(i_cu_cpu[r].tolist())) == K
 
 
 @pytest.mark.skipif(not _sm103a_available(), reason="Requires sm_103a B300 GPU")
@@ -556,21 +677,28 @@ def test_gpu_k2_5_gdn_conv1d_split_qkv_parity(gl, hl, dim, cu_dtype, T):
     dq, dk, dv = torch.randn_like(q1), torch.randn_like(k1), torch.randn_like(v1)
     (q1 * dq).sum().add((k1 * dk).sum()).add((v1 * dv).sum()).backward()
 
-    # Exact PyTorch reference per segment
+    # Exact PyTorch reference per segment (P1-KREV-03: explicit group_dim & autograd-connected T=0 path)
     qkv2 = qkv.clone().requires_grad_(True)
     w2 = w.clone().requires_grad_(True)
-    segs = [(0, T)] if cu is None else [(int(cu[i]), int(cu[i + 1])) for i in range(cu.numel() - 1)]
-    parts = []
-    for s, e in segs:
-        if e <= s:
-            continue
-        seg_x = qkv2[:, s:e, :].float().transpose(1, 2)  # [1, dim, L]
-        seg_x = F.pad(seg_x, (3, 0))
-        conv_out = F.conv1d(seg_x, w2.float().unsqueeze(1), groups=dim)
-        parts.append(F.silu(conv_out).transpose(1, 2).to(torch.bfloat16))
-    mixed = torch.cat(parts, dim=1) if parts else torch.empty_like(qkv2)
     gv = (hl // gl) * 128
-    q2, k2, v2 = mixed.view(1, T, gl, -1).split([128, 128, gv], dim=-1)
+    group_dim = 256 + gv
+    if T == 0:
+        assert q1.shape == (1, 0, gl, 128) and k1.shape == (1, 0, gl, 128) and v1.shape == (1, 0, hl, 128)
+        assert qkv1.grad.shape == (1, 0, dim)
+        assert torch.all(w1.grad == 0)
+        mixed = qkv2.reshape(1, 0, dim) * (w2.sum() * 0)
+    else:
+        segs = [(0, T)] if cu is None else [(int(cu[i]), int(cu[i + 1])) for i in range(cu.numel() - 1)]
+        parts = []
+        for s, e in segs:
+            if e <= s:
+                continue
+            seg_x = qkv2[:, s:e, :].float().transpose(1, 2)  # [1, dim, L]
+            seg_x = F.pad(seg_x, (3, 0))
+            conv_out = F.conv1d(seg_x, w2.float().unsqueeze(1), groups=dim)
+            parts.append(F.silu(conv_out).transpose(1, 2).to(torch.bfloat16))
+        mixed = torch.cat(parts, dim=1) if parts else (qkv2.reshape(1, 0, dim) * (w2.sum() * 0))
+    q2, k2, v2 = mixed.view(1, T, gl, group_dim).split([128, 128, gv], dim=-1)
     v2 = v2.reshape(1, T, hl, 128)
     (q2 * dq).sum().add((k2 * dk).sum()).add((v2 * dv).sum()).backward()
 

@@ -186,6 +186,60 @@ def test_k3_allow_mtp_default_off_and_install_hook(monkeypatch):
     )
     assert res == "orig" and len(called_orig) == 1
     monkeypatch.setattr(clh, "_MTP_CE_INSTALLED", False)
+    monkeypatch.setattr(clh, "_MTP_CE_FALLBACK_HIT", False)
+
+
+def test_k3_k4_adaptive_recompute_chunked_mtp_fail_closed_gate(monkeypatch):
+    """P1-KREV-01: adaptive_recompute must keep full-logits reserve unless main head is active,
+    Patch 0008 hook is installed, and no MTP fallback occurred."""
+    import sys
+    from miles.kernels import adaptive_recompute as ar
+
+    monkeypatch.setenv("MILES_CHUNKED_LM_HEAD", "1")
+    monkeypatch.setenv("MILES_CHUNKED_LM_HEAD_ALLOW_MTP", "1")
+    monkeypatch.setattr(clh, "_MTP_CE_INSTALLED", False)
+    monkeypatch.setattr(clh, "_MTP_CE_FALLBACK_HIT", False)
+    monkeypatch.setattr(clh, "_MAIN_HEAD_CHUNKED_ACTIVE", False)
+
+    # 1. Env flags ON, Patch 0008 missing -> maybe_install returns False and adaptive_recompute stays fail-closed
+    fake_mtp_no_patch = types.ModuleType("megatron.core.transformer.multi_token_prediction")
+    monkeypatch.setitem(sys.modules, "megatron", types.ModuleType("megatron"))
+    monkeypatch.setitem(sys.modules, "megatron.core", types.ModuleType("megatron.core"))
+    monkeypatch.setitem(sys.modules, "megatron.core.transformer", types.ModuleType("megatron.core.transformer"))
+    monkeypatch.setitem(sys.modules, "megatron.core.transformer.multi_token_prediction", fake_mtp_no_patch)
+
+    assert clh.maybe_install_chunked_mtp_ce() is False
+    with clh.chunked_lm_head_runtime_scope(True):
+        assert clh.is_chunked_mtp_runtime_active() is False
+        assert ar._chunked_lm_head_mtp_active() is False
+
+    # 2. Patch 0008 present & installed, but main head ineligible (runtime_scope(False)) -> fail-closed
+    fake_mtp_ok = types.ModuleType("megatron.core.transformer.multi_token_prediction")
+    fake_mtp_ok._q38_checkpointed_mtp_ce = lambda *a: "orig"
+    monkeypatch.setitem(sys.modules, "megatron.core.transformer.multi_token_prediction", fake_mtp_ok)
+    assert clh.maybe_install_chunked_mtp_ce() is True
+    with clh.chunked_lm_head_runtime_scope(False):
+        assert clh.is_chunked_mtp_runtime_active() is False
+        assert ar._chunked_lm_head_mtp_active() is False
+
+    # 3. Both main head active & Patch 0008 installed & no fallback -> active!
+    with clh.chunked_lm_head_runtime_scope(True):
+        assert clh.is_chunked_mtp_runtime_active() is True
+        assert ar._chunked_lm_head_mtp_active() is True
+
+        # 4. Runtime fallback triggered (e.g. runtime_gather_output=True) -> immediately fail-closed!
+        out = fake_mtp_ok._q38_checkpointed_mtp_ce(
+            _DummyOutputLayer(8, 16), torch.zeros(4, 1, 8), None, True, torch.zeros(1, 4, dtype=torch.long), None
+        )
+        assert out == "orig"
+        assert clh.is_chunked_mtp_runtime_active() is False
+        assert ar._chunked_lm_head_mtp_active() is False
+
+    # 5. Outside scope -> always False
+    assert clh.is_chunked_mtp_runtime_active() is False
+    assert ar._chunked_lm_head_mtp_active() is False
+    monkeypatch.setattr(clh, "_MTP_CE_INSTALLED", False)
+    monkeypatch.setattr(clh, "_MTP_CE_FALLBACK_HIT", False)
 
 
 @pytest.mark.parametrize("mtp_detach_heads", (True, False))

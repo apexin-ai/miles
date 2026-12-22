@@ -643,6 +643,13 @@ def run_forward_backward_pass(
                 or getattr(args.backend, "multi_lora", False)
                 or getattr(args, "enable_multi_lora", False)
             )
+            from miles.backends.training_utils.loss.hub.chunked_lm_head import (
+                capture_hidden_for_chunked_lm_head,
+                chunked_lm_head_runtime_scope,
+                is_enabled as _chunked_lm_head_enabled,
+                maybe_install_chunked_mtp_ce,
+            )
+            _main_chunked_active = False
             _chunked_lm_head_allow_mtp = (
                 os.environ.get("MILES_CHUNKED_LM_HEAD_ALLOW_MTP", "0").strip().lower() in ("1", "true", "yes", "on")
             )
@@ -678,20 +685,16 @@ def run_forward_backward_pass(
                     and "GPTModel" in [c.__name__ for c in type(_unwrapped_m).__mro__]
                     and not getattr(model, "lora_attached", False)
                 )
-                if _is_std_gpt_output:
-                    from miles.backends.training_utils.loss.hub.chunked_lm_head import (
-                        capture_hidden_for_chunked_lm_head,
-                        is_enabled as _chunked_lm_head_enabled,
-                        maybe_install_chunked_mtp_ce,
-                    )
-                    if _chunked_lm_head_enabled():
-                        if args.enable_mtp_training:
-                            maybe_install_chunked_mtp_ce()
-                        forward_kwargs["output_processor"] = capture_hidden_for_chunked_lm_head
+                if _is_std_gpt_output and _chunked_lm_head_enabled():
+                    if args.enable_mtp_training:
+                        maybe_install_chunked_mtp_ce()
+                    forward_kwargs["output_processor"] = capture_hidden_for_chunked_lm_head
+                    _main_chunked_active = True
 
-            output_tensor = model(
-                **forward_kwargs, fp32_output=args.loss_type not in ("policy_loss", "sft_loss", "score_centering")
-            )
+            with chunked_lm_head_runtime_scope(_main_chunked_active):
+                output_tensor = model(
+                    **forward_kwargs, fp32_output=args.loss_type not in ("policy_loss", "sft_loss", "score_centering")
+                )
 
         for m, old_stage in zip(all_replay_managers, old_stages, strict=True):
             m.stage = old_stage

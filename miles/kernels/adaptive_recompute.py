@@ -65,17 +65,16 @@ _REF_SCRATCH_PER_K = max(0.0, 0.42 - _REF_CKPT_INPUT_PER_K - _REF_LOGIT_PER_K)
 
 
 def _chunked_lm_head_mtp_active() -> bool:
-    """True when chunked LM head (+ chunked MTP CE) is opted in for MTP training."""
+    """True ONLY when main LM head chunking is active in the current forward, Patch 0008
+    ``_q38_checkpointed_mtp_ce`` hook is actually installed, and no MTP fallback has occurred.
+    Fail-closed to False so full-logits HBM reserve is never dropped on env-var-only or fallback paths.
+    """
     try:
-        from miles.backends.training_utils.loss.hub.chunked_lm_head import is_mtp_enabled
+        from miles.backends.training_utils.loss.hub.chunked_lm_head import is_chunked_mtp_runtime_active
 
-        return bool(is_mtp_enabled())
+        return bool(is_chunked_mtp_runtime_active())
     except Exception:
-        return (
-            os.environ.get("MILES_CHUNKED_LM_HEAD", "1") == "1"
-            and os.environ.get("MILES_CHUNKED_LM_HEAD_ALLOW_MTP", "0").strip().lower()
-            in ("1", "true", "yes", "on")
-        )
+        return False
 
 
 def _calibrate_per_k_costs(
