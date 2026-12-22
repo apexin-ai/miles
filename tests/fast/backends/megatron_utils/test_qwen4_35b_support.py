@@ -8,7 +8,7 @@ import pytest
 from miles.backends.megatron_utils.async_ckpt import should_preserve_async_save_without_persistent_worker
 from miles.backends.megatron_utils.megatron_to_hf import convert_to_hf
 from miles.backends.training_utils.weight_update.hf_base_dtype import native_export_dtype
-from miles.backends.training_utils.weight_update.hf_export_complete import hf_export_passthrough
+from miles.backends.training_utils.weight_update.hf_passthrough import hf_export_passthrough
 from miles.utils.flops_utils import flops_from_config
 from miles.utils.hf_utils.config import load_hf_config
 
