@@ -489,8 +489,9 @@ def test_gpu_k5_qsa_splitq_direct_launcher_budget_exhaustion(monkeypatch):
         d_counters = torch.zeros(3, dtype=torch.int32, device=dev)
         task_buf = torch.full((4, max_tasks), -99, dtype=torch.int32, device=dev)
         split_buf = torch.empty((3, max_split_tiles), dtype=torch.int32, device=dev)
-        dk_part = torch.empty((hkv, alloc_partials, 16, D), dtype=torch.float32, device=dev)
-        dv_part = torch.empty((hkv, alloc_partials, 16, D), dtype=torch.float32, device=dev)
+        k_rows = idx.key_tile * idx.ratio  # 16 * 4 = 64 rows per K-tile
+        dk_part = torch.empty((hkv, alloc_partials, k_rows, D), dtype=torch.float32, device=dev)
+        dv_part = torch.empty((hkv, alloc_partials, k_rows, D), dtype=torch.float32, device=dev)
         rc = splitq_fn(
             q_c.data_ptr(), do_c.data_ptr(), k.data_ptr(), v.data_ptr(),
             idx.k_offsets.data_ptr(), idx.k_query.data_ptr(), idx.k_bits.data_ptr(), idx.k_order.data_ptr(),
