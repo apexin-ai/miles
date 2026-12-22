@@ -481,7 +481,7 @@ def test_gpu_k5_qsa_splitq_direct_launcher_budget_exhaustion(monkeypatch):
     stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
 
     def _run_direct(chunk_q: int, max_partials: int):
-        grad_k, grad_v = torch.empty_like(k), torch.empty_like(v)
+        grad_k, grad_v = torch.zeros_like(k), torch.zeros_like(v)
         extra = total_edges // max(1, chunk_q)
         max_tasks = n_tiles + extra + 16
         max_split_tiles = min(n_tiles, extra + 16)

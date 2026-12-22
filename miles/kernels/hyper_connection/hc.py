@@ -751,9 +751,8 @@ def hc_mix_inject(
 
 def hc_combine(residual, block_output, h_post, n: int, residual_grad_slot=None):
     """``X'_c = X_c + a_c * y`` -- fused elementwise."""
-    lead = residual.shape[:-1]
     r2d = residual.reshape(-1, residual.shape[-1]).contiguous()
     y2d = block_output.reshape(-1, block_output.shape[-1]).contiguous()
     hp2d = h_post.reshape(-1, n)
     out = _HCCombine.apply(r2d, y2d, hp2d, n, residual_grad_slot)
-    return out.reshape(*lead, -1)
+    return out.reshape(residual.shape)
