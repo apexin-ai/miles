@@ -672,7 +672,7 @@ extern "C" int launch_dq(
     int HQ, int G, int T_q, int n_q_tiles, int kv_heads,
     cudaStream_t stream) {
   if (n_q_tiles <= 0 || kv_heads <= 0 || n_queries <= 0) return 0;
-  if (T_q <= 0 || T_q > 32 || (G != 6 && G != 12) || T_q * G > 128 || kv_heads > 65535) return -6;
+  if (T_q <= 0 || T_q > 32 || (G != 6 && G != 8 && G != 12) || T_q * G > 128 || kv_heads > 65535) return -6;
   if (((uintptr_t)Q & 15) != 0 || ((uintptr_t)K & 15) != 0 || ((uintptr_t)V & 15) != 0 ||
       ((uintptr_t)DO & 15) != 0 || ((uintptr_t)DQ & 15) != 0) return -7;
   if ((stride_qs & 7) != 0 || (stride_qh & 7) != 0 ||
@@ -695,6 +695,7 @@ extern "C" int launch_dq(
   p.HQ = HQ; p.T_q = T_q; p.kv_heads = kv_heads;
 
   if (G == 6)  return launch_dq_impl<6>(p, n_q_tiles, kv_heads, stream);
+  if (G == 8)  return launch_dq_impl<8>(p, n_q_tiles, kv_heads, stream);
   if (G == 12) return launch_dq_impl<12>(p, n_q_tiles, kv_heads, stream);
   printf("[launcher] dq unsupported G=%d\n", G);
   return -5;

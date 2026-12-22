@@ -1034,7 +1034,7 @@ extern "C" int launch_fwd(
   const int grid = (total_tiles < NUM_SMS) ? total_tiles : NUM_SMS;
   if (n_queries <= 0) return 0;
   if (grid <= 0 || n_keys <= 0) return -2;
-  if (T_q <= 0 || T_q > 32 || (G != 6 && G != 12) || T_q * G > 128 || KVH <= 0 || KVH > 65535) return -6;
+  if (T_q <= 0 || T_q > 32 || (G != 6 && G != 8 && G != 12) || T_q * G > 128 || KVH <= 0 || KVH > 65535) return -6;
   if (((uintptr_t)Q & 15) != 0 || ((uintptr_t)K & 15) != 0 ||
       ((uintptr_t)V & 15) != 0 || ((uintptr_t)OUT & 15) != 0) return -7;
   if ((stride_qs & 7) != 0 || (stride_qh & 7) != 0 ||

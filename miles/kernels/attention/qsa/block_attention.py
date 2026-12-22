@@ -521,7 +521,7 @@ def _hw_supported(q: Tensor, k: Tensor, v: Tensor, index: QSABlockIndex, group: 
         and q.shape[-1] == 256
         and k.shape[1] <= 65535
         and index.ratio == 4
-        and group in (6, 12)
+        and group in (6, 8, 12)
         and torch.cuda.get_device_capability(q.device) == (10, 3)
     )
 
@@ -756,7 +756,8 @@ def _backward_dkdv(q, k, v, grad_out, lse, delta, index: QSABlockIndex, scale: f
             max_partials = int(os.environ.get("MILES_QSA_DKDV_SPLIT_Q_MAX_PARTIALS", "2048"))
             min_chunk = int(os.environ.get("MILES_QSA_DKDV_SPLIT_Q_CHUNK", "2040"))
             half_p = max(1, max_partials // 2)
-            chunk_q = max(min_chunk, ((total_edges // half_p + 10) // 10) * 10)
+            tb_step = 8 if group == 8 else 10
+            chunk_q = max(min_chunk, ((total_edges // half_p + tb_step) // tb_step) * tb_step)
             if total_edges > chunk_q:
                 extra = total_edges // chunk_q
                 max_tasks = n_tiles + extra + 1
