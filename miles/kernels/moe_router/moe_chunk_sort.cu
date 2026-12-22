@@ -390,6 +390,51 @@ extern "C" int launch_moe_bool_col_sum_512(
   return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
 }
 
+// Qwen4-35B (E=256): 128-bit uint4 bool [T, 256] column-sum -> int64 [256]
+// 256 threads = 16 half-warps; each half-warp (16 threads) reads one 256-byte row (16 x uint4),
+// so each warp (32 lanes) reads 2 consecutive rows = 512 contiguous bytes with 100% coalescing.
+__global__ void __launch_bounds__(256) bool_col_sum_256_kernel(
+    const uint4* __restrict__ map_ptr,        // [T, 16] uint4 = 256 bytes/row
+    unsigned long long* __restrict__ out_ptr, // [256] int64 (zeroed)
+    int64_t T) {
+  const int tid = threadIdx.x;
+  const int hw = tid >> 4;   // 0..15
+  const int col = tid & 15;  // 0..15 (16 bytes per thread -> 256 bytes/row)
+  uint32_t acc[16] = {0};
+  const int64_t stride = (int64_t)gridDim.x * 16;
+  for (int64_t t = (int64_t)blockIdx.x * 16 + hw; t < T; t += stride) {
+    uint4 v = __ldg(map_ptr + t * 16 + col);
+    uint32_t w[4] = {v.x, v.y, v.z, v.w};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      acc[i * 4 + 0] += (((w[i]      ) & 0xFFu) != 0u);
+      acc[i * 4 + 1] += (((w[i] >>  8) & 0xFFu) != 0u);
+      acc[i * 4 + 2] += (((w[i] >> 16) & 0xFFu) != 0u);
+      acc[i * 4 + 3] += (((w[i] >> 24) & 0xFFu) != 0u);
+    }
+  }
+  __shared__ uint32_t smem[16][256];
+  #pragma unroll
+  for (int k = 0; k < 16; ++k) smem[hw][col * 16 + k] = acc[k];
+  __syncthreads();
+  uint32_t s = 0;
+  #pragma unroll
+  for (int h = 0; h < 16; ++h) s += smem[h][tid];
+  if (s) atomicAdd(out_ptr + tid, (unsigned long long)s);
+}
+
+extern "C" int launch_moe_bool_col_sum_256(
+    const void* routing_map, void* out_i64, int64_t num_tokens, cudaStream_t stream) {
+  if (num_tokens > 0 && ((uintptr_t)routing_map & 15) != 0) return -2;
+  cudaMemsetAsync(out_i64, 0, 256 * sizeof(int64_t), stream);
+  if (num_tokens <= 0) return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+  int64_t nblk = (num_tokens + 15) / 16;
+  int blocks = (nblk < 592) ? (int)nblk : 592;
+  bool_col_sum_256_kernel<<<blocks, 256, 0, stream>>>(
+      (const uint4*)routing_map, (unsigned long long*)out_i64, num_tokens);
+  return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
 
 // =============================================================================
 // W2-HOT-03: Vectorized uint4 sm_103a CUDA sort_chunks_by_map

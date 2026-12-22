@@ -272,7 +272,7 @@ class _HCMixInjectFusedV2(torch.autograd.Function):
         rstd = torch.empty(T, n, dtype=torch.float32, device=dev)
         h_post = torch.empty(T, n, dtype=torch.float32, device=dev) if has_inject else None
         from miles.kernels.hyper_connection import hc_fused_cuda as _hc_cu
-        use_cu = _hc_cu.can_use_n4_c2560(x2d, n, C, bf16) and weight.dtype == torch.bfloat16 and (not has_inject or w_inject.dtype == torch.bfloat16)
+        use_cu = _hc_cu.can_use_n4(x2d, n, C, bf16) and weight.dtype == torch.bfloat16 and (not has_inject or w_inject.dtype == torch.bfloat16)
 
         # Fuse u = mm_in @ w_inject^T into the w_down GEMM when use_cu (eliminates w_inject L2 traffic from norm!)
         fuse_inject_gemm = has_inject and use_cu and T > 0
@@ -365,7 +365,7 @@ class _HCMixInjectFusedV2(torch.autograd.Function):
         dmixed = dmixed.contiguous()
 
         from miles.kernels.hyper_connection import hc_fused_cuda as _hc_cu
-        use_cu = _hc_cu.can_use_n4_c2560(x2d, n, C, bf16) and weight.dtype == torch.bfloat16 and dmixed.dtype == torch.bfloat16
+        use_cu = _hc_cu.can_use_n4(x2d, n, C, bf16) and weight.dtype == torch.bfloat16 and dmixed.dtype == torch.bfloat16
 
         with _tf32_scope(precision):
             if saved_z2:

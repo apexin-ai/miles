@@ -74,11 +74,11 @@ def _load_topk_lib():
     lib = load_kernel_so(
         Path(__file__).resolve().parent / "lib_moe_topk512.so",
         cu_source_path=Path(__file__).resolve().parent / "moe_topk512_fp32.cu",
-        required_symbols=("launch_moe_topk512_f32",),
+        required_symbols=("launch_moe_topk512_f32", "launch_moe_topk256_f32"),
         tag="MOE-ROUTER-FAST",
     )
     if lib is not None:
-        lib.launch_moe_topk512_f32.argtypes = [
+        _topk_argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -86,7 +86,10 @@ def _load_topk_lib():
             ctypes.c_int,
             ctypes.c_void_p,
         ]
+        lib.launch_moe_topk512_f32.argtypes = _topk_argtypes
         lib.launch_moe_topk512_f32.restype = ctypes.c_int
+        lib.launch_moe_topk256_f32.argtypes = _topk_argtypes
+        lib.launch_moe_topk256_f32.restype = ctypes.c_int
     _TOPK_LIB = lib
     return _TOPK_LIB
 
@@ -113,10 +116,32 @@ def _cuda_topk512_fwd(scores: torch.Tensor, k: int):
     return vals, idx
 
 
+@torch.compiler.disable
+def _cuda_topk256_fwd(scores: torch.Tensor, k: int):
+    lib = _load_topk_lib()
+    if lib is None:
+        return None
+    s = scores.contiguous()
+    T = s.shape[0]
+    vals = torch.empty((T, k), dtype=torch.float32, device=s.device)
+    idx = torch.empty((T, k), dtype=torch.int64, device=s.device)
+    rc = lib.launch_moe_topk256_f32(
+        s.data_ptr(),
+        vals.data_ptr(),
+        idx.data_ptr(),
+        T,
+        k,
+        torch.cuda.current_stream(s.device).cuda_stream,
+    )
+    if rc != 0:
+        return None
+    return vals, idx
+
+
 class _FastTopK512Function(torch.autograd.Function):
     @staticmethod
     def forward(ctx, scores: torch.Tensor, k: int):
-        res = _cuda_topk512_fwd(scores, k)
+        res = _cuda_topk256_fwd(scores, k) if scores.shape[1] == 256 else _cuda_topk512_fwd(scores, k)
         if res is None:
             vals, idx = _ORIG_TORCH_TOPK(scores, k=k, dim=1)
         else:
@@ -140,7 +165,7 @@ def fast_topk(scores: torch.Tensor, k: int, dim: int = 1):
         and scores.is_cuda
         and scores.dim() == 2
         and scores.dtype == torch.float32
-        and scores.shape[1] == 512
+        and scores.shape[1] in (256, 512)
         and 0 < k <= 16
         and _load_topk_lib() is not None
     ):
@@ -245,7 +270,7 @@ def maybe_install_moe_router_fast():
                 and input.is_cuda
                 and input.dim() == 2
                 and input.dtype == torch.float32
-                and input.shape[1] == 512
+                and input.shape[1] in (256, 512)
                 and 0 < k <= 16
                 and _load_topk_lib() is not None
             ):

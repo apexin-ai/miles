@@ -18,10 +18,14 @@ _LIB_TRIED = False
 _INSTALLED = False
 _LOCAL_SO = Path(__file__).resolve().parent / "lib_shared_expert_gate_cuda.so"
 _LOCAL_CU = Path(__file__).resolve().parent / "shared_expert_gate_cuda.cu"
+SUPPORTED_C = (2048, 2560)
 _REQ_SYMS = (
     "launch_shared_gate_mul_fwd_c2560_bf16",
     "launch_shared_gate_mul_bwd_c2560_bf16",
     "launch_shared_gate_mul_add_fwd_c2560_bf16",
+    "launch_shared_gate_mul_fwd_c2048_bf16",
+    "launch_shared_gate_mul_bwd_c2048_bf16",
+    "launch_shared_gate_mul_add_fwd_c2048_bf16",
 )
 
 
@@ -35,19 +39,23 @@ def _get_lib():
         _LIB_TRIED = True
         lib = load_kernel_so(_LOCAL_SO, cu_source_path=_LOCAL_CU, required_symbols=_REQ_SYMS, tag="SHARED-EXPERT-GATE-CUDA")
         if lib is not None:
-            lib.launch_shared_gate_mul_fwd_c2560_bf16.argtypes = [
-                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
-            ]
-            lib.launch_shared_gate_mul_fwd_c2560_bf16.restype = ctypes.c_int
-            lib.launch_shared_gate_mul_bwd_c2560_bf16.argtypes = [
-                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
-            ]
-            lib.launch_shared_gate_mul_bwd_c2560_bf16.restype = ctypes.c_int
-            lib.launch_shared_gate_mul_add_fwd_c2560_bf16.argtypes = [
-                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
-            ]
-            lib.launch_shared_gate_mul_add_fwd_c2560_bf16.restype = ctypes.c_int
+            for c in SUPPORTED_C:
+                fwd_fn = getattr(lib, f"launch_shared_gate_mul_fwd_c{c}_bf16")
+                fwd_fn.argtypes = [
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
+                ]
+                fwd_fn.restype = ctypes.c_int
+                bwd_fn = getattr(lib, f"launch_shared_gate_mul_bwd_c{c}_bf16")
+                bwd_fn.argtypes = [
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
+                ]
+                bwd_fn.restype = ctypes.c_int
+                add_fn = getattr(lib, f"launch_shared_gate_mul_add_fwd_c{c}_bf16")
+                add_fn.argtypes = [
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
+                ]
+                add_fn.restype = ctypes.c_int
             _LIB = lib
     return _LIB
 
@@ -57,14 +65,16 @@ class _FusedSharedExpertGateMul(torch.autograd.Function):
     def forward(ctx, x: torch.Tensor, gate_score: torch.Tensor) -> torch.Tensor:
         x_c = x.contiguous()
         g_c = gate_score.contiguous()
-        T = x_c.numel() // 2560
+        c_dim = int(x_c.shape[-1])
+        T = x_c.numel() // c_dim
         lib = _get_lib()
         y = None
-        if T > 0 and lib is not None and (x_c.data_ptr() & 15) == 0:
+        if T > 0 and c_dim in SUPPORTED_C and lib is not None and (x_c.data_ptr() & 15) == 0:
             cand = torch.empty_like(x_c)
             if (cand.data_ptr() & 15) == 0:
                 stream = torch.cuda.current_stream(x_c.device).cuda_stream
-                rc = lib.launch_shared_gate_mul_fwd_c2560_bf16(
+                fn = getattr(lib, f"launch_shared_gate_mul_fwd_c{c_dim}_bf16")
+                rc = fn(
                     x_c.data_ptr(), g_c.data_ptr(), cand.data_ptr(), int(T), ctypes.c_void_p(stream),
                 )
                 if rc == 0:
@@ -79,10 +89,12 @@ class _FusedSharedExpertGateMul(torch.autograd.Function):
     def backward(ctx, dy: torch.Tensor):
         x_c, g_c = ctx.saved_tensors
         dy_c = dy.to(dtype=torch.bfloat16).contiguous() if (dy.dtype != torch.bfloat16 or not dy.is_contiguous()) else dy
-        T = dy_c.numel() // 2560
+        c_dim = int(dy_c.shape[-1])
+        T = dy_c.numel() // c_dim
         lib = _get_lib()
         if (
             T > 0
+            and c_dim in SUPPORTED_C
             and lib is not None
             and (dy_c.data_ptr() & 15) == 0
             and (x_c.data_ptr() & 15) == 0
@@ -91,7 +103,8 @@ class _FusedSharedExpertGateMul(torch.autograd.Function):
             dg = torch.empty(ctx.g_shape, dtype=g_c.dtype, device=g_c.device)
             if (dx.data_ptr() & 15) == 0:
                 stream = torch.cuda.current_stream(dy_c.device).cuda_stream
-                rc = lib.launch_shared_gate_mul_bwd_c2560_bf16(
+                fn = getattr(lib, f"launch_shared_gate_mul_bwd_c{c_dim}_bf16")
+                rc = fn(
                     dy_c.data_ptr(), x_c.data_ptr(), g_c.data_ptr(),
                     dx.data_ptr(), dg.data_ptr(), int(T), ctypes.c_void_p(stream),
                 )
@@ -109,7 +122,7 @@ def fused_shared_gate_mul(x: torch.Tensor, gate_score: torch.Tensor) -> torch.Te
         and gate_score.is_cuda
         and x.dtype == torch.bfloat16
         and gate_score.dtype == torch.bfloat16
-        and x.shape[-1] == 2560
+        and x.shape[-1] in SUPPORTED_C
         and gate_score.shape[-1] == 1
         and x.shape[:-1] == gate_score.shape[:-1]
     ):
@@ -132,14 +145,16 @@ class _FusedSharedExpertGateMulAdd(torch.autograd.Function):
         m_c = moe_out.contiguous()
         x_c = x.contiguous()
         g_c = gate_score.contiguous()
-        T = x_c.numel() // 2560
+        c_dim = int(x_c.shape[-1])
+        T = x_c.numel() // c_dim
         lib = _get_lib()
         y = None
-        if T > 0 and lib is not None and (m_c.data_ptr() & 15) == 0 and (x_c.data_ptr() & 15) == 0:
+        if T > 0 and c_dim in SUPPORTED_C and lib is not None and (m_c.data_ptr() & 15) == 0 and (x_c.data_ptr() & 15) == 0:
             cand = torch.empty_like(m_c)
             if (cand.data_ptr() & 15) == 0:
                 stream = torch.cuda.current_stream(x_c.device).cuda_stream
-                rc = lib.launch_shared_gate_mul_add_fwd_c2560_bf16(
+                fn = getattr(lib, f"launch_shared_gate_mul_add_fwd_c{c_dim}_bf16")
+                rc = fn(
                     m_c.data_ptr(), x_c.data_ptr(), g_c.data_ptr(), cand.data_ptr(), int(T), ctypes.c_void_p(stream),
                 )
                 if rc == 0:
@@ -157,10 +172,12 @@ class _FusedSharedExpertGateMulAdd(torch.autograd.Function):
         x_c.record_stream(cur)
         g_c.record_stream(cur)
         dy_c = dy.to(dtype=torch.bfloat16).contiguous() if (dy.dtype != torch.bfloat16 or not dy.is_contiguous()) else dy
-        T = dy_c.numel() // 2560
+        c_dim = int(dy_c.shape[-1])
+        T = dy_c.numel() // c_dim
         lib = _get_lib()
         if (
             T > 0
+            and c_dim in SUPPORTED_C
             and lib is not None
             and (dy_c.data_ptr() & 15) == 0
             and (x_c.data_ptr() & 15) == 0
@@ -168,7 +185,8 @@ class _FusedSharedExpertGateMulAdd(torch.autograd.Function):
             dx = torch.empty_like(dy_c)
             dg = torch.empty(ctx.g_shape, dtype=g_c.dtype, device=g_c.device)
             if (dx.data_ptr() & 15) == 0:
-                rc = lib.launch_shared_gate_mul_bwd_c2560_bf16(
+                fn = getattr(lib, f"launch_shared_gate_mul_bwd_c{c_dim}_bf16")
+                rc = fn(
                     dy_c.data_ptr(), x_c.data_ptr(), g_c.data_ptr(),
                     dx.data_ptr(), dg.data_ptr(), int(T), ctypes.c_void_p(cur.cuda_stream),
                 )
@@ -189,7 +207,7 @@ def fused_shared_gate_mul_add(moe_out: torch.Tensor, x: torch.Tensor, gate_score
         and moe_out.dtype == torch.bfloat16
         and x.dtype == torch.bfloat16
         and gate_score.dtype == torch.bfloat16
-        and x.shape[-1] == 2560
+        and x.shape[-1] in SUPPORTED_C
         and moe_out.shape == x.shape
         and gate_score.shape[-1] == 1
         and x.shape[:-1] == gate_score.shape[:-1]

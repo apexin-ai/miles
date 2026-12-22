@@ -26,6 +26,7 @@ _REQ_SYMS = (
     "launch_moe_make_chunk_sort_map",
     "launch_moe_make_row_id_map",
     "launch_moe_bool_col_sum_512",
+    "launch_moe_bool_col_sum_256",
     "launch_moe_sort_chunks_by_map",
 )
 
@@ -54,6 +55,10 @@ def _get_lib():
                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
             ]
             lib.launch_moe_bool_col_sum_512.restype = ctypes.c_int
+            lib.launch_moe_bool_col_sum_256.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
+            ]
+            lib.launch_moe_bool_col_sum_256.restype = ctypes.c_int
             if hasattr(lib, "launch_moe_sort_chunks_by_map"):
                 lib.launch_moe_sort_chunks_by_map.argtypes = [
                     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
@@ -152,26 +157,31 @@ def _cuda_make_row_id_map(
 
 
 @torch.compiler.disable
-def fast_bool_col_sum_512(routing_map: torch.Tensor) -> torch.Tensor:
+def fast_bool_col_sum(routing_map: torch.Tensor) -> torch.Tensor:
     if (
         routing_map.is_cuda
         and routing_map.dtype in (torch.bool, torch.uint8)
         and routing_map.dim() == 2
-        and routing_map.shape[1] == 512
+        and routing_map.shape[1] in (256, 512)
         and routing_map.shape[0] >= 1024
         and routing_map.is_contiguous()
     ):
         lib = _get_lib()
         if lib is None:
             return routing_map.sum(dim=0).long()
-        out = torch.empty((512,), dtype=torch.int64, device=routing_map.device)
+        num_experts = int(routing_map.shape[1])
+        out = torch.empty((num_experts,), dtype=torch.int64, device=routing_map.device)
         stream = torch.cuda.current_stream(routing_map.device).cuda_stream
-        rc = lib.launch_moe_bool_col_sum_512(
+        fn = lib.launch_moe_bool_col_sum_256 if num_experts == 256 else lib.launch_moe_bool_col_sum_512
+        rc = fn(
             routing_map.data_ptr(), out.data_ptr(), int(routing_map.shape[0]), ctypes.c_void_p(stream),
         )
         if rc == 0:
             return out
     return routing_map.sum(dim=0).long()
+
+
+fast_bool_col_sum_512 = fast_bool_col_sum
 
 
 def _install_col_sum_hooks() -> bool:
@@ -189,7 +199,7 @@ def _install_col_sum_hooks() -> bool:
                     flat_mask = padding_mask.reshape(-1)
                     assert flat_mask.shape[0] == routing_map.shape[0]
                     routing_map = routing_map & (~flat_mask).unsqueeze(-1)
-                self.local_tokens_per_expert += fast_bool_col_sum_512(routing_map)
+                self.local_tokens_per_expert += fast_bool_col_sum(routing_map)
 
     orig_preprocess = MoEAlltoAllTokenDispatcher.preprocess
 
@@ -200,13 +210,13 @@ def _install_col_sum_hooks() -> bool:
             or self.config.moe_router_padding_for_quantization
             or not routing_map.is_cuda
             or routing_map.dim() != 2
-            or routing_map.shape[1] != 512
+            or routing_map.shape[1] not in (256, 512)
             or routing_map.shape[0] < 1024
             or routing_map.dtype not in (torch.bool, torch.uint8)
         ):
             return orig_preprocess(self, routing_map)
 
-        num_local_tokens_per_expert = fast_bool_col_sum_512(routing_map.contiguous())
+        num_local_tokens_per_expert = fast_bool_col_sum(routing_map.contiguous())
         # P0-03: always derive num_out_tokens from actual routed token sum so masked/zero-routed rows never mismatch
         self.num_out_tokens = num_local_tokens_per_expert.sum()
         self._maybe_update_cuda_sync_point("before_permutation_1")
