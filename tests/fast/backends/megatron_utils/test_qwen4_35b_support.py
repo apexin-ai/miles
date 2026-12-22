@@ -9,7 +9,7 @@ from miles.backends.megatron_utils.async_ckpt import should_preserve_async_save_
 from miles.backends.megatron_utils.megatron_to_hf import convert_to_hf
 from miles.backends.training_utils.weight_update.hf_base_dtype import native_export_dtype
 from miles.backends.training_utils.weight_update.hf_passthrough import hf_export_passthrough
-from miles.utils.flops_utils import flops_from_config
+from miles.utils.flops_utils import model_flops_from_hf_config
 from miles.utils.hf_utils.config import load_hf_config
 
 _QWEN4_35B_CONFIG = {
@@ -124,7 +124,7 @@ def test_qwen4_moe_export_passthrough_and_native_dtype():
 def test_qwen4_moe_flops_counter(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps(_QWEN4_35B_CONFIG))
     cfg = load_hf_config(str(tmp_path))
-    model_flops = flops_from_config(cfg)
+    model_flops = model_flops_from_hf_config(cfg)
     assert model_flops is not None
     assert model_flops.per_token > 0
     assert len(model_flops.layers) == 40
