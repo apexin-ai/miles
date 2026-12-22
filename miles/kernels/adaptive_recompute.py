@@ -47,15 +47,147 @@ def clear_step_schedule() -> None:
     _STEP_CTX = None
 
 
+_DEDUP_GROUP_CACHE: dict[Tuple[Tuple[str, ...], Tuple[int, ...]], Tuple[object, ...]] = {}
+
+# Qwen3.8 125B TP4/SP reference point for dimension-parameterized activation memory calibration.
+_REF_HIDDEN = 2560
+_REF_LAYERS = 48
+_REF_MOE_FFN = 640
+_REF_TOPK = 10
+_REF_TP_EFF = 4
+_REF_STREAMS = 4
+_REF_VOCAB = 248320
+_REF_CKPT_INPUT_PER_K = (
+    _REF_LAYERS * (1000.0 / _REF_TP_EFF) * (_REF_STREAMS * _REF_HIDDEN) * 2.0 / float(1 << 30)
+)
+_REF_LOGIT_PER_K = 1000.0 * (_REF_VOCAB / _REF_TP_EFF) * 2.0 / float(1 << 30)
+_REF_SCRATCH_PER_K = max(0.0, 0.42 - _REF_CKPT_INPUT_PER_K - _REF_LOGIT_PER_K)
+
+
+def _chunked_lm_head_mtp_active() -> bool:
+    """True when chunked LM head (+ chunked MTP CE) is opted in for MTP training."""
+    try:
+        from miles.backends.training_utils.loss.hub.chunked_lm_head import is_mtp_enabled
+
+        return bool(is_mtp_enabled())
+    except Exception:
+        return (
+            os.environ.get("MILES_CHUNKED_LM_HEAD", "1") == "1"
+            and os.environ.get("MILES_CHUNKED_LM_HEAD_ALLOW_MTP", "0").strip().lower()
+            in ("1", "true", "yes", "on")
+        )
+
+
+def _calibrate_per_k_costs(
+    cfg,
+    num_layers: int,
+    base_attn: float,
+    base_mlp: float,
+    base_transient: float,
+    *,
+    env_attn_set: bool = False,
+    env_mlp_set: bool = False,
+    env_transient_set: bool = False,
+    mtp_active: bool = False,
+    chunked_lm_head_mtp: bool = False,
+) -> Tuple[float, float, float]:
+    """Scale per-1K-global-token activation estimates by model & sharding dimensions.
+
+    Preserves Qwen3.8 125B (hidden=2560, layers=48, TP=4/SP) values bitwise unchanged, and honors
+    any explicit env overrides unconditionally. On smaller models / lower TP (e.g. Qwen4-35B
+    C=2048, L=40, ffn=512, topk=8 at TP=2 or TP=1), reflects exact per-GPU activation and
+    checkpoint-input scaling (plus removes full-logits transient reserve when chunked LM head +
+    MTP is active).
+    """
+    if os.environ.get("MILES_ADAPTIVE_RECOMPUTE_AUTO_SCALE", "1") != "1":
+        return base_attn, base_mlp, base_transient
+    hidden = getattr(cfg, "hidden_size", None)
+    if not hidden:
+        return base_attn, base_mlp, base_transient
+    hidden = int(hidden)
+    tp = max(1, int(getattr(cfg, "tensor_model_parallel_size", 1) or 1))
+    sp = bool(getattr(cfg, "sequence_parallel", False))
+    tp_eff = tp if sp else 1
+    cp = max(1, int(getattr(cfg, "context_parallel_size", 1) or 1))
+    moe_ffn = int(getattr(cfg, "moe_ffn_hidden_size", None) or getattr(cfg, "ffn_hidden_size", None) or _REF_MOE_FFN)
+    topk = int(getattr(cfg, "moe_router_topk", None) or _REF_TOPK)
+    streams = int(getattr(cfg, "num_residual_streams", None) or _REF_STREAMS)
+    vocab = int(getattr(cfg, "padded_vocab_size", None) or getattr(cfg, "vocab_size", None) or _REF_VOCAB)
+
+    # Exact Qwen3.8 125B reference: keep legacy constants bitwise unchanged unless chunked MTP is opted in.
+    if (
+        hidden == _REF_HIDDEN
+        and num_layers == _REF_LAYERS
+        and tp_eff == _REF_TP_EFF
+        and cp == 1
+        and moe_ffn == _REF_MOE_FFN
+        and topk == _REF_TOPK
+        and streams == _REF_STREAMS
+        and not chunked_lm_head_mtp
+    ):
+        return base_attn, base_mlp, base_transient
+
+    shard_ratio = float(_REF_TP_EFF) / float(tp_eff * cp)
+    hidden_ratio = float(hidden) / float(_REF_HIDDEN)
+
+    attn_k = base_attn if env_attn_set else base_attn * hidden_ratio * shard_ratio
+    mlp_width_ratio = float((hidden + 2 * moe_ffn) * topk) / float((_REF_HIDDEN + 2 * _REF_MOE_FFN) * _REF_TOPK)
+    mlp_k = base_mlp if env_mlp_set else base_mlp * mlp_width_ratio * shard_ratio
+
+    if env_transient_set:
+        trans_k = base_transient
+    else:
+        ckpt_in_k = float(num_layers) * (1000.0 / float(tp_eff * cp)) * float(streams * hidden) * 2.0 / float(1 << 30)
+        logit_k = (
+            1000.0 * (float(vocab) / float(tp)) * 2.0 / float(1 << 30)
+            if (mtp_active and not chunked_lm_head_mtp)
+            else 0.0
+        )
+        scratch_k = _REF_SCRATCH_PER_K * hidden_ratio * shard_ratio
+        trans_k = ckpt_in_k + logit_k + scratch_k
+    return attn_k, mlp_k, trans_k
+
+
+def _resolve_dedup_groups(ps, group_order: Tuple[str, ...]) -> Tuple[object, ...]:
+    """Resolve active groups for ``group_order``, dropping any real ProcessGroup whose ranks are
+    already a subset of a preceding group (e.g. TP=2 is a strict subset of EP=8 when ETP=1)."""
+    raw_groups = []
+    for name in group_order:
+        g = getattr(ps, _GROUP_GETTERS[name])()
+        if g is not None and dist.get_world_size(g) > 1:
+            raw_groups.append(g)
+    if len(raw_groups) <= 1:
+        return tuple(raw_groups)
+    cache_key = (group_order, tuple(id(g) for g in raw_groups))
+    cached = _DEDUP_GROUP_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    kept = []
+    covered_sets = []
+    for g in raw_groups:
+        if isinstance(g, dist.ProcessGroup):
+            try:
+                ranks = frozenset(dist.get_process_group_ranks(g))
+            except Exception:
+                ranks = None
+            if ranks is not None:
+                if any(ranks.issubset(prev) for prev in covered_sets):
+                    continue
+                covered_sets.append(ranks)
+        kept.append(g)
+    res = tuple(kept)
+    _DEDUP_GROUP_CACHE[cache_key] = res
+    return res
+
+
 def _all_reduce_max_groups(x: torch.Tensor, group_order: Tuple[str, ...]) -> None:
     if not dist.is_initialized():
         return
     from megatron.core import parallel_state as ps
 
-    for name in group_order:
-        g = getattr(ps, _GROUP_GETTERS[name])()
-        if g is not None and dist.get_world_size(g) > 1:
-            dist.all_reduce(x, op=dist.ReduceOp.MAX, group=g)
+    for g in _resolve_dedup_groups(ps, group_order):
+        dist.all_reduce(x, op=dist.ReduceOp.MAX, group=g)
 
 
 _MEMINFO_CACHE: dict[int, Tuple[int, int, int, int]] = {}
@@ -236,7 +368,33 @@ def prepare_step_schedule(
             sync_dp = bool(getattr(getattr(args, "backend", None), "overlap_grad_reduce", False))
 
     if not sync_dp:
-        _STEP_CTX = {"mode": "ep_local"}
+        if os.environ.get("MILES_ADAPTIVE_RECOMPUTE_EP_PRESYNC", "0") != "1":
+            _STEP_CTX = {"mode": "ep_local"}
+            return _STEP_CTX
+        local_lens, bad_flag = _extract_local_mb_tokens(data_iterator, num_microbatches, model, args)
+        m_val = int(num_microbatches or 0)
+        dev = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
+        true_used_mib, total_gib = _measure_true_used_mib_and_total_gib(dev)
+        total_mib = int(round(total_gib * 1024.0))
+        hdr = torch.tensor([m_val, -m_val, int(bad_flag), int(true_used_mib), -total_mib], dtype=torch.int64, device=dev)
+        _all_reduce_max_groups(hdr, _GROUP_ORDER_LOCAL)
+        m_max = int(hdr[0].item())
+        m_min = -int(hdr[1].item())
+        any_bad = int(hdr[2].item())
+        max_used_gib = float(hdr[3].item()) / 1024.0
+        min_total_gib = float(-int(hdr[4].item())) / 1024.0
+        if m_min != m_max or m_max <= 0 or any_bad != 0:
+            _STEP_CTX = {"mode": "ep_local"}
+            return _STEP_CTX
+        vec = torch.tensor(local_lens, dtype=torch.int64, device=dev)
+        _all_reduce_max_groups(vec, _GROUP_ORDER_LOCAL)
+        _STEP_CTX = {
+            "mode": "ep_presynced",
+            "mb_max_tokens": [int(v) for v in vec.tolist()],
+            "max_used_gib": max_used_gib,
+            "total_gib": min_total_gib,
+            "cursor": 0,
+        }
         return _STEP_CTX
 
     if os.environ.get("MILES_ADAPTIVE_RECOMPUTE_PRESYNC", "1") != "1":
@@ -363,15 +521,20 @@ def maybe_install():
 
         budget_env = os.environ.get("MILES_ADAPTIVE_RECOMPUTE_BUDGET_GIB")
         headroom_env = os.environ.get("MILES_ADAPTIVE_RECOMPUTE_HEADROOM_GIB")
+        transient_env = os.environ.get("MILES_ADAPTIVE_RECOMPUTE_TRANSIENT_PER_K")
+        attn_env = os.environ.get("MILES_ADAPTIVE_RECOMPUTE_ATTN_PER_K")
+        mlp_env = os.environ.get("MILES_ADAPTIVE_RECOMPUTE_MLP_PER_K")
         # T2-MEM-01: tighten default budget (114G) & MTP cap (88G / 46G headroom) so >=200K (incl. 205K+VL & 259K)
         # retains 0 layers -> 0 alloc_retries even with empty_cache=null.
         budget_gib = float(budget_env) if budget_env is not None else 114.0
         headroom_gib = float(headroom_env) if headroom_env is not None else 28.0
         mtp_budget_gib = float(os.environ.get("MILES_ADAPTIVE_RECOMPUTE_MTP_BUDGET_GIB", "88.0"))
         mtp_headroom_gib = float(os.environ.get("MILES_ADAPTIVE_RECOMPUTE_MTP_HEADROOM_GIB", "46.0"))
-        transient_per_k = float(os.environ.get("MILES_ADAPTIVE_RECOMPUTE_TRANSIENT_PER_K", "0.42"))
-        attn_per_k = float(os.environ.get("MILES_ADAPTIVE_RECOMPUTE_ATTN_PER_K", "0.022"))
-        mlp_per_k = float(os.environ.get("MILES_ADAPTIVE_RECOMPUTE_MLP_PER_K", "0.040"))
+        mtp_chunked_budget_gib = float(os.environ.get("MILES_ADAPTIVE_RECOMPUTE_MTP_CHUNKED_BUDGET_GIB", "106.0"))
+        mtp_chunked_headroom_gib = float(os.environ.get("MILES_ADAPTIVE_RECOMPUTE_MTP_CHUNKED_HEADROOM_GIB", "32.0"))
+        transient_per_k = float(transient_env) if transient_env is not None else 0.42
+        attn_per_k = float(attn_env) if attn_env is not None else 0.022
+        mlp_per_k = float(mlp_env) if mlp_env is not None else 0.040
         enable_sublayer = os.environ.get("MILES_ADAPTIVE_RECOMPUTE_SUBLAYER", "1") == "1"
         # P0-05/P1-06: default OFF (opt-in kill-switch; avoids unconditional 256 GiB/node pinned RAM)
         enable_qsa_offload = os.environ.get("MILES_QSA_HOST_OFFLOAD", "0") == "1"
@@ -443,7 +606,7 @@ def maybe_install():
                     extract_layer_indices=extract_layer_indices,
                     layer_offset=layer_offset, input_ids=input_ids,
                 )
-            if sync_mode == "dp_presynced":
+            if sync_mode in ("dp_presynced", "ep_presynced"):
                 mb_idx = ctx["cursor"]
                 ctx["cursor"] = mb_idx + 1
                 mb_list = ctx["mb_max_tokens"]
@@ -472,19 +635,36 @@ def maybe_install():
             t_k = group_max / 1000.0
             eff_budget = budget_gib
             eff_headroom = headroom_gib
-            # When MTP is active, chunked_lm_head is bypassed; reserve extra headroom for full logits.
-            if getattr(cfg, "mtp_num_layers", None):
+            mtp_active = bool(getattr(cfg, "mtp_num_layers", None))
+            chunked_mtp = mtp_active and _chunked_lm_head_mtp_active()
+            # When MTP is active and chunked_lm_head is bypassed, reserve extra headroom for full logits;
+            # when MILES_CHUNKED_LM_HEAD_ALLOW_MTP=1 chunks both main & MTP logits, use tighter chunked cap.
+            if mtp_active:
+                target_mtp_budget = mtp_chunked_budget_gib if chunked_mtp else mtp_budget_gib
+                target_mtp_headroom = mtp_chunked_headroom_gib if chunked_mtp else mtp_headroom_gib
                 if budget_env is None:
-                    eff_budget = min(eff_budget, mtp_budget_gib)
+                    eff_budget = min(eff_budget, target_mtp_budget)
                 if headroom_env is None and eff_headroom > 0.0:
-                    eff_headroom = max(eff_headroom, mtp_headroom_gib)
+                    eff_headroom = max(eff_headroom, target_mtp_headroom)
             if eff_headroom > 0.0:
                 dyn_cap = max(0.0, (total_gib - max_used_gib) - eff_headroom)
                 eff_budget = min(eff_budget, dyn_cap)
-            avail = eff_budget - transient_per_k * t_k
             num_layers = self.num_layers_per_pipeline_rank
+            eff_attn_per_k, eff_mlp_per_k, eff_transient_per_k = _calibrate_per_k_costs(
+                cfg,
+                num_layers,
+                attn_per_k,
+                mlp_per_k,
+                transient_per_k,
+                env_attn_set=(attn_env is not None),
+                env_mlp_set=(mlp_env is not None),
+                env_transient_set=(transient_env is not None),
+                mtp_active=mtp_active,
+                chunked_lm_head_mtp=chunked_mtp,
+            )
+            avail = eff_budget - eff_transient_per_k * t_k
             full_set, attn_set = _plan_layers(
-                self, avail, t_k, attn_per_k, mlp_per_k, enable_sublayer
+                self, avail, t_k, eff_attn_per_k, eff_mlp_per_k, enable_sublayer
             )
             # P0-07: gate ALL three offload sets on PP==1 & VPP==1 before populating any set
             _pp_ok = (
