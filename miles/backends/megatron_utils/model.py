@@ -678,7 +678,7 @@ def run_forward_backward_pass(
                 _out_layer = getattr(_unwrapped_m, "output_layer", None)
                 _is_std_gpt_output = (
                     _out_layer is not None
-                    and type(_out_layer).__name__ == "ColumnParallelLinear"
+                    and type(_out_layer).__name__ in ("ColumnParallelLinear", "LinearCrossEntropyModule")
                     and "forward" not in _out_layer.__dict__
                     and not getattr(_out_layer, "_forward_hooks", None)
                     and hasattr(_unwrapped_m, "_postprocess")

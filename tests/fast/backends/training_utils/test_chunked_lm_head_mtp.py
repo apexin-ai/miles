@@ -384,3 +384,13 @@ def test_gpu_k3_chunked_lm_head_plus_mtp_cuda_parity(monkeypatch, mtp_detach_hea
     torch.testing.assert_close(h_main_chk.grad.float(), h_main_ref.grad.float(), atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(h_mtp_chk.grad.float(), h_mtp_ref.grad.float(), atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(out_chk.weight.grad.float(), out_ref.weight.grad.float(), atol=2e-2, rtol=2e-2)
+
+
+def test_model_output_layer_guard_accepts_linear_cross_entropy_module():
+    """Megatron 0.19+ GPTModel instantiates LinearCrossEntropyModule(ColumnParallelLinear) as output_layer."""
+    from pathlib import Path
+
+    model_src = (
+        Path(__file__).resolve().parents[4] / "miles" / "backends" / "megatron_utils" / "model.py"
+    ).read_text(encoding="utf-8")
+    assert 'type(_out_layer).__name__ in ("ColumnParallelLinear", "LinearCrossEntropyModule")' in model_src
