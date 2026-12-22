@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import types
 from pathlib import Path
@@ -18,6 +19,17 @@ KERNELS_ROOT = Path(_arch.__file__).resolve().parent
 
 def _sm103a_available() -> bool:
     return torch.cuda.is_available() and _arch.is_sm103a()
+
+
+def _strict_gpu_acceptance() -> bool:
+    return os.environ.get("MILES_STRICT_GPU_ACCEPTANCE", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _require_or_skip(cond: bool, msg: str) -> None:
+    if not cond:
+        if _strict_gpu_acceptance():
+            pytest.fail(f"[STRICT-GPU-ACCEPTANCE] {msg}")
+        pytest.skip(msg)
 
 
 # =============================================================================
@@ -458,8 +470,7 @@ _BOUNDARY_TS = (0, 1, 7, 255, 256, 1025, 32768)
 def test_gpu_k2_1_hc_fused_cuda_parity(C, T, precision, monkeypatch):
     from miles.kernels.hyper_connection import hc, hc_fused_cuda as hcu
 
-    if not hcu.is_enabled():
-        pytest.skip("lib_hc_fused_cuda.so not built yet")
+    _require_or_skip(hcu.is_enabled(), "lib_hc_fused_cuda.so not built yet")
     torch.manual_seed(42 + C + T)
     n, R, eps = 4, 256, 1e-6
     x = torch.randn(T, n * C, device="cuda", dtype=torch.bfloat16)
@@ -502,8 +513,7 @@ def test_gpu_k2_1b_hc_combine_and_resadd_parity(C, T, monkeypatch):
     from miles.kernels.hyper_connection import hc, hc_fused_cuda as hcu
     from miles.kernels.hyper_connection.hc_fused_v2 import _HCMixInjectFusedV2
 
-    if not hcu.is_enabled():
-        pytest.skip("lib_hc_fused_cuda.so not built yet")
+    _require_or_skip(hcu.is_enabled(), "lib_hc_fused_cuda.so not built yet")
     torch.manual_seed(142 + C + T)
     n, R, eps = 4, 256, 1e-6
 
@@ -568,8 +578,7 @@ def test_gpu_k2_1b_hc_combine_and_resadd_parity(C, T, monkeypatch):
 def test_gpu_k2_2_bool_col_sum_bit_exact(E, T):
     from miles.kernels.moe_router import moe_chunk_sort as mcs
 
-    if not mcs.is_enabled():
-        pytest.skip("lib_moe_chunk_sort.so not built yet")
+    _require_or_skip(mcs.is_enabled(), "lib_moe_chunk_sort.so not built yet")
     torch.manual_seed(100 + E + T)
     rmap = torch.rand((T, E), device="cuda") < (8.0 / E)
     ref = rmap.sum(dim=0).long()
@@ -599,8 +608,7 @@ def _ref_deterministic_topk_rows(rows_cpu: torch.Tensor, k: int) -> tuple[torch.
 def test_gpu_k2_3_moe_topk_bit_exact(E, K, T):
     from miles.kernels.moe_router import moe_router_fast as mrf
 
-    if mrf._load_topk_lib() is None:
-        pytest.skip("lib_moe_topk512.so not built yet")
+    _require_or_skip(mrf._load_topk_lib() is not None, "lib_moe_topk512.so not built yet")
     torch.manual_seed(200 + E + K + T)
     scores = torch.randn((T, E), device="cuda", dtype=torch.float32)
     # 1. Strictly unique finite rows: exact match against torch.topk on both values and indices
@@ -640,8 +648,7 @@ def test_gpu_k2_3_moe_topk_bit_exact(E, K, T):
 def test_gpu_k2_4_shared_expert_gate_parity(C, T):
     from miles.kernels.moe_router import shared_expert_gate_cuda as seg
 
-    if not seg.is_enabled():
-        pytest.skip("lib_shared_expert_gate_cuda.so not built yet")
+    _require_or_skip(seg.is_enabled(), "lib_shared_expert_gate_cuda.so not built yet")
     torch.manual_seed(300 + C + T)
     x = torch.randn((T, C), device="cuda", dtype=torch.bfloat16)
     g = torch.sigmoid(torch.randn((T, 1), device="cuda", dtype=torch.bfloat16))
@@ -668,8 +675,7 @@ def test_gpu_k2_4_shared_expert_gate_parity(C, T):
 def test_gpu_k2_5_gdn_conv1d_split_qkv_parity(gl, hl, dim, cu_dtype, T):
     from miles.kernels.gdn_conv import gdn_conv1d_split_qkv_cuda as gdn
 
-    if not gdn.is_enabled():
-        pytest.skip("lib_gdn_conv1d_split_qkv.so not built yet")
+    _require_or_skip(gdn.is_enabled(), "lib_gdn_conv1d_split_qkv.so not built yet")
     torch.manual_seed(400 + dim + T)
     qkv = torch.randn((1, T, dim), device="cuda", dtype=torch.bfloat16)
     w = torch.randn((dim, 4), device="cuda", dtype=torch.bfloat16) * 0.2
@@ -714,3 +720,81 @@ def test_gpu_k2_5_gdn_conv1d_split_qkv_parity(gl, hl, dim, cu_dtype, T):
     torch.testing.assert_close(v1.float(), v2.float(), atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(qkv1.grad.float(), qkv2.grad.float(), atol=3e-2, rtol=3e-2)
     torch.testing.assert_close(w1.grad.float(), w2.grad.float(), atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.skipif(not _sm103a_available(), reason="Requires sm_103a B300 GPU")
+def test_gpu_strict_acceptance_18_so_and_k2_launcher_hits(monkeypatch):
+    """P2-CODE-02: Verify all 18/18 sm_103a .so load cleanly and every K2 CUDA C launcher is hit with rc==0."""
+    from miles.kernels.gdn_conv import gdn_conv1d_split_qkv_cuda as gdn
+    from miles.kernels.hyper_connection import hc, hc_fused_cuda as hcu
+    from miles.kernels.hyper_connection.hc_fused_v2 import _HCMixInjectFusedV2
+    from miles.kernels.moe_router import moe_chunk_sort as mcs
+    from miles.kernels.moe_router import moe_router_fast as mrf
+    from miles.kernels.moe_router import shared_expert_gate_cuda as seg
+
+    # 1. All 18/18 KERNEL_CU_SOURCES .so libraries must load cleanly on sm_103a
+    assert len(_arch.KERNEL_CU_SOURCES) == 18
+    for so_name, rel_cu in sorted(_arch.KERNEL_CU_SOURCES.items()):
+        cu_path = KERNELS_ROOT / rel_cu
+        so_local = cu_path.parent / so_name
+        lib = _arch.load_kernel_so(so_local, cu_source_path=cu_path, tag="STRICT-ACCEPT")
+        _require_or_skip(lib is not None, f"Failed to load {so_name} ({rel_cu})")
+
+    # 2. Assert every K2 CUDA C launcher is genuinely called (no silent fallback) and returns rc == 0
+    dev = torch.device("cuda")
+    hits: dict[str, int] = {}
+
+    def _spy(lib_obj, sym: str):
+        orig = getattr(lib_obj, sym)
+        def _wrapped(*a, **kw):
+            hits[sym] = hits.get(sym, 0) + 1
+            rc = orig(*a, **kw)
+            assert rc == 0, f"{sym} returned rc={rc}"
+            return rc
+        monkeypatch.setattr(lib_obj, sym, _wrapped)
+
+    hc_lib = hcu._get_lib()
+    for sym in (
+        "launch_hc_norm_inject_fwd_n4_c2048",
+        "launch_hc_gate_mean_fwd_n4_c2048_v2",
+        "launch_hc_norm_and_mix_bwd_n4_c2048",
+        "launch_hc_norm_bwd_n4_c2048_v2_resadd",
+        "launch_hc_combine_fwd_n4_c2048",
+        "launch_hc_combine_bwd_n4_c2048",
+    ):
+        _spy(hc_lib, sym)
+    _spy(mcs._get_lib(), "launch_moe_bool_col_sum_256")
+    _spy(mrf._load_topk_lib(), "launch_moe_topk256_f32")
+    _spy(mrf._load_split_lib(), "launch_split_fp32_to_bf16_hilo")
+    _spy(seg._get_lib(), "launch_shared_gate_mul_add_fwd_c2048_bf16")
+    _spy(seg._get_lib(), "launch_shared_gate_mul_bwd_c2048_bf16")
+    _spy(gdn._get_lib(), "launch_gdn_conv1d_split_qkv_fwd_v2k")
+    _spy(gdn._get_lib(), "launch_gdn_conv1d_merge_qkv_bwd_v2k")
+
+    monkeypatch.setenv("MILES_HC_CUDA", "1")
+    T, n, C, R = 64, 4, 2048, 256
+    x = torch.randn(T, n * C, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(n * C, device=dev, dtype=torch.bfloat16, requires_grad=True) * 0.1
+    wd = torch.randn(R, n * C, device=dev, dtype=torch.bfloat16, requires_grad=True) * 0.02
+    wu = torch.randn(n * C, R, device=dev, dtype=torch.bfloat16, requires_grad=True) * 0.02
+    wi = torch.randn(n, n * C, device=dev, dtype=torch.bfloat16, requires_grad=True) * 0.02
+    res_slot = {"dout": torch.randn(T, n * C, device=dev, dtype=torch.bfloat16)}
+    mix, hp = _HCMixInjectFusedV2.apply(x, w, wd, wu, wi, n, 1e-6, "fp32", res_slot, False)
+    hc.hc_combine(x.detach().clone().requires_grad_(True), mix, hp, n).sum().backward()
+
+    mcs.fast_bool_col_sum(torch.rand((2048, 256), device=dev) < (8.0 / 256))
+    sc = torch.randn((128, 256), device=dev, dtype=torch.float32)
+    mrf.fast_topk(sc, k=8, dim=1)
+    mrf._split_fp32_to_bf16_hilo(sc)
+
+    xs = torch.randn((64, 2048), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    gs = torch.sigmoid(torch.randn((64, 1), device=dev, dtype=torch.bfloat16)).requires_grad_(True)
+    ms = torch.randn((64, 2048), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    seg.fused_shared_gate_mul_add(ms, xs, gs).sum().backward()
+
+    qkv = torch.randn((1, 64, 4096), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    wg = torch.randn((4096, 4), device=dev, dtype=torch.bfloat16, requires_grad=True) * 0.2
+    q, k, v = gdn.fast_conv1d_split_qkv(qkv, wg, "silu", None, None, 8, 128, 16, 128)
+    (q.sum() + k.sum() + v.sum()).backward()
+
+    assert len(hits) == 13 and all(v >= 1 for v in hits.values()), f"Missing launcher hits: {hits}"

@@ -168,3 +168,97 @@ def test_m045_preserve_async_save_before_megatron_derives_use_dist_ckpt(monkeypa
         use_persistent_ckpt_worker=False,
     )
     assert should_preserve_async_save_without_persistent_worker(args_disabled) is False
+
+
+def test_p1_code_01_ple_load_from_hf_rejects_short_read_and_handles_chunked_stream(tmp_path, monkeypatch):
+    """P1-CODE-01 / F10: PLE load_from_hf must loop readinto to completion, check byte size, and fail closed on EOF."""
+    import ast
+    import builtins
+    import struct
+    from pathlib import Path
+    import torch
+
+    ple_path = Path(__file__).resolve().parents[4] / "miles_plugins/models/qwen3_8_next/ops/ple.py"
+    src = ple_path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(ple_path))
+    cls_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "PerLayerEmbeddingTable")
+    fn_node = next(n for n in cls_node.body if isinstance(n, ast.FunctionDef) and n.name == "load_from_hf")
+
+    # Build a minimal safetensors file with 1 shard of shape [2, 2] BF16 (8 bytes)
+    payload_t = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.bfloat16)
+    payload_bytes = payload_t.view(torch.uint8).reshape(-1).numpy().tobytes()
+    key = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+    hdr = json.dumps({key: {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, len(payload_bytes)]}}).encode()
+    shard_file = tmp_path / "shard.safetensors"
+    shard_file.write_bytes(struct.pack("<Q", len(hdr)) + hdr + payload_bytes)
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {key: "shard.safetensors"}}))
+
+    def _weight_map(hf_dir):
+        return json.loads((Path(hf_dir) / "model.safetensors.index.json").read_text())["weight_map"]
+
+    def _safetensors_slice(path, name, cache):
+        raw = Path(path).read_bytes()
+        (hlen,) = struct.unpack("<Q", raw[:8])
+        info = json.loads(raw[8 : 8 + hlen])[name]
+        s, e = info["data_offsets"]
+        return 8 + hlen + s, 8 + hlen + e, info["shape"]
+
+    ns = {"torch": torch, "_weight_map": _weight_map, "_safetensors_slice": _safetensors_slice}
+    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), str(ple_path), "exec"), ns)
+    load_from_hf = ns["load_from_hf"]
+
+    class _FakeTable:
+        def __init__(self):
+            self.hf_layer_index = 1
+            self.shard_ids = [0]
+            self.rows_per_shard = 2
+            self.table = torch.full((2, 2), 17.0, dtype=torch.bfloat16)
+            self._loaded = False
+
+    # 1. Truncated stream (EOF after 3 bytes) -> must raise RuntimeError and keep _loaded == False
+    class _ChunkStream:
+        def __init__(self, data: bytes, max_chunk: int):
+            self._data = data
+            self._pos = 0
+            self._max_chunk = max_chunk
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def seek(self, offset: int):
+            self._pos = offset
+
+        def readinto(self, buf):
+            rem = self._data[self._pos :]
+            if not rem:
+                return 0
+            n = min(len(buf), len(rem), self._max_chunk)
+            buf[:n] = rem[:n]
+            self._pos += n
+            return n
+
+    full_raw = shard_file.read_bytes()
+    trunc_raw = full_raw[:-5]  # only 3 of 8 payload bytes present
+    t_trunc = _FakeTable()
+    monkeypatch.setattr(builtins, "open", lambda p, mode="r": _ChunkStream(trunc_raw, 1024))
+    with pytest.raises(RuntimeError, match="Short read"):
+        load_from_hf(t_trunc, str(tmp_path))
+    assert t_trunc._loaded is False
+
+    # 2. Byte-length mismatch in safetensors slice -> must raise RuntimeError and keep _loaded == False
+    t_badlen = _FakeTable()
+    ns["_safetensors_slice"] = lambda path, name, cache: (0, 6, [2, 2])
+    with pytest.raises(RuntimeError, match="Byte size mismatch"):
+        load_from_hf(t_badlen, str(tmp_path))
+    assert t_badlen._loaded is False
+    ns["_safetensors_slice"] = _safetensors_slice
+
+    # 3. Partial-chunk stream (2 bytes per readinto) -> must loop cleanly and match payload byte-for-byte
+    t_ok = _FakeTable()
+    monkeypatch.setattr(builtins, "open", lambda p, mode="r": _ChunkStream(full_raw, 2))
+    load_from_hf(t_ok, str(tmp_path))
+    assert t_ok._loaded is True
+    assert torch.equal(t_ok.table, payload_t)

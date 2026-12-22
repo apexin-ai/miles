@@ -11,6 +11,9 @@ Covers:
 
 from __future__ import annotations
 
+import ctypes
+import math
+import os
 import types
 from pathlib import Path
 
@@ -22,6 +25,17 @@ from miles.kernels import _arch
 
 def _sm103a_available() -> bool:
     return torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 3)
+
+
+def _strict_gpu_acceptance() -> bool:
+    return os.environ.get("MILES_STRICT_GPU_ACCEPTANCE", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _require_or_skip(cond: bool, msg: str) -> None:
+    if not cond:
+        if _strict_gpu_acceptance():
+            pytest.fail(f"[STRICT-GPU-ACCEPTANCE] {msg}")
+        pytest.skip(msg)
 
 
 def test_k5_qsa_sources_registered_and_support_g6_g8_g12():
@@ -276,8 +290,7 @@ def test_gpu_k5_qsa_tcgen05_g8_vs_triton_parity(monkeypatch, hq, hkv, dkdv_mode)
     """P1-K5-01: End-to-end sm_103a GPU precision parity + mandatory 5-kernel hit & real Split-Q reduction checks."""
     from miles.kernels.attention.qsa import block_attention as ba
 
-    if not ba.hw_kernels_available():
-        pytest.skip("QSA sm_103a .so libraries not built yet")
+    _require_or_skip(ba.hw_kernels_available(), "QSA sm_103a .so libraries not built yet")
 
     torch.manual_seed(500 + hq * 10 + hkv)
     cu_seqlens = torch.tensor([0, 37, 173, 321], device="cuda", dtype=torch.int32)
@@ -314,8 +327,7 @@ def test_gpu_k5_qsa_tcgen05_g8_boundary_matrix(monkeypatch):
     from miles.kernels.attention.qsa import block_attention as ba
     from miles.kernels.attention.qsa.block_index import build_qsa_block_index
 
-    if not ba.hw_kernels_available():
-        pytest.skip("QSA sm_103a .so libraries not built yet")
+    _require_or_skip(ba.hw_kernels_available(), "QSA sm_103a .so libraries not built yet")
 
     hq, hkv, D = 16, 2, 256
     dev = torch.device("cuda")
@@ -400,3 +412,124 @@ def test_gpu_k5_qsa_tcgen05_g8_boundary_matrix(monkeypatch):
         splitq_chunk=64,
         expect_split=True,
     )
+
+
+@pytest.mark.skipif(not _sm103a_available(), reason="Requires sm_103a B300 GPU")
+def test_gpu_k5_qsa_splitq_direct_launcher_budget_exhaustion(monkeypatch):
+    """P2-CODE-01: Direct launch_dkdv_splitq invocation bypassing Python chunk_q clamp.
+
+    Verifies that under tight max_partials with >=2 hot K-tiles:
+      1. Unconstrained (max_partials=2048): splits multiple hot tiles (n_split >= 2, n_part >= 4).
+      2. Budget-exhausted (cap < unconstrained n_part): BOTH split tasks (task_part >= 0) AND unsplit
+         fallback tasks (task_part == -1) execute simultaneously in the same kernel launch, with exact dK/dV parity.
+      3. Extreme cap (max_partials=1): all hot tiles take unsplit fallback (n_split == 0, all task_part == -1).
+    """
+    from miles.kernels.attention.qsa import block_attention as ba
+    from miles.kernels.attention.qsa.block_index import build_qsa_block_index
+
+    _require_or_skip(ba.hw_kernels_available(), "QSA sm_103a .so libraries not built yet")
+
+    dev = torch.device("cuda")
+    torch.manual_seed(777)
+    hq, hkv, group, D = 16, 2, 8, 256
+    scale = D ** -0.5
+    cu = torch.tensor([0, 256, 512], device=dev, dtype=torch.int32)
+    T = int(cu[-1].item())
+
+    # Bias early blocks so >=2 K-tiles accumulate high Q-edge density (>128 edges)
+    blocks = torch.full((T, 32), -1, device=dev, dtype=torch.int32)
+    block_off = 0
+    for s_idx in range(cu.numel() - 1):
+        s0, s1 = int(cu[s_idx]), int(cu[s_idx + 1])
+        seq_len = s1 - s0
+        for pos in range(seq_len):
+            n_whole = pos // 4
+            if n_whole > 0:
+                k_take = min(n_whole, 32)
+                hot = min(8, k_take)
+                sel = list(range(hot))
+                if k_take > hot and n_whole > hot:
+                    rem = torch.randperm(n_whole - hot, device=dev)[: k_take - hot] + hot
+                    sel.extend(rem.tolist())
+                blocks[s0 + pos, : len(sel)] = block_off + torch.tensor(sel, device=dev, dtype=torch.int32)
+        block_off += (seq_len + 3) // 4
+
+    q = torch.randn((T, hq, D), device=dev, dtype=torch.bfloat16) * 0.25
+    k = torch.randn((T, hkv, D), device=dev, dtype=torch.bfloat16) * 0.25
+    v = torch.randn((T, hkv, D), device=dev, dtype=torch.bfloat16) * 0.25
+    do = torch.randn((T, hq, D), device=dev, dtype=torch.bfloat16) * 0.25
+    idx = build_qsa_block_index(blocks, cu, compress_ratio=4, num_heads=hq, num_kv_heads=hkv)
+
+    # Pure Triton reference
+    monkeypatch.setattr(ba, "_load_hw_kernels", lambda: None)
+    q_r, k_r, v_r = q.clone().requires_grad_(True), k.clone().requires_grad_(True), v.clone().requires_grad_(True)
+    o_r = ba.qsa_block_attention(q_r, k_r, v_r, idx, scale)
+    o_r.backward(do)
+    dk_ref, dv_ref = k_r.grad.detach().float(), v_r.grad.detach().float()
+    o_ref, lse_ref = ba._forward(q, k, v, idx, scale)
+    delta_ref = (o_ref.float() * do.float()).sum(dim=-1).contiguous()
+    monkeypatch.undo()
+
+    monkeypatch.setenv("MILES_QSA_DKDV_SPLIT_Q", "1")
+    monkeypatch.setitem(ba._SPLITQ_STATE, "loaded", False)
+    splitq_fn = ba._load_dkdv_splitq_kernel()
+    assert splitq_fn is not None, "lib_qsa_dkdv_splitq.so must load on sm_103a"
+
+    q_c, do_c, lse_c, dl_c = q.contiguous(), do.contiguous(), lse_ref.contiguous(), delta_ref.contiguous()
+    n_tiles = idx.k_order.numel()
+    total_edges = idx.k_query.numel()
+    stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+
+    def _run_direct(chunk_q: int, max_partials: int):
+        grad_k, grad_v = torch.empty_like(k), torch.empty_like(v)
+        extra = total_edges // max(1, chunk_q)
+        max_tasks = n_tiles + extra + 16
+        max_split_tiles = min(n_tiles, extra + 16)
+        alloc_partials = max(max_partials, 1)
+        d_counters = torch.zeros(3, dtype=torch.int32, device=dev)
+        task_buf = torch.full((4, max_tasks), -99, dtype=torch.int32, device=dev)
+        split_buf = torch.empty((3, max_split_tiles), dtype=torch.int32, device=dev)
+        dk_part = torch.empty((hkv, alloc_partials, 16, D), dtype=torch.float32, device=dev)
+        dv_part = torch.empty((hkv, alloc_partials, 16, D), dtype=torch.float32, device=dev)
+        rc = splitq_fn(
+            q_c.data_ptr(), do_c.data_ptr(), k.data_ptr(), v.data_ptr(),
+            idx.k_offsets.data_ptr(), idx.k_query.data_ptr(), idx.k_bits.data_ptr(), idx.k_order.data_ptr(),
+            idx.block_start.data_ptr(), idx.block_len.data_ptr(), idx.last_key.data_ptr(),
+            lse_c.data_ptr(), dl_c.data_ptr(), grad_k.data_ptr(), grad_v.data_ptr(),
+            d_counters.data_ptr(),
+            task_buf[0].data_ptr(), task_buf[1].data_ptr(), task_buf[2].data_ptr(), task_buf[3].data_ptr(),
+            split_buf[0].data_ptr(), split_buf[1].data_ptr(), split_buf[2].data_ptr(),
+            dk_part.data_ptr(), dv_part.data_ptr(),
+            k.stride(0), k.stride(1), v.stride(0), v.stride(1),
+            grad_k.stride(0), grad_k.stride(1), grad_v.stride(0), grad_v.stride(1),
+            idx.block_start.numel(), q_c.shape[0], k.shape[0],
+            float(scale * (1.0 / math.log(2.0))), float(scale),
+            hq, group, n_tiles, hkv, idx.key_tile,
+            chunk_q, max_partials, max_tasks, max_split_tiles,
+            stream_ptr,
+        )
+        torch.cuda.synchronize()
+        assert rc == 0, f"launch_dkdv_splitq rc={rc}"
+        n_tasks, n_split, n_part = d_counters.tolist()
+        task_parts = task_buf[3, :n_tasks].tolist()
+        assert torch.isfinite(grad_k).all() and torch.isfinite(grad_v).all()
+        torch.testing.assert_close(grad_k.float(), dk_ref, atol=4e-2, rtol=3e-2)
+        torch.testing.assert_close(grad_v.float(), dv_ref, atol=4e-2, rtol=3e-2)
+        return n_tasks, n_split, n_part, task_parts
+
+    # 1. Unconstrained split
+    n_tasks_a, n_split_a, n_part_a, tp_a = _run_direct(chunk_q=32, max_partials=2048)
+    assert n_split_a >= 2 and n_part_a >= 4 and n_tasks_a > n_tiles
+
+    # 2. Mixed budget exhaustion: BOTH split (task_part >= 0) AND unsplit fallback (task_part == -1) present
+    cap_mid = max(2, min(4, n_part_a - 2))
+    n_tasks_b, n_split_b, n_part_b, tp_b = _run_direct(chunk_q=32, max_partials=cap_mid)
+    assert n_split_b >= 1 and n_part_b <= cap_mid and n_part_b < n_part_a
+    assert any(p >= 0 for p in tp_b) and any(p == -1 for p in tp_b), (
+        f"Expected mixed split (>=0) and unsplit fallback (-1) tasks, got {tp_b[:32]}"
+    )
+
+    # 3. Extreme cap (max_partials=1): all tasks unsplit (task_part == -1)
+    n_tasks_c, n_split_c, n_part_c, tp_c = _run_direct(chunk_q=32, max_partials=1)
+    assert n_split_c == 0 and n_part_c == 0 and n_tasks_c == n_tiles
+    assert all(p == -1 for p in tp_c)
