@@ -113,45 +113,143 @@ def _dist_sync_device() -> torch.device:
     return torch.device("cpu")
 
 
-def get_available_host_ram_bytes() -> Optional[int]:
-    """Best-effort available Host RAM in bytes (min of cgroup headroom and /proc/meminfo MemAvailable).
+_CGROUP_V1_UNLIMITED_THRESHOLD = 1 << 60
 
-    On Kubernetes Pods (Linux cgroup v2), ``memory.current`` includes reclaimable CPFS page cache
-    (``inactive_file``), so true usable headroom is ``memory.max - max(0, memory.current - inactive_file)``.
-    Returns None on platforms without /proc/meminfo (e.g. macOS).
+
+def _parse_cgroup_paths(proc_cgroup: Path) -> Tuple[Optional[str], Optional[str]]:
+    """Return ``(v2_relpath, v1_mem_relpath)`` parsed from ``/proc/self/cgroup``."""
+    v2_rel: Optional[str] = None
+    v1_rel: Optional[str] = None
+    try:
+        text = proc_cgroup.read_text(encoding="utf-8")
+    except OSError:
+        return None, None
+    for line in text.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        hier_id, controllers, rel = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        if not rel.startswith("/") or ".." in Path(rel).parts:
+            continue
+        if hier_id == "0" and controllers == "":
+            v2_rel = rel
+        elif "memory" in controllers.split(","):
+            v1_rel = rel
+    return v2_rel, v1_rel
+
+
+def _walk_cgroup_ancestors(root: Path, rel: Optional[str]) -> List[Path]:
+    """Return cgroup directories from leaf ``root / rel`` upward to ``root`` (inclusive)."""
+    if rel is None or rel == "/":
+        return [root]
+    leaf = root / rel.lstrip("/")
+    dirs: List[Path] = []
+    cur = leaf
+    while True:
+        dirs.append(cur)
+        if cur == root or cur == cur.parent:
+            break
+        cur = cur.parent
+    return dirs
+
+
+def _read_inactive_file_bytes(stat_path: Path, *, prefer_total: bool = False) -> int:
+    if not stat_path.is_file():
+        return 0
+    inactive_file: Optional[int] = None
+    total_inactive_file: Optional[int] = None
+    try:
+        for line in stat_path.read_text(encoding="utf-8").splitlines():
+            k, _, v = line.partition(" ")
+            v = v.strip()
+            if not v.isdigit():
+                continue
+            if k == "total_inactive_file":
+                total_inactive_file = int(v)
+            elif k == "inactive_file":
+                inactive_file = int(v)
+    except OSError:
+        return 0
+    if prefer_total and total_inactive_file is not None:
+        return total_inactive_file
+    if inactive_file is not None:
+        return inactive_file
+    if total_inactive_file is not None:
+        return total_inactive_file
+    return 0
+
+
+def get_available_host_ram_bytes(
+    *,
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    cgroup_v2_root: Path = Path("/sys/fs/cgroup"),
+    cgroup_v1_memory_root: Path = Path("/sys/fs/cgroup/memory"),
+    meminfo: Path = Path("/proc/meminfo"),
+) -> Optional[int]:
+    """Best-effort available Host RAM in bytes (min of effective cgroup headroom and /proc/meminfo MemAvailable).
+
+    Walks upward along ``/proc/self/cgroup`` through both cgroup v2 (``memory.max`` / ``memory.current`` /
+    ``memory.stat``) and cgroup v1 (``memory.limit_in_bytes`` / ``memory.usage_in_bytes`` / ``memory.stat``)
+    hierarchies so privileged Kubernetes Pods (where ``/sys/fs/cgroup`` mounts the host root and the pod's
+    memory limit lives on ``kubepods-burstable-pod<uid>.slice``) observe the real container limit rather than
+    host RAM. ``memory.current`` includes reclaimable CPFS page cache (``inactive_file``), so usable headroom
+    is ``limit - max(0, current - inactive_file)``. Returns None when neither /proc/meminfo nor any finite
+    cgroup limit is readable (e.g. macOS).
     """
     candidates: List[int] = []
 
-    meminfo = Path("/proc/meminfo")
     if meminfo.is_file():
         try:
-            for line in meminfo.read_text().splitlines():
+            for line in meminfo.read_text(encoding="utf-8").splitlines():
                 if line.startswith("MemAvailable:"):
-                    kb = int(line.split()[1])
-                    candidates.append(kb * 1024)
+                    fields = line.split()
+                    if len(fields) >= 2 and fields[1].isdigit():
+                        candidates.append(int(fields[1]) * 1024)
                     break
         except Exception:
             pass
 
-    cg_max = Path("/sys/fs/cgroup/memory.max")
-    cg_cur = Path("/sys/fs/cgroup/memory.current")
-    cg_stat = Path("/sys/fs/cgroup/memory.stat")
-    if cg_max.is_file() and cg_cur.is_file():
-        try:
-            raw_max = cg_max.read_text().strip()
-            if raw_max.isdigit():
-                limit_b = int(raw_max)
-                cur_b = int(cg_cur.read_text().strip())
-                inactive_file = 0
-                if cg_stat.is_file():
-                    for line in cg_stat.read_text().splitlines():
-                        if line.startswith("inactive_file "):
-                            inactive_file = int(line.split()[1])
-                            break
-                used_nonreclaim = max(0, cur_b - inactive_file)
-                candidates.append(max(0, limit_b - used_nonreclaim))
-        except Exception:
-            pass
+    v2_rel, v1_rel = _parse_cgroup_paths(proc_cgroup)
+
+    # Cgroup v2: walk from process's cgroup leaf upward to cgroup_v2_root and take tightest limit.
+    if cgroup_v2_root.is_dir():
+        for cg_dir in _walk_cgroup_ancestors(cgroup_v2_root, v2_rel):
+            cg_max = cg_dir / "memory.max"
+            cg_cur = cg_dir / "memory.current"
+            if not (cg_max.is_file() and cg_cur.is_file()):
+                continue
+            try:
+                raw_max = cg_max.read_text(encoding="utf-8").strip()
+                raw_cur = cg_cur.read_text(encoding="utf-8").strip()
+                if raw_max.isdigit() and raw_cur.isdigit():
+                    limit_b = int(raw_max)
+                    cur_b = int(raw_cur)
+                    inactive_file = _read_inactive_file_bytes(cg_dir / "memory.stat", prefer_total=False)
+                    used_nonreclaim = max(0, cur_b - inactive_file)
+                    candidates.append(max(0, limit_b - used_nonreclaim))
+            except Exception:
+                pass
+
+    # Cgroup v1 fallback/compat: walk memory controller hierarchy upward to cgroup_v1_memory_root.
+    if cgroup_v1_memory_root.is_dir():
+        for cg_dir in _walk_cgroup_ancestors(cgroup_v1_memory_root, v1_rel):
+            cg_max = cg_dir / "memory.limit_in_bytes"
+            cg_cur = cg_dir / "memory.usage_in_bytes"
+            if not (cg_max.is_file() and cg_cur.is_file()):
+                continue
+            try:
+                raw_max = cg_max.read_text(encoding="utf-8").strip()
+                raw_cur = cg_cur.read_text(encoding="utf-8").strip()
+                if raw_max.isdigit() and raw_cur.isdigit():
+                    limit_b = int(raw_max)
+                    if limit_b >= _CGROUP_V1_UNLIMITED_THRESHOLD:
+                        continue
+                    cur_b = int(raw_cur)
+                    inactive_file = _read_inactive_file_bytes(cg_dir / "memory.stat", prefer_total=True)
+                    used_nonreclaim = max(0, cur_b - inactive_file)
+                    candidates.append(max(0, limit_b - used_nonreclaim))
+            except Exception:
+                pass
 
     return min(candidates) if candidates else None
 
