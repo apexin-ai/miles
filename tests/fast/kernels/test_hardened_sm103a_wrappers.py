@@ -405,6 +405,13 @@ def test_p1_r2_02_moe_router_fast_hilo_inf_no_nan():
     assert g_lo[0, 0].item() == 0.0 and g_lo[0, 1].item() == 0.0
     assert torch.allclose(g_hi[0, 2:].float() + g_lo[0, 2:].float(), go[0, 2:], atol=1e-4)
 
+    if torch.cuda.is_available() and _arch.is_sm103a():
+        go_cu = go.cuda()
+        g_hi_cu, g_lo_cu = mrf._split_fp32_to_bf16_hilo(go_cu)
+        assert not torch.isnan(g_lo_cu).any(), f"CUDA Inf - Inf produced NaN in g_lo: {g_lo_cu}"
+        assert g_lo_cu[0, 0].item() == 0.0 and g_lo_cu[0, 1].item() == 0.0
+        assert torch.allclose(g_hi_cu[0, 2:].float() + g_lo_cu[0, 2:].float(), go_cu[0, 2:], atol=1e-4)
+
 
 def test_p1_r2_04_qsa_host_offload_idempotent_release_and_gc_cleanup():
     import gc

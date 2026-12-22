@@ -52,7 +52,13 @@ def _load_split_lib():
 @torch.compiler.disable
 def _split_fp32_to_bf16_hilo(go_2d: torch.Tensor):
     lib = _load_split_lib()
-    if lib is not None and go_2d.is_contiguous() and (go_2d.numel() % 4 == 0) and (go_2d.data_ptr() % 16 == 0):
+    if (
+        lib is not None
+        and go_2d.is_cuda
+        and go_2d.is_contiguous()
+        and (go_2d.numel() % 4 == 0)
+        and (go_2d.data_ptr() % 16 == 0)
+    ):
         g_hi = torch.empty(go_2d.shape, dtype=torch.bfloat16, device=go_2d.device)
         g_lo = torch.empty(go_2d.shape, dtype=torch.bfloat16, device=go_2d.device)
         stream = torch.cuda.current_stream(go_2d.device).cuda_stream

@@ -488,6 +488,9 @@ def test_gpu_k2_1_hc_fused_cuda_parity(C, T, precision, monkeypatch):
     out_ref = _run(False)
     out_cu = _run(True)
     for idx, (a, b) in enumerate(zip(out_cu, out_ref, strict=True)):
+        if a is None or b is None:
+            assert a is None and b is None, f"HC None-grad mismatch output {idx} C={C} T={T}"
+            continue
         torch.testing.assert_close(a.float(), b.float(), atol=2e-2, rtol=2e-2, msg=f"HC mismatch output {idx} C={C} T={T}")
 
 
@@ -515,10 +518,7 @@ def test_gpu_k2_1b_hc_combine_and_resadd_parity(C, T, monkeypatch):
         xi = x.detach().clone().requires_grad_(True)
         oi = out_sub.detach().clone().requires_grad_(True)
         hi = h_post.detach().clone().requires_grad_(True)
-        if T == 0:
-            y = xi + (hi.unsqueeze(-1) * oi.float().unsqueeze(1)).reshape(0, n * C).to(torch.bfloat16)
-        else:
-            y = hc.hc_combine(xi, oi, hi, n, fused=True)
+        y = hc.hc_combine(xi, oi, hi, n)
         (y * dy).sum().backward()
         return y, xi.grad, oi.grad, hi.grad
 
@@ -540,18 +540,22 @@ def test_gpu_k2_1b_hc_combine_and_resadd_parity(C, T, monkeypatch):
             def _run_resadd(use_cuda: bool):
                 monkeypatch.setenv("MILES_HC_CUDA", "1" if use_cuda else "0")
                 xi = x.detach().clone().requires_grad_(True)
-                ri = res_in.detach().clone().requires_grad_(True)
+                res_slot = {"dout": res_in.detach().clone()}
                 wi_n = w.detach().clone().requires_grad_(True)
                 wdi = wd.detach().clone().requires_grad_(True)
                 wui = wu.detach().clone().requires_grad_(True)
                 wii = wi.detach().clone().requires_grad_(True)
-                mix, hp = _HCMixInjectFusedV2.apply(xi, wi_n, wdi, wui, wii, n, eps, "fp32", ri, save_z2)
+                mix, hp = _HCMixInjectFusedV2.apply(xi, wi_n, wdi, wui, wii, n, eps, "fp32", res_slot, save_z2)
                 (mix * dm).sum().add((hp * dh).sum()).backward()
-                return mix, hp, xi.grad, ri.grad, wi_n.grad, wdi.grad, wui.grad, wii.grad
+                assert res_slot["dout"] is None, f"res_slot['dout'] was not cleared (use_cuda={use_cuda}, T={T})"
+                return mix, hp, xi.grad, wi_n.grad, wdi.grad, wui.grad, wii.grad
 
             r_ref = _run_resadd(False)
             r_cu = _run_resadd(True)
             for idx, (a, b) in enumerate(zip(r_cu, r_ref, strict=True)):
+                if a is None or b is None:
+                    assert a is None and b is None, f"HC resadd None-grad mismatch {idx} C={C} T={T}"
+                    continue
                 torch.testing.assert_close(
                     a.float(), b.float(), atol=2e-2, rtol=2e-2,
                     msg=f"HC resadd(save_z2={save_z2}) mismatch {idx} C={C} T={T}",
@@ -689,13 +693,16 @@ def test_gpu_k2_5_gdn_conv1d_split_qkv_parity(gl, hl, dim, cu_dtype, T):
         mixed = qkv2.reshape(1, 0, dim) * (w2.sum() * 0)
     else:
         segs = [(0, T)] if cu is None else [(int(cu[i]), int(cu[i + 1])) for i in range(cu.numel() - 1)]
+        # Hoist w2.float() outside the segment loop so PyTorch accumulates dw across segments in FP32
+        # before a single cast to BF16, matching the CUDA kernel and avoiding per-segment BF16 cancellation.
+        w2_f = w2.float()
         parts = []
         for s, e in segs:
             if e <= s:
                 continue
             seg_x = qkv2[:, s:e, :].float().transpose(1, 2)  # [1, dim, L]
             seg_x = F.pad(seg_x, (3, 0))
-            conv_out = F.conv1d(seg_x, w2.float().unsqueeze(1), groups=dim)
+            conv_out = F.conv1d(seg_x, w2_f.unsqueeze(1), groups=dim)
             parts.append(F.silu(conv_out).transpose(1, 2).to(torch.bfloat16))
         mixed = torch.cat(parts, dim=1) if parts else (qkv2.reshape(1, 0, dim) * (w2.sum() * 0))
     q2, k2, v2 = mixed.view(1, T, gl, group_dim).split([128, 128, gv], dim=-1)
