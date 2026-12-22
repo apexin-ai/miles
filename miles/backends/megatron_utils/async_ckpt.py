@@ -763,6 +763,7 @@ def install_forkfree_async_ckpt(*, force: bool = False) -> bool:
             return False
 
         import megatron.core.dist_checkpointing.strategies.filesystem_async as fs_async
+        import megatron.core.dist_checkpointing.strategies.torch as torch_strategy
         import megatron.training.async_utils as mt_async
         from torch.distributed.checkpoint.filesystem import DEFAULT_SUFFIX
         from torch.distributed.checkpoint.planner import WriteItemType
@@ -778,6 +779,7 @@ def install_forkfree_async_ckpt(*, force: bool = False) -> bool:
         _ORIGINAL_FS_METHODS["get_save_function_and_args"] = fs_async.FileSystemWriterAsync.get_save_function_and_args
         _ORIGINAL_FS_METHODS["preload_tensors"] = fs_async.FileSystemWriterAsync.preload_tensors
         _ORIGINAL_FS_METHODS["init_persistent_async_worker"] = mt_async.init_persistent_async_worker
+        _ORIGINAL_FS_METHODS["get_async_strategy"] = getattr(torch_strategy, "get_async_strategy", None)
 
         def _forkfree_prepare_write_data(self, plan, planner) -> None:
             storage_plan = plan.storage_data
@@ -851,6 +853,16 @@ def install_forkfree_async_ckpt(*, force: bool = False) -> bool:
         fs_async.FileSystemWriterAsync.get_save_function_and_args = _forkfree_get_save_function_and_args
         fs_async.FileSystemWriterAsync.preload_tensors = staticmethod(_forkfree_preload_tensors)
         mt_async.init_persistent_async_worker = _forkfree_init_persistent_async_worker
+        if _ORIGINAL_FS_METHODS["get_async_strategy"] is not None:
+            _orig_get_async_strategy = _ORIGINAL_FS_METHODS["get_async_strategy"]
+
+            def _forkfree_get_async_strategy(async_strategy: str = "mcore", module=None):
+                # Force Megatron's mcore async strategy so our patched fork-free FileSystemWriterAsync
+                # is used instead of nvidia_resiliency_ext's nvrx writer (whose save_args[1] is None).
+                return _orig_get_async_strategy("mcore", module=module)
+
+            _forkfree_get_async_strategy.miles_forkfree_async = True
+            torch_strategy.get_async_strategy = _forkfree_get_async_strategy
 
         global _ATEXIT_REGISTERED
         if not _ATEXIT_REGISTERED:
