@@ -181,7 +181,7 @@ def test_p1_code_01_ple_load_from_hf_rejects_short_read_and_handles_chunked_stre
     ple_path = Path(__file__).resolve().parents[4] / "miles_plugins/models/qwen3_8_next/ops/ple.py"
     src = ple_path.read_text(encoding="utf-8")
     tree = ast.parse(src, filename=str(ple_path))
-    cls_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "PerLayerEmbeddingTable")
+    cls_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Qwen38NextFrozenNGramEmbedding")
     fn_node = next(n for n in cls_node.body if isinstance(n, ast.FunctionDef) and n.name == "load_from_hf")
 
     # Build a minimal safetensors file with 1 shard of shape [2, 2] BF16 (8 bytes)
