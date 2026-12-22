@@ -116,7 +116,7 @@ def test_qwen4_moe_export_passthrough_and_native_dtype():
     args = SimpleNamespace(enable_mtp_training=True)
     p_moe = hf_export_passthrough("qwen4_moe", args)
     p_exp = hf_export_passthrough("qwen4_exp", args)
-    assert set(p_moe.keys()) == set(p_exp.keys())
+    assert set(p_moe.groups.keys()) == set(p_exp.groups.keys())
     assert native_export_dtype("qwen4_moe", "model.language_model.layers.0.linear_attn.A_log", "BF16") == "F32"
     assert native_export_dtype("qwen4_moe", "model.language_model.layers.0.self_attn.q_proj.weight", "BF16") is None
 
@@ -134,7 +134,7 @@ def test_qwen4_moe_convert_to_hf_dispatch():
     import torch
 
     args = SimpleNamespace(
-        backend=SimpleNamespace(),
+        backend=SimpleNamespace(vocab_size=248320),
         qwen38_gdn_head_sharded=False,
     )
     t = torch.zeros(4)
