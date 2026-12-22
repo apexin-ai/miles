@@ -357,8 +357,8 @@ def get_qwen38_vision_model_provider(pre_process=True, post_process=True, vp_sta
         # rope fusion is fine: attention takes MCore's raw mRoPE freqs, the QSA indexer a materialized table
         raise ValueError("Qwen image SFT needs mRoPE positions (--position-embedding-type mrope)")
     config = json.loads((Path(args.hf_checkpoint) / "config.json").read_text())
-    if config.get("model_type") != "qwen4_exp" or config.get("language_model_only"):
-        raise ValueError("Expected a complete native Qwen3.8-Flash-Next model")
+    if config.get("model_type") not in ("qwen4_exp", "qwen4_moe") or config.get("language_model_only"):
+        raise ValueError("Expected a complete native Qwen3.8-Flash-Next / Qwen4-MoE multimodal model")
     provider_args = type(args).model_validate(dict(args) | {"custom_model_provider_path": None})
     model = get_model_provider_func(provider_args)(
         pre_process=pre_process, post_process=post_process, vp_stage=vp_stage

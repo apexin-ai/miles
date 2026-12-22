@@ -126,3 +126,4 @@ def _hf_export_passthrough(args: TrainerConfig) -> dict[str, PassthroughGroup]:
 
 
 register_hf_export_passthrough("qwen4_exp", _hf_export_passthrough)
+register_hf_export_passthrough("qwen4_moe", _hf_export_passthrough)

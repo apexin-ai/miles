@@ -84,8 +84,15 @@ def should_preserve_async_save_without_persistent_worker(args: Any) -> bool:
     writer that does NOT use ``PersistentAsyncCaller`` (avoiding spawn + /dev/shm pickling), so ``args.async_save``
     must remain True. Non-forkfree paths keep Megatron's original safety guard completely unchanged.
     """
-    return bool(
+    use_dist_ckpt = bool(
         getattr(args, "use_dist_ckpt", False)
+        or (
+            not getattr(args, "no_use_dist_ckpt", False)
+            and getattr(args, "ckpt_format", None) in ("torch_dist", "zarr", "torch_dcp")
+        )
+    )
+    return bool(
+        use_dist_ckpt
         and getattr(args, "async_save", False)
         and not getattr(args, "use_persistent_ckpt_worker", False)
         and is_explicitly_enabled()

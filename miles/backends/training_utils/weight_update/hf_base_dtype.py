@@ -26,7 +26,7 @@ def checkpoint_model_type(directory: Path) -> str | None:
 def native_export_dtype(model_type: str | None, name: str, base_dtype: str) -> str | None:
     """Wider native storage explicitly supported by both the HF writer and the verifier."""
     if (
-        model_type == "qwen4_exp"
+        model_type in ("qwen4_exp", "qwen4_moe")
         and base_dtype in {"BF16", "F16", "F32"}
         and re.fullmatch(r"model\.language_model\.layers\.\d+\.linear_attn\.A_log", name)
     ):
