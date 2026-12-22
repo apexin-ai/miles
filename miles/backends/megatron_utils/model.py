@@ -643,13 +643,16 @@ def run_forward_backward_pass(
                 or getattr(args.backend, "multi_lora", False)
                 or getattr(args, "enable_multi_lora", False)
             )
+            _chunked_lm_head_allow_mtp = (
+                os.environ.get("MILES_CHUNKED_LM_HEAD_ALLOW_MTP", "0").strip().lower() in ("1", "true", "yes", "on")
+            )
             if (
                 not forward_only
                 and args.loss_type == "sft_loss"
                 and batch.get("loss_fn") is None
                 and getattr(args, "loss_fn", None) is None
                 and args.log_probs_backend == "fused"
-                and not args.enable_mtp_training
+                and (not args.enable_mtp_training or _chunked_lm_head_allow_mtp)
                 and not args.enable_witness
                 and args.qkv_format == "thd"
                 and not getattr(args, "recompute_loss_function", False)
@@ -679,8 +682,11 @@ def run_forward_backward_pass(
                     from miles.backends.training_utils.loss.hub.chunked_lm_head import (
                         capture_hidden_for_chunked_lm_head,
                         is_enabled as _chunked_lm_head_enabled,
+                        maybe_install_chunked_mtp_ce,
                     )
                     if _chunked_lm_head_enabled():
+                        if args.enable_mtp_training:
+                            maybe_install_chunked_mtp_ce()
                         forward_kwargs["output_processor"] = capture_hidden_for_chunked_lm_head
 
             output_tensor = model(
