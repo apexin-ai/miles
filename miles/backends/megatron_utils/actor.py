@@ -93,6 +93,7 @@ from .model import (
 from .named_weights import named_params_and_buffers
 from .optimizer_utils import reset_optimizer_state
 from .parallel import verify_allgather_cp_support, verify_megatron_parallel_state
+from .pre_sleep_cleanup import install_megatron_grad_release_hooks, run_pre_sleep_cleanup
 from .replay_utils import register_replay_list_moe
 
 logging.getLogger("megatron").setLevel(logging.WARNING)
@@ -195,6 +196,7 @@ class MegatronTrainRayActor(TrainRayActor):
         dist.barrier(group=get_gloo_group())
 
         if args.offload_train:
+            install_megatron_grad_release_hooks()
             if (x := args.train_memory_margin_bytes) > 0:
                 # --train-memory-margin-bytes can tune this
                 logger.info(f"Set torch_memory_saver.memory_margin_bytes to {x}")
@@ -533,6 +535,10 @@ class MegatronTrainRayActor(TrainRayActor):
 
         self._finalize_pending_async_save()
         self._clear_quantized_weight_workspaces()
+        try:
+            run_pre_sleep_cleanup(self)
+        except Exception as exc:
+            logger.warning("pre_sleep_cleanup failed (%s: %s); continuing sleep()", type(exc).__name__, exc)
         clear_memory(clear_host_memory=True)
         print_memory("before offload model")
         should_log_cpu_memory = is_first_replica_megatron_main_rank() and self._last_rollout_id is not None

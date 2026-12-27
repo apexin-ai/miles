@@ -17,16 +17,24 @@ from miles_plugins.models.deepseek_v4.ops.norm import RMSNorm
 
 
 def select_candidate_blocks(
-    logits: torch.Tensor, compress_lens: torch.Tensor, topk_blocks: int, block_size: int
+    logits: torch.Tensor,
+    compress_lens: torch.Tensor,
+    topk_blocks: int,
+    block_size: int,
+    *,
+    return_blocks: bool = False,
 ) -> torch.Tensor:
     width = logits.size(-1)
-    scores = F.pad(logits, (0, -width % block_size), value=-torch.inf)
+    pad = -width % block_size
+    scores = F.pad(logits, (0, pad), value=-torch.inf) if pad else logits
     scores = scores.unflatten(-1, (-1, block_size)).amax(dim=-1)
     num_blocks = scores.size(-1)
     last = (compress_lens - 1) // block_size
     scores = scores.masked_fill(torch.arange(num_blocks, device=logits.device) == last, torch.inf)
     top = scores.topk(min(topk_blocks, num_blocks), dim=-1)
     keep = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, top.indices, top.values > -torch.inf)
+    if return_blocks:
+        return keep
     return keep.repeat_interleave(block_size, dim=-1)[..., :width]
 
 
@@ -76,7 +84,12 @@ def indexer_select(
             k_t = torch.nn.functional.pad(k_t, (0, 0, 0, 0, 0, pad_kv))
     chunk = seqlen if not query_chunk or query_chunk >= seqlen else query_chunk
     idx_parts: list[torch.Tensor] = []
-    cand_parts: list[torch.Tensor] = []
+    if is_candidate_source:
+        assert candidate_block_size > 0, f"candidate_block_size must be > 0, got {candidate_block_size}"
+        expected_blocks = (n_kv + candidate_block_size - 1) // candidate_block_size
+        candidates_out = torch.empty((bsz, seqlen, expected_blocks), dtype=torch.bool, device=q.device)
+    else:
+        candidates_out = candidates
     for s in range(0, seqlen, chunk):
         e = min(s + chunk, seqlen)
         lens = compress_lens[s:e].to(torch.int32)
@@ -91,13 +104,27 @@ def indexer_select(
         )
         # with clean_logits, indexer_logits_sbhd wrote -inf outside [0, lens) for every query
         if is_candidate_source:
-            cand = select_candidate_blocks(
-                scores[..., :n_kv], lens.unsqueeze(-1), candidate_topk_blocks, candidate_block_size
+            # Fill pre-allocated compact block-level mask [bsz, seqlen, ceil(n_kv / block_size)]
+            # in-place (avoids torch.cat 2x peak; 8 GiB vs 64 GiB at 1M CP=16).
+            candidates_out[:, s:e] = select_candidate_blocks(
+                scores[..., :n_kv],
+                lens.unsqueeze(-1),
+                candidate_topk_blocks,
+                candidate_block_size,
+                return_blocks=True,
             )
-            cand_parts.append(cand)
         elif uses_candidates:
             assert candidates is not None
-            scores[..., :n_kv].masked_fill_(~candidates[:, s:e], -torch.inf)
+            cand_chunk = candidates[:, s:e]
+            if cand_chunk.size(-1) != n_kv:
+                assert candidate_block_size > 0, f"candidate_block_size must be > 0, got {candidate_block_size}"
+                expected_blocks = (n_kv + candidate_block_size - 1) // candidate_block_size
+                assert cand_chunk.size(-1) == expected_blocks, (
+                    f"candidates last dim {cand_chunk.size(-1)} matches neither n_kv={n_kv} "
+                    f"nor expected_blocks={expected_blocks}"
+                )
+                cand_chunk = cand_chunk.repeat_interleave(candidate_block_size, dim=-1)[..., :n_kv]
+            scores[..., :n_kv].masked_fill_(~cand_chunk, -torch.inf)
         if deep_selecting:
             flat = scores.reshape(bsz * (e - s), scores.size(-1))
             row_end = lens.to(torch.int32).repeat(bsz)
@@ -109,6 +136,7 @@ def indexer_select(
                 return_value=False,
                 idx_oob_fill_value=-1,
             )
+            del scores, flat
             idx = idx.reshape(bsz, e - s, -1)
             if n_kv < topk:
                 idx = torch.nn.functional.pad(idx, (0, topk - n_kv), value=-1)
@@ -117,6 +145,7 @@ def indexer_select(
         if n_kv < topk:
             scores = torch.nn.functional.pad(scores, (0, topk - n_kv), value=-torch.inf)
         idx = topk_fn(scores.reshape(bsz * (e - s), scores.size(-1)), topk, row_starts.repeat(bsz), lens.repeat(bsz))
+        del scores
         idx = idx.reshape(bsz, e - s, topk)
         if canonical_topk:
             idx_parts.append(idx.to(torch.int64))
@@ -124,9 +153,7 @@ def indexer_select(
         idx = idx.sort(dim=-1).values.to(torch.int64)
         idx_parts.append(torch.where(idx < lens.unsqueeze(-1), idx, -1))
     idx = idx_parts[0] if len(idx_parts) == 1 else torch.cat(idx_parts, dim=1)
-    if is_candidate_source:
-        candidates = cand_parts[0] if len(cand_parts) == 1 else torch.cat(cand_parts, dim=1)
-    return idx, candidates
+    return idx, candidates_out
 
 
 class DeepSeekV41Indexer(MegatronModule):

@@ -128,7 +128,7 @@ def v41_pipeline_bounds(config, vp_stage):
     return offset + 1, offset + get_num_layers_to_build(config, vp_stage)
 
 
-_CARRY_PRE, _CARRY_IDS, _CARRY_LATENT, _CARRY_INDEX_K, _CARRY_TOPK, _CARRY_CAND = range(6)
+_CARRY_PRE, _CARRY_IDS, _CARRY_LATENT, _CARRY_INDEX_K, _CARRY_TOPK, _CARRY_CAND, _CARRY_CAND_BLOCKS = range(7)
 _CARRY_HEADER_INTS = 48
 
 
@@ -202,8 +202,9 @@ def v41_pack_carry(hidden: torch.Tensor, rt, plan: V41CarryPlan) -> torch.Tensor
         add(_CARRY_TOPK, 0, rt.topk.shape, _bits_to_bf16(rt.topk))
     if plan.candidates:
         bs = plan.candidate_block_size
-        blocks = rt.candidates[..., ::bs]
-        add(_CARRY_CAND, bs, (*rt.candidates.shape[:-1], rt.candidates.shape[-1]), _bits_to_bf16(blocks))
+        # indexer_select stores compact block-level bool masks [bsz, seqlen, num_blocks];
+        # pack directly with explicit _CARRY_CAND_BLOCKS tag (no ::bs subsampling).
+        add(_CARRY_CAND_BLOCKS, bs, rt.candidates.shape, _bits_to_bf16(rt.candidates))
     header = torch.zeros(_CARRY_HEADER_INTS, dtype=torch.int32, device=hidden.device)
     header[0] = len(meta)
     flat_meta = [v for m in meta for v in m]
@@ -249,6 +250,11 @@ def v41_unpack_carry(hidden: torch.Tensor, rt, base_cols: int) -> torch.Tensor:
             raw = carry[off : off + n].detach().view(torch.uint8)
             blocks = raw[: d0 * d1 * nb].view(d0, d1, nb).bool()
             rt.candidates = blocks.repeat_interleave(bs, dim=-1)[..., :d2]
+        elif kind == _CARRY_CAND_BLOCKS:
+            nb = d2
+            n = (d0 * d1 * nb + 1) // 2
+            raw = carry[off : off + n].detach().view(torch.uint8)
+            rt.candidates = raw[: d0 * d1 * nb].view(d0, d1, nb).bool()
         else:
             raise ValueError(f"unknown carry section {kind}")
         off += n
