@@ -241,16 +241,23 @@ class Qwen38NextFrozenNGramEmbedding(MegatronModule):
             name = f"{prefix}.{buf_name}"
             path = f"{hf_checkpoint}/{index[name]}"
             start, end, shape = _safetensors_slice(path, name, cache)
+            expected_bytes = end - start
             with open(path, "rb") as f:
                 f.seek(start)
-                raw = f.read(end - start)
+                raw = f.read(expected_bytes)
+            if len(raw) != expected_bytes:
+                raise RuntimeError(
+                    f"Short read loading PLE metadata {name} from {path}: "
+                    f"read {len(raw)} of {expected_bytes} bytes"
+                )
             vals = torch.frombuffer(bytearray(raw), dtype=torch.int64).clone()
             getattr(self, buf_name).copy_(
                 vals.reshape(shape)
             )  # config-access-exempt: attribute selected at runtime from buf_name
 
     def load_from_hf(self, hf_checkpoint: str) -> None:
-        """Fill the table from the HF safetensors."""
+        """Fill the table from the HF safetensors, failing closed on any size mismatch or short read."""
+        self._loaded = False
         index = _weight_map(hf_checkpoint)
         prefix = f"model.language_model.layers.{self.hf_layer_index}.ple.ple_embedding"
         cache: dict = {}
@@ -261,10 +268,24 @@ class Qwen38NextFrozenNGramEmbedding(MegatronModule):
             rows = i * self.rows_per_shard
             dst = self.table[rows : rows + shape[0]]
             assert tuple(dst.shape) == tuple(shape), f"{name}: {tuple(dst.shape)} vs {shape}"
+            expected_bytes = dst.numel() * dst.element_size()
+            if end - start != expected_bytes:
+                raise RuntimeError(
+                    f"Byte size mismatch loading PLE shard {name} from {path}: "
+                    f"safetensors slice is {end - start} bytes, tensor expects {expected_bytes} bytes"
+                )
             with open(path, "rb") as f:
                 f.seek(start)
                 mv = memoryview(dst.view(torch.uint8).reshape(-1).numpy())  # type: ignore[arg-type]
-                f.readinto(mv)
+                read_total = 0
+                while read_total < expected_bytes:
+                    n = f.readinto(mv[read_total:])
+                    if not n:
+                        raise RuntimeError(
+                            f"Short read loading PLE shard {name} from {path}: "
+                            f"read {read_total} of {expected_bytes} bytes (unexpected EOF)"
+                        )
+                    read_total += n
 
         self._loaded = True
 

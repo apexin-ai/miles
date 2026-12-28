@@ -9,6 +9,7 @@ exact Megatron FP32 main_grad accumulation and DDP grad_added_to_main_grad hook 
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -27,6 +28,19 @@ from miles.kernels.softmax import token_log_softmax as kernels
 
 def is_enabled() -> bool:
     return os.environ.get("MILES_CHUNKED_LM_HEAD", "1") == "1"
+
+
+def allow_mtp() -> bool:
+    """Opt-in gate allowing chunked_lm_head (+ chunked MTP CE) when MTP training is enabled.
+
+    Default OFF ("0") to guarantee 100% zero behavior change on Qwen3.8 125B.
+    Set ``MILES_CHUNKED_LM_HEAD_ALLOW_MTP=1`` to enable for Qwen4-35B TP1/EP8 & TP2/EP8.
+    """
+    return os.environ.get("MILES_CHUNKED_LM_HEAD_ALLOW_MTP", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def is_mtp_enabled() -> bool:
+    return is_enabled() and allow_mtp()
 
 
 def get_chunk_size() -> int:
@@ -89,7 +103,7 @@ def capture_hidden_for_chunked_lm_head(
     if tp_group is None:
         from miles.backends.training_utils.parallel import get_parallel_state
         tp_group = get_parallel_state().tp.group
-    tp_size = dist.get_world_size(tp_group) if tp_group is not None else 1
+    tp_size = dist.get_world_size(tp_group) if (tp_group is not None and dist.is_initialized()) else 1
     # hidden_states is [S_local, B=1, H]
     assert hidden_states.dim() == 3 and hidden_states.size(1) == 1, (
         f"chunked_lm_head expects thd [S, 1, H], got {tuple(hidden_states.shape)}"
@@ -122,7 +136,7 @@ class _ChunkedLMHeadFusedLogProbs(torch.autograd.Function):
         chunk_size: int,
     ):
         tp_group = options.tp_group
-        tp_size = dist.get_world_size(tp_group) if tp_group is not None else 1
+        tp_size = dist.get_world_size(tp_group) if (tp_group is not None and dist.is_initialized()) else 1
 
         # 1. Gather hidden states from SP if needed ([T, H] BF16 <= 1.25 GiB at T=262k)
         h_in = hidden_states.squeeze(1).contiguous()  # [T/TP, H] or [T, H]
@@ -228,14 +242,23 @@ class _ChunkedLMHeadFusedLogProbs(torch.autograd.Function):
     def backward(ctx, grad_log_probs: Tensor, grad_entropy: Tensor):
         options: _FusedOptions = ctx.options
         tp_group = options.tp_group
-        tp_size = dist.get_world_size(tp_group) if tp_group is not None else 1
+        tp_size = dist.get_world_size(tp_group) if (tp_group is not None and dist.is_initialized()) else 1
 
         if ctx.R == 0:
             (weight,) = ctx.saved_tensors
             dh = torch.zeros(ctx.hidden_shape, dtype=weight.dtype, device=weight.device)
             # P0-08: force zeroed dummy wgrad on R==0 so autograd never adds uninitialized memory to weight.grad
-            dw = _finalize_dummy_wgrad(weight, ctx.gradient_accumulation_fusion, ctx.main_grad, weight.dtype, force_zero=True)
-            db = torch.zeros((weight.size(0),), dtype=weight.dtype, device=weight.device) if ctx.has_bias else None
+            if not ctx.needs_input_grad[1]:
+                dw = None
+            else:
+                dw = _finalize_dummy_wgrad(
+                    weight, ctx.gradient_accumulation_fusion, ctx.main_grad, weight.dtype, force_zero=True
+                )
+            db = (
+                torch.zeros((weight.size(0),), dtype=weight.dtype, device=weight.device)
+                if (ctx.has_bias and ctx.needs_input_grad[2])
+                else None
+            )
             return dh, dw, db, None, None, None, None, None, None
 
         saved = list(ctx.saved_tensors)
@@ -339,7 +362,9 @@ class _ChunkedLMHeadFusedLogProbs(torch.autograd.Function):
                 dist.all_reduce(dh_full, group=tp_group)
             dh_out = dh_full.unsqueeze(1)
 
-        if ctx.gradient_accumulation_fusion:
+        if not need_wgrad:
+            dw_out = None
+        elif ctx.gradient_accumulation_fusion:
             dw_out = _finalize_dummy_wgrad(weight, True, ctx.main_grad, h_dtype)
         else:
             dw_out = dw_accum
@@ -385,7 +410,11 @@ def chunked_lm_head_fused_log_probs(
         weight, "main_grad"
     )
     # Build dummy [1, V_local] view metadata for _vocab_range
-    start = dist.get_rank(tp_group) * deferred.vocab_local if tp_group is not None else 0
+    start = (
+        dist.get_rank(tp_group) * deferred.vocab_local
+        if (tp_group is not None and dist.is_initialized())
+        else 0
+    )
     n_unpadded = (
         deferred.vocab_local
         if vocab_size is None
@@ -411,3 +440,158 @@ def chunked_lm_head_fused_log_probs(
         get_chunk_size(),
     )
     return log_probs, (entropy if with_entropy else None)
+
+
+_MTP_CE_INSTALLED = False
+_MTP_CE_LOGGED = False
+_MTP_CE_MISSING_LOGGED = False
+_MTP_CE_FALLBACK_HIT = False
+_MTP_CE_FALLBACK_LOGGED = False
+_MAIN_HEAD_CHUNKED_ACTIVE = False
+
+
+@contextmanager
+def chunked_lm_head_runtime_scope(main_active: bool):
+    """Track whether the active ``model()`` forward installed chunked main LM head."""
+    global _MAIN_HEAD_CHUNKED_ACTIVE
+    prev = _MAIN_HEAD_CHUNKED_ACTIVE
+    _MAIN_HEAD_CHUNKED_ACTIVE = bool(main_active)
+    try:
+        yield
+    finally:
+        _MAIN_HEAD_CHUNKED_ACTIVE = prev
+
+
+def is_chunked_mtp_runtime_active() -> bool:
+    """True iff chunked main LM head is active in the current forward, Patch 0008 MTP CE hook is
+    installed, and no unchunked MTP fallback has occurred (P1-KREV-01 fail-closed gate)."""
+    return (
+        is_mtp_enabled()
+        and _MAIN_HEAD_CHUNKED_ACTIVE
+        and _MTP_CE_INSTALLED
+        and not _MTP_CE_FALLBACK_HIT
+    )
+
+
+def chunked_mtp_ce(
+    output_layer: torch.nn.Module,
+    hidden: Tensor,
+    output_weight: Tensor | None,
+    runtime_gather_output,
+    labels: Tensor,
+    tp_group: dist.ProcessGroup | None,
+    *,
+    fallback_fn=None,
+) -> Tensor:
+    """Chunked vocab-parallel cross-entropy for Megatron MTP layers (replaces full [T, V/TP] logits).
+
+    Matches ``_q38_checkpointed_mtp_ce`` (Patch 0008) mathematically: computes fp32 per-token CE
+    ``[1, T]`` over Megatron's padded vocab (``vocab_size=None``) in chunks of ``get_chunk_size()``
+    tokens, cutting TP=1 T=191K peak MTP logits from 88.4 GiB down to <= 7.6 GiB (and TP=2 from
+    44.2 GiB to <= 3.8 GiB). Properly preserves ``mtp_detach_heads=True`` (detached ``output_weight``
+    skips wgrad) and ``mtp_detach_heads=False`` (accumulates wgrad into ``weight.main_grad`` when
+    ``gradient_accumulation_fusion=True``).
+    """
+    global _MTP_CE_LOGGED, _MTP_CE_FALLBACK_HIT, _MTP_CE_FALLBACK_LOGGED
+    weight = output_weight if output_weight is not None else output_layer.weight
+    sp = bool(getattr(output_layer, "sequence_parallel", False))
+    tp_size = dist.get_world_size(tp_group) if (tp_group is not None and dist.is_initialized()) else 1
+    can_chunk = (
+        not runtime_gather_output
+        and hidden.dim() == 3
+        and hidden.size(1) == 1
+        and labels.dim() == 2
+        and labels.size(0) == 1
+        and labels.size(1) == int(hidden.size(0)) * (tp_size if sp else 1)
+    )
+    if not can_chunk:
+        if fallback_fn is not None:
+            _MTP_CE_FALLBACK_HIT = True
+            if not _MTP_CE_FALLBACK_LOGGED:
+                _MTP_CE_FALLBACK_LOGGED = True
+                print(
+                    f"[CHUNKED-MTP-CE] Fallback to unchunked MTP CE (runtime_gather_output={runtime_gather_output}, "
+                    f"hidden={tuple(hidden.shape)}, labels={tuple(labels.shape)}); keeping full-logits reserve "
+                    f"(pid={os.getpid()})",
+                    flush=True,
+                )
+            return fallback_fn(output_layer, hidden, output_weight, runtime_gather_output, labels, tp_group)
+        raise ValueError(
+            f"chunked_mtp_ce requires thd B=1 vocab-parallel inputs, got hidden={tuple(hidden.shape)}, "
+            f"labels={tuple(labels.shape)}, runtime_gather_output={runtime_gather_output}"
+        )
+
+    total_tokens = int(labels.size(1))
+    if not _MTP_CE_LOGGED:
+        _MTP_CE_LOGGED = True
+        print(
+            f"[CHUNKED-MTP-CE] Active (chunk_size={get_chunk_size()}, sp={sp}, tp={tp_size}) (pid={os.getpid()})",
+            flush=True,
+        )
+    deferred = DeferredLMHeadOutput(
+        hidden_states=hidden,
+        output_layer=output_layer,
+        output_weight=weight,
+        sequence_parallel=sp,
+        tp_group=tp_group,
+        total_tokens=total_tokens,
+        vocab_local=int(weight.size(0)),
+    )
+    rows = torch.arange(total_tokens, device=hidden.device, dtype=torch.long)
+    targets = labels.transpose(0, 1).reshape(-1)
+    log_probs, _ = chunked_lm_head_fused_log_probs(
+        deferred,
+        rows,
+        targets,
+        tp_group=tp_group,
+        vocab_size=None,
+        temperature=1.0,
+        with_entropy=False,
+    )
+    return (-log_probs).view(total_tokens, 1).transpose(0, 1).contiguous()
+
+
+def maybe_install_chunked_mtp_ce() -> bool:
+    """Hook Megatron Patch 0008's ``_q38_checkpointed_mtp_ce`` to use chunked MTP CE when opted in."""
+    global _MTP_CE_INSTALLED, _MTP_CE_MISSING_LOGGED
+    if _MTP_CE_INSTALLED or not is_mtp_enabled():
+        return _MTP_CE_INSTALLED
+    try:
+        import megatron.core.transformer.multi_token_prediction as mtp_mod
+    except Exception:
+        if not _MTP_CE_MISSING_LOGGED:
+            _MTP_CE_MISSING_LOGGED = True
+            print(
+                f"[CHUNKED-MTP-CE] Cannot import megatron multi_token_prediction; keeping full-logits reserve "
+                f"(pid={os.getpid()})",
+                flush=True,
+            )
+        return False
+    orig_fn = getattr(mtp_mod, "_q38_checkpointed_mtp_ce", None)
+    if orig_fn is None:
+        if not _MTP_CE_MISSING_LOGGED:
+            _MTP_CE_MISSING_LOGGED = True
+            print(
+                f"[CHUNKED-MTP-CE] Patch 0008 _q38_checkpointed_mtp_ce missing; keeping full-logits reserve "
+                f"(pid={os.getpid()})",
+                flush=True,
+            )
+        return False
+
+    def _chunked_wrapper(output_layer, hidden, output_weight, runtime_gather_output, labels, tp_group):
+        if is_mtp_enabled():
+            return chunked_mtp_ce(
+                output_layer,
+                hidden,
+                output_weight,
+                runtime_gather_output,
+                labels,
+                tp_group,
+                fallback_fn=orig_fn,
+            )
+        return orig_fn(output_layer, hidden, output_weight, runtime_gather_output, labels, tp_group)
+
+    _chunked_wrapper._miles_orig = orig_fn
+    mtp_mod._q38_checkpointed_mtp_ce = _chunked_wrapper
+    _MTP_CE_INSTALLED = True
+    return True

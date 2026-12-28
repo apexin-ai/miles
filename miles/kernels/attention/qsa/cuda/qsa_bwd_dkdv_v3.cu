@@ -441,6 +441,19 @@ __global__ void __launch_bounds__(512, 1) dkdv_v3_kernel(A5 p) {
         lse_eff[4]  = fmaxf(lse1.x, m1); lse_eff[5]  = fmaxf(lse1.y, m1); lse_eff[6]  = fmaxf(lse1.z, m1); lse_eff[7]  = fmaxf(lse1.w, m1);
         lse_eff[8]  = fmaxf(lse2.x, m2); lse_eff[9]  = fmaxf(lse2.y, m2); lse_eff[10] = fmaxf(lse2.z, m2); lse_eff[11] = fmaxf(lse2.w, m2);
         lse_eff[12] = fmaxf(lse3.x, mb); lse_eff[13] = fmaxf(lse3.y, mb); lse_eff[14] = fmaxf(lse3.z, mb); lse_eff[15] = fmaxf(lse3.w, mb);
+      } else if constexpr (G_VAL == 8) {
+        const int s0 = col0 >> 3;
+        const int s1 = s0 + 1;
+        const bool ok0 = my_key_ok &&
+                         ((s_bits[st][s0] & my_block_bit) != 0u) && (my_key <= s_lastkey[st][s0]);
+        const bool ok1 = my_key_ok &&
+                         ((s_bits[st][s1] & my_block_bit) != 0u) && (my_key <= s_lastkey[st][s1]);
+        const float m0 = ok0 ? neg_inf : pos_inf;
+        const float m1 = ok1 ? neg_inf : pos_inf;
+        lse_eff[0]  = fmaxf(lse0.x, m0); lse_eff[1]  = fmaxf(lse0.y, m0); lse_eff[2]  = fmaxf(lse0.z, m0); lse_eff[3]  = fmaxf(lse0.w, m0);
+        lse_eff[4]  = fmaxf(lse1.x, m0); lse_eff[5]  = fmaxf(lse1.y, m0); lse_eff[6]  = fmaxf(lse1.z, m0); lse_eff[7]  = fmaxf(lse1.w, m0);
+        lse_eff[8]  = fmaxf(lse2.x, m1); lse_eff[9]  = fmaxf(lse2.y, m1); lse_eff[10] = fmaxf(lse2.z, m1); lse_eff[11] = fmaxf(lse2.w, m1);
+        lse_eff[12] = fmaxf(lse3.x, m1); lse_eff[13] = fmaxf(lse3.y, m1); lse_eff[14] = fmaxf(lse3.z, m1); lse_eff[15] = fmaxf(lse3.w, m1);
       } else {
         const int q0 = (col_grp == 0) ? 0 : (col_grp == 1) ? 2 : (col_grp == 2) ? 5 : 8;
         auto qmask = [&](int qi) -> float {
@@ -622,6 +635,23 @@ __global__ void __launch_bounds__(512, 1) dkdv_v3_kernel(A5 p) {
           cp_async_cg_16(dst_Q + (uint32_t)(c * 8192) + sw_b, src + (size_t)(c * 64), src_sz);
         }
       }
+      if constexpr (G_VAL == 8) {
+        // Rows 60..63 belong uniformly to warp 9 (row_grp 0..3): zero warp divergence!
+        if (row_grp < 4) {
+          const int r = 60 + row_grp;
+          const int s = 7;
+          const int h = 4 + row_grp;
+          const int qid = __shfl_sync(0xFFFFFFFFu, qid_all, s);
+          const int src_sz = (qid >= 0) ? 16 : 0;
+          const size_t gbase = (qid >= 0) ? (((size_t)qid * (size_t)HQ + (size_t)(head_base + h)) * (size_t)HD) : 0;
+          const bf16* src = p.Q + gbase + (size_t)(v8 * 8);
+          const uint32_t sw_b = sw128_vec_off(r, v8) * 16u;
+          #pragma unroll
+          for (int c = 0; c < 4; ++c) {
+            cp_async_cg_16(dst_Q + (uint32_t)(c * 8192) + sw_b, src + (size_t)(c * 64), src_sz);
+          }
+        }
+      }
       cp_async_mbar_arrive(smem_u32(&mb_q_ready[st]));
       if (++st == STAGES) { st = 0; phase ^= 1u; }
     }
@@ -658,6 +688,23 @@ __global__ void __launch_bounds__(512, 1) dkdv_v3_kernel(A5 p) {
         #pragma unroll
         for (int c = 0; c < 4; ++c) {
           cp_async_cg_16(dst_DO + (uint32_t)(c * 8192) + sw_b, src + (size_t)(c * 64), src_sz);
+        }
+      }
+      if constexpr (G_VAL == 8) {
+        // Rows 60..63 belong uniformly to warp 12 (row_grp 0..3): zero warp divergence!
+        if (row_grp < 4) {
+          const int r = 60 + row_grp;
+          const int s = 7;
+          const int h = 4 + row_grp;
+          const int qid = __shfl_sync(0xFFFFFFFFu, qid_all, s);
+          const int src_sz = (qid >= 0) ? 16 : 0;
+          const size_t gbase = (qid >= 0) ? (((size_t)qid * (size_t)HQ + (size_t)(head_base + h)) * (size_t)HD) : 0;
+          const bf16* src = p.DO + gbase + (size_t)(v8 * 8);
+          const uint32_t sw_b = sw128_vec_off(r, v8) * 16u;
+          #pragma unroll
+          for (int c = 0; c < 4; ++c) {
+            cp_async_cg_16(dst_DO + (uint32_t)(c * 8192) + sw_b, src + (size_t)(c * 64), src_sz);
+          }
         }
       }
       cp_async_mbar_arrive(smem_u32(&mb_do_ready[st]));
@@ -704,6 +751,33 @@ __global__ void __launch_bounds__(512, 1) dkdv_v3_kernel(A5 p) {
           *reinterpret_cast<float2*>(&s_delta[st][lane * 6 + 0]) = d0;
           *reinterpret_cast<float2*>(&s_delta[st][lane * 6 + 2]) = d1;
           *reinterpret_cast<float2*>(&s_delta[st][lane * 6 + 4]) = d2;
+        }
+      } else if constexpr (G_VAL == 8) {
+        float4 l0 = make_float4(0,0,0,0), l1 = l0;
+        float4 d0 = l0, d1 = l0;
+        if (lane < 8) {
+          const int ent = step_start + lane;
+          if (ent < hi) {
+            const int qid_l = p.K_QUERY[ent];
+            bts_l = (uint32_t)p.K_BITS[ent];
+            lkv_l = p.LAST_KEY[qid_l];
+            const size_t loff = (size_t)qid_l * (size_t)HQ + (size_t)head_base;
+            l0 = *reinterpret_cast<const float4*>(&p.LSE[loff + 0]);
+            l1 = *reinterpret_cast<const float4*>(&p.LSE[loff + 4]);
+            d0 = *reinterpret_cast<const float4*>(&p.DELTA[loff + 0]);
+            d1 = *reinterpret_cast<const float4*>(&p.DELTA[loff + 4]);
+          }
+        }
+        if (iter >= STAGES) {
+          mbar_wait(smem_u32(&mb_dv_done[st]), phase ^ 1u);
+        }
+        if (lane < 8) {
+          s_bits[st][lane]    = bts_l;
+          s_lastkey[st][lane] = lkv_l;
+          *reinterpret_cast<float4*>(&s_lse[st][lane * 8 + 0])   = l0;
+          *reinterpret_cast<float4*>(&s_lse[st][lane * 8 + 4])   = l1;
+          *reinterpret_cast<float4*>(&s_delta[st][lane * 8 + 0]) = d0;
+          *reinterpret_cast<float4*>(&s_delta[st][lane * 8 + 4]) = d1;
         }
       } else {
         float4 l0 = make_float4(0,0,0,0), l1 = l0, l2 = l0;
@@ -845,7 +919,7 @@ extern "C" int launch_dkdv_v3(
     int n_tiles, int kv_heads, int NUK,
     cudaStream_t stream) {
   if (n_tiles <= 0 || kv_heads <= 0 || n_queries <= 0 || n_keys <= 0) return 0;
-  if (G != 6 && G != 12) {
+  if (G != 6 && G != 8 && G != 12) {
     printf("[launcher] dkdv_v3 unsupported G=%d\n", G);
     return -5;
   }
@@ -863,5 +937,6 @@ extern "C" int launch_dkdv_v3(
   p.stride_dvs = stride_dvs; p.stride_dvh = stride_dvh;
 
   if (G == 6)  return launch_dkdv_v3_impl<6, 10>(p, n_tiles, kv_heads, stream);
+  if (G == 8)  return launch_dkdv_v3_impl<8, 8>(p, n_tiles, kv_heads, stream);
   return launch_dkdv_v3_impl<12, 5>(p, n_tiles, kv_heads, stream);
 }

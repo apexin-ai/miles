@@ -396,7 +396,7 @@ def build_qsa_block_index(
     from miles.kernels.attention.qsa.block_attention import hw_kernels_available as _qsa_hw_available
     if (
         blocks.is_cuda
-        and group in (6, 12)
+        and group in (6, 8, 12)
         and compress_ratio == 4
         and _qsa_hw_available()
     ):

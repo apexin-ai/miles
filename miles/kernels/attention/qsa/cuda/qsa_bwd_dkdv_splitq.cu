@@ -463,6 +463,19 @@ __global__ void __launch_bounds__(320, 1) dkdv_splitq_kernel(
         lse_eff[4]  = fmaxf(lse1.x, m1); lse_eff[5]  = fmaxf(lse1.y, m1); lse_eff[6]  = fmaxf(lse1.z, m1); lse_eff[7]  = fmaxf(lse1.w, m1);
         lse_eff[8]  = fmaxf(lse2.x, m2); lse_eff[9]  = fmaxf(lse2.y, m2); lse_eff[10] = fmaxf(lse2.z, m2); lse_eff[11] = fmaxf(lse2.w, m2);
         lse_eff[12] = fmaxf(lse3.x, mb); lse_eff[13] = fmaxf(lse3.y, mb); lse_eff[14] = fmaxf(lse3.z, mb); lse_eff[15] = fmaxf(lse3.w, mb);
+      } else if constexpr (G_VAL == 8) {
+        const int s0 = col0 >> 3;
+        const int s1 = s0 + 1;
+        const bool ok0 = my_key_ok &&
+                         ((s_bits[st][s0] & my_block_bit) != 0u) && (my_key <= s_lastkey[st][s0]);
+        const bool ok1 = my_key_ok &&
+                         ((s_bits[st][s1] & my_block_bit) != 0u) && (my_key <= s_lastkey[st][s1]);
+        const float m0 = ok0 ? neg_inf : pos_inf;
+        const float m1 = ok1 ? neg_inf : pos_inf;
+        lse_eff[0]  = fmaxf(lse0.x, m0); lse_eff[1]  = fmaxf(lse0.y, m0); lse_eff[2]  = fmaxf(lse0.z, m0); lse_eff[3]  = fmaxf(lse0.w, m0);
+        lse_eff[4]  = fmaxf(lse1.x, m0); lse_eff[5]  = fmaxf(lse1.y, m0); lse_eff[6]  = fmaxf(lse1.z, m0); lse_eff[7]  = fmaxf(lse1.w, m0);
+        lse_eff[8]  = fmaxf(lse2.x, m1); lse_eff[9]  = fmaxf(lse2.y, m1); lse_eff[10] = fmaxf(lse2.z, m1); lse_eff[11] = fmaxf(lse2.w, m1);
+        lse_eff[12] = fmaxf(lse3.x, m1); lse_eff[13] = fmaxf(lse3.y, m1); lse_eff[14] = fmaxf(lse3.z, m1); lse_eff[15] = fmaxf(lse3.w, m1);
       } else {
         // G_VAL == 6, TB_VAL == 10 (60 active cols [0..59], pad [60..63])
         // Each 16-col slice spans at most 4 queries: q_min = col0 / 6 .. q_min + 3
@@ -637,6 +650,81 @@ __global__ void __launch_bounds__(320, 1) dkdv_splitq_kernel(
 
           if (++st == STAGES) { st = 0; phase ^= 1u; }
         }
+      }
+    } else if constexpr (G_VAL == 8) {
+      const int head_base = kv_head * 8;
+      const int HQ = p.HQ;
+      int st = 0;
+      uint32_t phase = 0u;
+
+      for (int iter = 0; iter < n_iters; ++iter) {
+        const int step_start = lo + iter * 8;
+        const uint32_t dst_Q  = smem_Q_base  + (uint32_t)(st * 32768);
+        const uint32_t dst_DO = smem_DO_base + (uint32_t)(st * 32768);
+        const uint32_t mb_q   = smem_u32(&mb_q_ready[st]);
+        const uint32_t mb_do  = smem_u32(&mb_do_ready[st]);
+
+        int qid_l = 0, lkv_l = -1, y_l = -8;
+        uint32_t bts_l = 0u;
+        float4 l0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), l1 = l0;
+        float4 d0 = l0, d1 = l0;
+        if (lane < 8) {
+          const int ent = step_start + lane;
+          if (ent < hi) {
+            qid_l = p.K_QUERY[ent];
+            bts_l = (uint32_t)p.K_BITS[ent];
+            lkv_l = p.LAST_KEY[qid_l];
+            y_l   = qid_l * HQ + head_base;
+            const size_t loff = (size_t)qid_l * (size_t)HQ + (size_t)head_base;
+            l0 = *reinterpret_cast<const float4*>(&p.LSE[loff + 0]);
+            l1 = *reinterpret_cast<const float4*>(&p.LSE[loff + 4]);
+            d0 = *reinterpret_cast<const float4*>(&p.DELTA[loff + 0]);
+            d1 = *reinterpret_cast<const float4*>(&p.DELTA[loff + 4]);
+          }
+        }
+
+        if (iter >= STAGES) {
+          mbar_wait(smem_u32(&mb_dv_done[st]), phase ^ 1u);
+        }
+        __syncwarp();  // P0-PTX-01: prevent lane 1..7 WAR overwrite of s_y_tmp before lane 0 Q TMA finishes
+        if (lane < 8) {
+          s_bits[st][lane]    = bts_l;
+          s_lastkey[st][lane] = lkv_l;
+          s_y_tmp[lane]       = y_l;
+          *reinterpret_cast<float4*>(&s_lse[st][lane * 8 + 0])   = l0;
+          *reinterpret_cast<float4*>(&s_lse[st][lane * 8 + 4])   = l1;
+          *reinterpret_cast<float4*>(&s_delta[st][lane * 8 + 0]) = d0;
+          *reinterpret_cast<float4*>(&s_delta[st][lane * 8 + 4]) = d1;
+        }
+        __syncwarp();
+        if (elect_one()) {
+          mbar_expect_tx(mb_do, 32768u);
+          #pragma unroll
+          for (int s = 0; s < 8; ++s) {
+            const int ys = s_y_tmp[s];
+            const uint32_t row_off = (uint32_t)(s * 1024);
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+              tma_2d(dst_DO + (uint32_t)(c * 8192) + row_off, &tmap_DO, c * 64, ys, mb_do);
+            }
+          }
+        }
+        if (iter >= STAGES) {
+          mbar_wait(smem_u32(&mb_dk_done[st]), phase ^ 1u);
+        }
+        if (elect_one()) {
+          mbar_expect_tx(mb_q, 32768u);
+          #pragma unroll
+          for (int s = 0; s < 8; ++s) {
+            const int ys = s_y_tmp[s];
+            const uint32_t row_off = (uint32_t)(s * 1024);
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+              tma_2d(dst_Q + (uint32_t)(c * 8192) + row_off, &tmap_Q, c * 64, ys, mb_q);
+            }
+          }
+        }
+        if (++st == STAGES) { st = 0; phase ^= 1u; }
       }
     } else {
       // G_VAL == 6, TB_VAL == 10: ALL 10 lanes (lane 0..9) preload metadata + LSE/DELTA in PARALLEL
@@ -1100,7 +1188,7 @@ extern "C" int launch_dkdv_splitq(
     int chunk_q, int max_partials, int max_tasks, int max_split_tiles,
     cudaStream_t stream) {
   if (n_tiles <= 0 || kv_heads <= 0 || n_queries <= 0 || n_keys <= 0) return 0;
-  if (G != 6 && G != 12) return -5;
+  if (G != 6 && G != 8 && G != 12) return -5;
   if (chunk_q <= 0 || max_tasks < n_tiles) return -7;
 
   build_dkdv_split_tasks_kernel<<<1, 1, 0, stream>>>(
@@ -1141,6 +1229,8 @@ extern "C" int launch_dkdv_splitq(
 
   int rc = (G == 6)
       ? launch_dkdv_splitq_impl<6, 10>(p, tmap_Q, tmap_DO, max_tasks, kv_heads, stream)
+      : (G == 8)
+      ? launch_dkdv_splitq_impl<8, 8>(p, tmap_Q, tmap_DO, max_tasks, kv_heads, stream)
       : launch_dkdv_splitq_impl<12, 5>(p, tmap_Q, tmap_DO, max_tasks, kv_heads, stream);
   if (rc != 0) return rc;
 

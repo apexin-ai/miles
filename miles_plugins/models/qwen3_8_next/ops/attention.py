@@ -16,6 +16,7 @@ from megatron.core.transformer.module import MegatronModule
 from torch import Tensor
 
 from miles.kernels.attention.qsa import build_qsa_block_index, qsa_block_attention, qsa_sparse_attention
+from miles.kernels.quant.fake_quant import fake_quant_compressed_kv
 from miles_plugins.models.qwen3_8_next.ops.cp import (
     SINGLE_RANK_GROUP,
     compose_row_shard,
@@ -38,8 +39,12 @@ class Qwen38NextQSACoreAttention(MegatronModule):
         self.layer_number = layer_number
         object.__setattr__(self, "_owner", owner)
         self.softmax_scale = config.kv_channels**-0.5
+        self.kv_fp4_quant = bool(getattr(config, "qwen3_8_next_kv_fp4_quant", False))
 
     def forward(self, query: Tensor, key: Tensor, value: Tensor, attention_mask=None, **kwargs):
+        if self.kv_fp4_quant:
+            key = fake_quant_compressed_kv(key)
+            value = fake_quant_compressed_kv(value)
         selection = getattr(
             self._owner, "_qsa_selection", None
         )  # config-access-exempt: the owner attaches sparse-attention state only during its forward

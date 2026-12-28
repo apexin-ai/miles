@@ -125,6 +125,7 @@ def get_qwen3_8_next_spec(args, config, vp_stage=None):
 
     _apply_qwen3_8_next_config(config, text_config)
     config.qwen3_8_next_hf_checkpoint = args.hf_checkpoint
+    config.qwen3_8_next_kv_fp4_quant = hf_config.model_type == "qwen4_moe"
     if args.backend.position_embedding_type == "mrope":
         rope = text_config.rope_parameters
         if list(args.backend.mrope_section) != list(rope["mrope_section"]):

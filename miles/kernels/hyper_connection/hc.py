@@ -670,7 +670,17 @@ class _HCCombine(torch.autograd.Function):
         h_post = h_post.float().contiguous()
         out = torch.empty_like(residual2d)
         if T > 0:
-            _combine_fwd_kernel[(T * n,)](residual2d, y2d, h_post, out, T, N=n, C=C, BLOCK_C=block_c(C))
+            from miles.kernels.hyper_connection import hc_fused_cuda as _hc_cu
+            if (
+                C == 2048
+                and _hc_cu.can_use_n4(residual2d, n, C, False)
+                and y2d.dtype == torch.bfloat16
+                and (y2d.data_ptr() & 15) == 0
+                and (out.data_ptr() & 15) == 0
+            ):
+                _hc_cu.combine_fwd(residual2d, y2d, h_post, out, T)
+            else:
+                _combine_fwd_kernel[(T * n,)](residual2d, y2d, h_post, out, T, N=n, C=C, BLOCK_C=block_c(C))
         ctx.save_for_backward(y2d, h_post)
         ctx.n = n
         ctx.res_slot = res_slot
@@ -687,7 +697,12 @@ class _HCCombine(torch.autograd.Function):
         dh_post = torch.empty(T, n, dtype=torch.float32, device=dout.device)
         if T > 0:
             from miles.kernels.hyper_connection import hc_fused_cuda as _hc_cu
-            if _hc_cu.can_use_n4_c2560(dout, n, C, False) and y2d.dtype == torch.bfloat16:
+            if (
+                _hc_cu.can_use_n4(dout, n, C, False)
+                and y2d.dtype == torch.bfloat16
+                and (y2d.data_ptr() & 15) == 0
+                and (dy.data_ptr() & 15) == 0
+            ):
                 _hc_cu.combine_bwd(dout, y2d, h_post, dy, dh_post, T)
             else:
                 _combine_bwd_kernel[(T,)](dout, y2d, h_post, dy, dh_post, T, N=n, C=C, BLOCK_C=block_c(C))
@@ -736,9 +751,8 @@ def hc_mix_inject(
 
 def hc_combine(residual, block_output, h_post, n: int, residual_grad_slot=None):
     """``X'_c = X_c + a_c * y`` -- fused elementwise."""
-    lead = residual.shape[:-1]
     r2d = residual.reshape(-1, residual.shape[-1]).contiguous()
     y2d = block_output.reshape(-1, block_output.shape[-1]).contiguous()
     hp2d = h_post.reshape(-1, n)
     out = _HCCombine.apply(r2d, y2d, hp2d, n, residual_grad_slot)
-    return out.reshape(*lead, -1)
+    return out.reshape(residual.shape)

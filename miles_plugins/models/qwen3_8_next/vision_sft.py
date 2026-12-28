@@ -20,8 +20,8 @@ def _processor(checkpoint):
     if processor is None:
         raise ValueError("Qwen image SFT needs the checkpoint's native image processor")
     config = json.loads((Path(checkpoint) / "config.json").read_text())
-    if config.get("model_type") != "qwen4_exp" or not config.get("vision_config"):
-        raise ValueError("Expected the complete Qwen3.8-Flash-Next multimodal checkpoint")
+    if config.get("model_type") not in ("qwen4_exp", "qwen4_moe") or not config.get("vision_config"):
+        raise ValueError("Expected the complete Qwen3.8-Flash-Next / Qwen4-MoE multimodal checkpoint")
     return processor, config
 
 
