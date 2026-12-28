@@ -1821,7 +1821,7 @@ class LoopDecoderController:
         if self.loop_config.num_iters == 1:
             if self._orig_checkpointed_forward is None:
                 raise RuntimeError("Original _checkpointed_forward missing during T=1 bypass")
-            with loop_ctx_scope(active=True, in_recompute=False, visit=0, segment="bypass_t1"):
+            with loop_ctx_scope(active=False, in_recompute=False, visit=0, segment="bypass_t1"):
                 bypass_kwargs = {
                     "hidden_states": hidden_states,
                     "attention_mask": attention_mask,
@@ -1883,7 +1883,7 @@ class LoopDecoderController:
 
         # T=1 complete bypass: execute original decoder.forward untouched (bitwise identical).
         if self.loop_config.num_iters == 1:
-            with loop_ctx_scope(active=True, in_recompute=False, visit=0, segment="bypass_t1"):
+            with loop_ctx_scope(active=False, in_recompute=False, visit=0, segment="bypass_t1"):
                 call_kwargs = {
                     "hidden_states": hidden_states,
                     "attention_mask": attention_mask,

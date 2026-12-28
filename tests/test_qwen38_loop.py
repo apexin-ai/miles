@@ -2499,3 +2499,113 @@ def test_smokefix_r2_nested_reentrant_ple_batch_isolation_and_non_loop_fifo(monk
     o1.sum().backward()
     assert nonloop_seen[-1] == (True, b_nl_1)
     assert ple_hc_nonloop._ple_recompute_fifo == []
+
+
+def test_t1_bypass_fix_ple_fifo_delayed_recompute_and_t2_unchanged(monkeypatch):
+    """T1-BYPASS-FIX: T=1 bypass_t1 keeps _LOOP_CTX.active=False so native CheckpointFunction PLE FIFO enqueues/pops cleanly; T=2 stays FIFO-free."""
+    import contextlib
+    from megatron.core.tensor_parallel import random as tp_random
+    from miles_plugins.models.qwen3_8_next.hyper_connection import Qwen38NextPLEHyperConnection
+    from miles_plugins.models.qwen3_8_next.ops import ple as ple_mod
+
+    monkeypatch.delenv(FORBIDDEN_INDEXER_CACHE_ENV, raising=False)
+    monkeypatch.setenv(RECOMPUTE_MODE_ENV, "fixed_segment")
+
+    # Drive REAL Megatron CheckpointFunction (real _set_checkpointing / is_checkpointing) on CPU.
+    monkeypatch.setattr(tp_random, "_get_all_rng_states", lambda: ())
+    monkeypatch.setattr(tp_random, "_set_all_rng_states", lambda *a: None)
+    monkeypatch.setattr(tp_random, "_fork_rng", contextlib.nullcontext)
+    monkeypatch.setattr(
+        torch.utils.checkpoint,
+        "checkpoint",
+        lambda fn, *args, **kw: tp_random.checkpoint(fn, False, *args),
+    )
+
+    # --- Part A: T=1 LoopDecoderController(num_iters=1) bypassing to native Megatron CheckpointFunction ---
+    torch.manual_seed(601)
+    m_t1 = _TinyModel(num_layers=8, wide_dim=32, dtype=torch.float32, recompute_granularity="full")
+    ple_hc_t1 = Qwen38NextPLEHyperConnection.__new__(Qwen38NextPLEHyperConnection)
+    orig_t1_l1 = m_t1.decoder.layers[1].forward
+    t1_seen: list[tuple[bool, bool, bool, Any]] = []
+
+    def _t1_l1_forward(hidden_states, context=None, **kwargs):
+        resolved = ple_hc_t1._resolve_ple_batch()
+        t1_seen.append(
+            (
+                bool(_LOOP_CTX.active),
+                bool(tp_random.is_checkpointing()),
+                bool(torch.is_grad_enabled()),
+                resolved,
+            )
+        )
+        return orig_t1_l1(hidden_states, context=context, **kwargs)
+
+    m_t1.decoder.layers[1].forward = _t1_l1_forward
+
+    # Wire native Megatron CheckpointFunction inside original _checkpointed_forward (simulating real TransformerBlock).
+    def _native_t1_ckpt_fwd(hidden_states, attention_mask=None, context=None, **kwargs):
+        h = hidden_states
+        for layer in m_t1.decoder.layers:
+            def _run_l(inp, _layer=layer):
+                out_h, _ = _layer(inp, context=None)
+                return out_h
+
+            h = tp_random.checkpoint(_run_l, False, h)
+        return h
+
+    m_t1.decoder._checkpointed_forward = _native_t1_ckpt_fwd
+    m_t1.decoder.forward = lambda hidden_states, attention_mask=None, context=None, **kwargs: (
+        m_t1.decoder._checkpointed_forward(hidden_states, attention_mask, context, None, None, None, None)
+    )
+
+    ctrl_t1 = install_loop_decoder(m_t1, _loop_args(num_iters=1, max_iters=1))
+    assert ctrl_t1 is not None
+
+    b_t1_0 = (torch.full((6, 1, 2), 701, dtype=torch.int64), torch.tensor([0, 6], dtype=torch.int32))
+    b_t1_1 = (torch.full((10, 1, 2), 702, dtype=torch.int64), torch.tensor([0, 10], dtype=torch.int32))
+
+    # Forward both microbatches (T=1 bypass -> _LOOP_CTX.active=False -> real PLE FIFO enqueues [b_t1_0, b_t1_1])!
+    ple_mod._state.batch = b_t1_0
+    out_t1_0 = m_t1(torch.randn(6, 1, 32, requires_grad=True))
+    ple_mod._state.batch = b_t1_1
+    out_t1_1 = m_t1(torch.randn(10, 1, 32, requires_grad=True))
+    assert ple_hc_t1._ple_recompute_fifo == [b_t1_0, b_t1_1]
+    assert all((not act) and is_ckpt and (not grad_en) for act, is_ckpt, grad_en, _b in t1_seen)
+
+    # Clear side channel, then run delayed backward: FIFO pops b_t1_0 then b_t1_1 with ZERO RuntimeError!
+    ple_mod._state.batch = None
+    bwd0_start = len(t1_seen)
+    out_t1_0.pow(2).mean().backward()
+    assert t1_seen[bwd0_start:] == [(False, True, True, b_t1_0)]
+    assert ple_hc_t1._ple_recompute_fifo == [b_t1_1]
+
+    bwd1_start = len(t1_seen)
+    out_t1_1.pow(2).mean().backward()
+    assert t1_seen[bwd1_start:] == [(False, True, True, b_t1_1)]
+    assert ple_hc_t1._ple_recompute_fifo == []
+
+    # --- Part B: T=2 stays unaffected (_LOOP_CTX.active=True, _scoped_ple_batch restores exact batch, FIFO stays empty) ---
+    torch.manual_seed(602)
+    m_t2 = _TinyModel(num_layers=8, wide_dim=32, dtype=torch.float32, recompute_granularity="full")
+    ple_hc_t2 = Qwen38NextPLEHyperConnection.__new__(Qwen38NextPLEHyperConnection)
+    orig_t2_l1 = m_t2.decoder.layers[1].forward
+    t2_seen: list[tuple[bool, bool, Any]] = []
+
+    def _t2_l1_forward(hidden_states, context=None, **kwargs):
+        resolved = ple_hc_t2._resolve_ple_batch()
+        t2_seen.append((bool(_LOOP_CTX.active), bool(_LOOP_CTX.in_recompute), resolved))
+        assert getattr(ple_hc_t2, "_ple_recompute_fifo", []) == []
+        return orig_t2_l1(hidden_states, context=context, **kwargs)
+
+    m_t2.decoder.layers[1].forward = _t2_l1_forward
+    ctrl_t2 = install_loop_decoder(m_t2, _loop_args(num_iters=2, max_iters=2))
+    assert ctrl_t2 is not None
+
+    b_t2 = (torch.full((7, 1, 2), 801, dtype=torch.int64), torch.tensor([0, 7], dtype=torch.int32))
+    ple_mod._state.batch = b_t2
+    out_t2 = m_t2(torch.randn(7, 1, 32))
+    ple_mod._state.batch = None
+    out_t2.pow(2).mean().backward()
+    assert any((act and (not rec) and b is b_t2) for act, rec, b in t2_seen)
+    assert any((act and rec and b is b_t2) for act, rec, b in t2_seen)
+    assert getattr(ple_hc_t2, "_ple_recompute_fifo", []) == []
