@@ -155,6 +155,32 @@ class ModelFlops:
             total += recompute_passes_per_layer * self.recompute_fwd_flops(seq_lens, indices)
         return total
 
+    def breakdown(
+        self,
+        seq_lens: Iterable[int],
+        *,
+        trains_indexers: bool = False,
+        recompute_layers: int | Iterable[int] | None = None,
+        recompute_passes_per_layer: int = 1,
+    ) -> dict[str, float]:
+        """Separate algorithmic forward/train FLOPs from recomputation overhead."""
+        seq_lens = list(seq_lens)
+        alg_fwd = self.fwd_flops(seq_lens)
+        alg_train = self.train_flops(seq_lens, trains_indexers=trains_indexers)
+        recomp = 0.0
+        if recompute_layers is not None and recompute_passes_per_layer > 0:
+            if isinstance(recompute_layers, int):
+                indices = None if recompute_layers == len(self.layers) else range(recompute_layers)
+            else:
+                indices = list(recompute_layers)
+            recomp = recompute_passes_per_layer * self.recompute_fwd_flops(seq_lens, indices)
+        return {
+            "algorithmic_fwd_flops": alg_fwd,
+            "algorithmic_train_flops": alg_train,
+            "recompute_fwd_flops": recomp,
+            "total_train_flops": alg_train + recomp,
+        }
+
 
 def _merge_key_terms(terms: Iterable[KeyTerm]) -> dict[tuple[int, int | None], float]:
     merged: dict[tuple[int, int | None], float] = {}
@@ -186,7 +212,42 @@ def _total_keys(seq_len: int, pool: int, cap: int | None) -> int:
     return uncapped(cap * pool - 1) + cap * (seq_len - cap * pool + 1)
 
 
-def model_flops_from_hf_config(config: Any) -> ModelFlops:
+def loop_config_from_trainer_args(args: Any, hf_config: Any = None) -> dict[str, Any] | None:
+    """Derive a FLOPs-compatible ``loop_config`` dict from active trainer args (when training from Base HF)."""
+    if args is None:
+        return None
+    prelude = int(getattr(args, "loop_prelude_layers", 0) or 0)
+    core = int(getattr(args, "loop_core_layers", 0) or 0)
+    coda = int(getattr(args, "loop_coda_layers", 0) or 0)
+    if prelude <= 0 or core <= 0 or coda <= 0:
+        return None
+    num_iters = int(getattr(args, "loop_num_iters", 1) or 1)
+    max_iters = int(getattr(args, "loop_max_iters", num_iters) or num_iters)
+    rank = int(getattr(args, "loop_adapter_rank", 320) or 320)
+
+    text = None
+    if hf_config is not None:
+        cfg = _AttrDict(hf_config) if isinstance(hf_config, dict) else hf_config
+        getter = getattr(cfg, "get_text_config", None)
+        t = getter() if callable(getter) else getattr(cfg, "text_config", None)
+        text = _AttrDict(t) if isinstance(t, dict) else (t or cfg)
+
+    streams = int(_first(text, "hc_count", default=4) if text is not None else 4)
+    stream_width = int(_first(text, "hidden_size", default=2560) if text is not None else 2560)
+    return {
+        "prelude_layers": [0, prelude],
+        "core_layers": [prelude, prelude + core],
+        "coda_layers": [prelude + core, prelude + core + coda],
+        "default_loop_steps": num_iters,
+        "max_trained_loop_steps": max_iters,
+        "streams": streams,
+        "stream_width": stream_width,
+        "rank": rank,
+        "readout": "final_coda",
+    }
+
+
+def model_flops_from_hf_config(config: Any, *, loop_config: Any = None) -> ModelFlops:
     """Per-layer forward FLOPs of the text model described by an HF config (object or dict)."""
     if isinstance(config, dict):
         config = _AttrDict(config)
@@ -199,14 +260,14 @@ def model_flops_from_hf_config(config: Any) -> ModelFlops:
     config = _AttrDict(text) if isinstance(text, dict) else (text or config)
     lm_head = 2 * config.hidden_size * _first(config, "padded_vocab_size", "vocab_size")
     pattern = _first(config, "hybrid_override_pattern", "layers_block_type")
-    if pattern is not None:
+    if pattern is not None and _first(config, "model_type") not in _GATED_QUERY_MODEL_TYPES:
         return ModelFlops(tuple(_nemotron_h_layer(config, pattern, i) for i in range(len(pattern))), lm_head)
     num_layers = _first(config, "num_hidden_layers", "num_layers")
     layers = tuple(
         _attention(config, i) + _mlp(config, i) + _hyper_connections(config) + _ngram_embedding(config, i)
         for i in range(num_layers)
     )
-    loop_cfg = _first(config, "loop_config")
+    loop_cfg = loop_config if loop_config is not None else _first(config, "loop_config")
     if loop_cfg is not None:
         return _apply_loop_config_flops(layers, lm_head, loop_cfg)
     return ModelFlops(layers, lm_head)

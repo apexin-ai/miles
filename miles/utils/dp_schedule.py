@@ -7,7 +7,7 @@ import logging
 from typing import NamedTuple
 
 from miles.utils.args.runtime import RolloutConfig, TrainerConfig
-from miles.utils.flops_utils import ModelFlops, model_flops_from_hf_config
+from miles.utils.flops_utils import ModelFlops, loop_config_from_trainer_args, model_flops_from_hf_config
 from miles.utils.hf_utils.config import load_hf_config
 from miles.utils.pydantic_utils import FrozenStrictBaseModel
 from miles.utils.seqlen_balancing import (
@@ -39,17 +39,50 @@ class DPSchedule(NamedTuple):
 
 
 @functools.cache
-def _model_flops(hf_checkpoint: str) -> ModelFlops | None:
+def _model_flops(hf_checkpoint: str, loop_spec: tuple[int, int, int, int, int, int] | None = None) -> ModelFlops | None:
     hf_config = load_hf_config(hf_checkpoint)
+    loop_cfg = None
+    if loop_spec is not None:
+        prelude, core, coda, num_iters, max_iters, rank = loop_spec
+        loop_cfg = loop_config_from_trainer_args(
+            type(
+                "_LoopSpec",
+                (),
+                {
+                    "loop_prelude_layers": prelude,
+                    "loop_core_layers": core,
+                    "loop_coda_layers": coda,
+                    "loop_num_iters": num_iters,
+                    "loop_max_iters": max_iters,
+                    "loop_adapter_rank": rank,
+                },
+            )(),
+            hf_config,
+        )
     try:
-        return model_flops_from_hf_config(hf_config)
+        return model_flops_from_hf_config(hf_config, loop_config=loop_cfg)
     except Exception as e:
         logger.warning(f"--balance-by-flops balances by token count, the HF config could not be sized: {e!r}")
         return None
 
 
 def _calculate_workloads(step_lengths: list[int], args: TrainerConfig | RolloutConfig) -> list[float]:
-    model_flops = _model_flops(args.hf_checkpoint)
+    prelude = int(getattr(args, "loop_prelude_layers", 0) or 0)
+    core = int(getattr(args, "loop_core_layers", 0) or 0)
+    coda = int(getattr(args, "loop_coda_layers", 0) or 0)
+    loop_spec = (
+        (
+            prelude,
+            core,
+            coda,
+            int(getattr(args, "loop_num_iters", 1) or 1),
+            int(getattr(args, "loop_max_iters", 1) or 1),
+            int(getattr(args, "loop_adapter_rank", 320) or 320),
+        )
+        if (prelude > 0 and core > 0 and coda > 0)
+        else None
+    )
+    model_flops = _model_flops(args.hf_checkpoint, loop_spec)
     if model_flops is None:
         return list(step_lengths)
     return [model_flops.fwd_flops([sl]) for sl in step_lengths]

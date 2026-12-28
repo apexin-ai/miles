@@ -24,7 +24,7 @@ from miles.utils.audit_utils.process_identity import TrainProcessIdentity
 from miles.utils.audit_utils.witness.allocator import WitnessInfo
 from miles.utils.distributed_utils import init_gloo_group, one_rank_at_a_time
 from miles.utils.dp_schedule import TrainParallelConfig
-from miles.utils.flops_utils import ModelFlops, model_flops_from_hf_config
+from miles.utils.flops_utils import ModelFlops, loop_config_from_trainer_args, model_flops_from_hf_config
 from miles.utils.ft_utils.heartbeat_utils import HeartbeatStatus, SimpleHeartbeat
 from miles.utils.ft_utils.indep_dp import IndepDPInfo
 from miles.utils.hf_utils.config import load_hf_config
@@ -129,12 +129,27 @@ class TrainRayActor(NodeProbeMixin):
 
     @functools.cached_property
     def _model_flops(self) -> ModelFlops | None:
-        """The FLOPs model of the trained HF config, for MFU; None when the config cannot be sized."""
+        """The FLOPs model of the trained HF config (expanded with active loop args if any), for MFU."""
         try:
-            return model_flops_from_hf_config(self.hf_config)
+            loop_cfg = loop_config_from_trainer_args(self.args, self.hf_config)
+            return model_flops_from_hf_config(self.hf_config, loop_config=loop_cfg)
         except Exception as e:
             logger.warning(f"MFU will not be reported, the HF config could not be sized: {e!r}")
             return None
+
+    @property
+    def _recompute_tflops(self) -> Callable[[list[int]], float] | None:
+        """Per-GPU recomputation forward TFLOPs (separated from algorithmic train TFLOPs, P2-3)."""
+        model_flops = self._model_flops
+        if model_flops is None:
+            return None
+        backend = getattr(self.args, "backend", None)
+        recomp_gran = getattr(backend, "recompute_granularity", None)
+        if recomp_gran != "full":
+            return None
+        # fixed_segment two-level recompute re-runs outer segment + inner per-layer forward (2 passes).
+        passes = 2 if model_flops.loop_steps >= 2 else 1
+        return lambda seq_lens: passes * model_flops.recompute_fwd_flops(seq_lens) / dist.get_world_size() / 1e12
 
     @property
     def _trains_indexers(self) -> bool:

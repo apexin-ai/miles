@@ -214,19 +214,23 @@ def get_available_host_ram_bytes(
     # Cgroup v2: walk from process's cgroup leaf upward to cgroup_v2_root and take tightest limit.
     if cgroup_v2_root.is_dir():
         for cg_dir in _walk_cgroup_ancestors(cgroup_v2_root, v2_rel):
-            cg_max = cg_dir / "memory.max"
             cg_cur = cg_dir / "memory.current"
-            if not (cg_max.is_file() and cg_cur.is_file()):
+            if not cg_cur.is_file():
                 continue
             try:
-                raw_max = cg_max.read_text(encoding="utf-8").strip()
                 raw_cur = cg_cur.read_text(encoding="utf-8").strip()
-                if raw_max.isdigit() and raw_cur.isdigit():
-                    limit_b = int(raw_max)
-                    cur_b = int(raw_cur)
-                    inactive_file = _read_inactive_file_bytes(cg_dir / "memory.stat", prefer_total=False)
-                    used_nonreclaim = max(0, cur_b - inactive_file)
-                    candidates.append(max(0, limit_b - used_nonreclaim))
+                if not raw_cur.isdigit():
+                    continue
+                cur_b = int(raw_cur)
+                inactive_file = _read_inactive_file_bytes(cg_dir / "memory.stat", prefer_total=False)
+                used_nonreclaim = max(0, cur_b - inactive_file)
+                for lim_name in ("memory.max", "memory.high"):
+                    cg_lim = cg_dir / lim_name
+                    if not cg_lim.is_file():
+                        continue
+                    raw_lim = cg_lim.read_text(encoding="utf-8").strip()
+                    if raw_lim.isdigit():
+                        candidates.append(max(0, int(raw_lim) - used_nonreclaim))
             except Exception:
                 pass
 
@@ -545,7 +549,7 @@ def _should_fallback_to_sync(
     d2h_staging_mult = float(os.environ.get("MILES_ASYNC_SAVE_D2H_STAGING_MULT", "0.25"))
     avail = get_available_host_ram_bytes()
     if avail is None:
-        return False, "unknown_ram_allow"
+        return True, "unknown_ram_fallback_sync"
     if node_snapshot_bytes is None:
         local_gpu, local_cpu, local_bio = estimate_write_buckets_breakdown(write_buckets)
         local_ws = _get_local_world_size()

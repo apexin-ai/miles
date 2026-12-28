@@ -146,10 +146,6 @@ def get_optimizer_param_scheduler(args: TrainerConfig, optimizer: MegatronOptimi
                 opt_param_scheduler,
                 loop_warmup_steps=loop_warmup,
                 global_batch_size=int(args.backend.global_batch_size or 1),
-                loop_lr_mults=(
-                    float(getattr(args, "loop_2d_lr_mult", 30.0)),
-                    float(getattr(args, "loop_1d_lr_mult", 100.0)),
-                ),
             )
 
     return opt_param_scheduler

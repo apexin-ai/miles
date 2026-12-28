@@ -858,7 +858,6 @@ def test_optimizer_param_groups_when_vision_returns_none_and_independent_8step_r
             scheduler,
             loop_warmup_steps=8,
             global_batch_size=gbs,
-            loop_lr_mults=(30.0, 100.0),
         )
 
         # Step through k = 1..12 updates.
@@ -899,7 +898,7 @@ def test_optimizer_param_groups_when_vision_returns_none_and_independent_8step_r
             wd_incr_style="constant",
         )
         install_loop_warmup_scheduler(
-            resumed, loop_warmup_steps=8, global_batch_size=gbs, loop_lr_mults=(30.0, 100.0)
+            resumed, loop_warmup_steps=8, global_batch_size=gbs
         )
         resumed.load_state_dict(saved_state)
         assert g_backbone["lr"] == pytest.approx(lr_bb_at_5, rel=1e-12)
@@ -1238,7 +1237,7 @@ def test_tp_rng_tracker_preserved_across_fixed_segment_recompute(monkeypatch):
     import contextlib
 
     fake_tracker = _FakeTracker()
-    monkeypatch.setattr(ld, "_get_tp_rng_tracker", lambda: fake_tracker)
+    monkeypatch.setattr(ld, "_get_tp_rng_tracker", lambda *, required=False: fake_tracker)
 
     torch.manual_seed(77)
     m = _TinyModel(num_layers=8, wide_dim=32, dtype=torch.float32, recompute_granularity="full")
@@ -1272,4 +1271,441 @@ def test_tp_rng_tracker_preserved_across_fixed_segment_recompute(monkeypatch):
     rec_v1 = [s for rec, v, s in seen_in_layer if rec and v == 1]
     assert len(fwd_v0) == 1 and len(rec_v0) == 2 and all(s == fwd_v0[0] for s in rec_v0)
     assert len(fwd_v1) == 1 and len(rec_v1) == 2 and all(s == fwd_v1[0] for s in rec_v1)
+
+
+# ---------------------------------------------------------------------------
+# 10. R2-FIX Red-Team Regression Matrix (P0-1, P0-3, P0-5, P1-1, P1-2, P1-3, P2-1/2/3)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_p0_1_complete_hf_export_explicit_expected_extra_specs_and_loop_config_args(tmp_path):
+    """P0-1: complete_hf_export accepts explicit expected_extra_specs, checks consistency, and _hf_export_extra_specs supports loop_config."""
+    # _hf_export_extra_specs from loop_config dict (exact 7 / 10 keys)
+    for steps, want_n in ((2, 7), (3, 10)):
+        args_lc = SimpleNamespace(
+            enable_mtp_training=True,
+            loop_config=canonical_loop_config_dict(default_loop_steps=steps, max_trained_loop_steps=steps),
+        )
+        pt_lc = hf_passthrough.hf_export_passthrough("qwen4_exp", args_lc)
+        assert pt_lc is not None and len(pt_lc.expected_extra_specs) == want_n
+
+    wide, rank = 32, 4
+    specs_t2 = expected_loop_key_specs(2, LOOP_HF_PREFIX, wide_dim=wide, rank=rank, dtype="BF16")
+    specs_t3 = expected_loop_key_specs(3, LOOP_HF_PREFIX, wide_dim=wide, rank=rank, dtype="BF16")
+
+    lm_embed = "model.language_model.embed_tokens.weight"
+    ple_shard = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    base_tensors = {
+        lm_embed: torch.full((4, 4), 1.0, dtype=torch.bfloat16),
+        ple_shard: torch.full((2, 4), 2.0, dtype=torch.bfloat16),
+    }
+    save_file(base_tensors, str(base_dir / "model-00001-of-00001.safetensors"))
+    (base_dir / hf_passthrough.INDEX).write_text(
+        json.dumps({"metadata": {}, "weight_map": dict.fromkeys(base_tensors, "model-00001-of-00001.safetensors")})
+    )
+    (base_dir / "config.json").write_text(json.dumps({"model_type": "qwen4_exp"}))
+
+    # Caller pattern from qwen38-loop-training/_serial_export.py: passthrough built with only enable_mtp_training,
+    # then expected_extra_specs passed explicitly to complete_hf_export.
+    pt_empty_extra = hf_passthrough.hf_export_passthrough("qwen4_exp", Namespace(enable_mtp_training=True))
+    assert pt_empty_extra is not None and pt_empty_extra.expected_extra_specs == {}
+
+    good_raw = {
+        lm_embed: torch.full((4, 4), 3.0, dtype=torch.bfloat16),
+        **{k: torch.zeros(shape, dtype=torch.bfloat16) for k, (_, shape) in specs_t2.items()},
+    }
+    exp_dir = tmp_path / "exp_explicit"
+    exp_dir.mkdir()
+    save_file(good_raw, str(exp_dir / "model-00001.safetensors"))
+    (exp_dir / hf_passthrough.INDEX).write_text(
+        json.dumps({"metadata": {}, "weight_map": dict.fromkeys(good_raw, "model-00001.safetensors")})
+    )
+    receipt = hf_passthrough.complete_hf_export(exp_dir, base_dir, pt_empty_extra, expected_extra_specs=specs_t2)
+    assert receipt["expected_extra_keys"] == sorted(specs_t2)
+    report = hf_passthrough.verify_export(exp_dir, base_dir, expected_extra_specs=specs_t2)
+    assert report["extra_keys"] == 7
+
+    # Conflicting passthrough.expected_extra_specs vs explicit expected_extra_specs MUST fail closed.
+    pt_t3 = hf_passthrough.ExportPassthrough("qwen4_exp", pt_empty_extra.groups, expected_extra_specs=specs_t3)
+    exp_conflict = tmp_path / "exp_conflict"
+    exp_conflict.mkdir()
+    save_file(good_raw, str(exp_conflict / "model-00001.safetensors"))
+    (exp_conflict / hf_passthrough.INDEX).write_text(
+        json.dumps({"metadata": {}, "weight_map": dict.fromkeys(good_raw, "model-00001.safetensors")})
+    )
+    with pytest.raises(hf_passthrough.ExportIncomplete, match="does not match passthrough.expected_extra_specs"):
+        hf_passthrough.complete_hf_export(exp_conflict, base_dir, pt_t3, expected_extra_specs=specs_t2)
+
+
+def test_r2_p0_3_strict_canonical_parser_and_mbridge_fail_closed(tmp_path):
+    """P0-3: strict canonical loop_config parser rejects non-canonical fields; mbridge enforces source keys, Base completeness, and Loop digest."""
+    d2 = canonical_loop_config_dict(default_loop_steps=2, max_trained_loop_steps=2)
+    for bad_patch in (
+        {"model_type": "other"},
+        {"model_type": "qwen4_moe"},
+        {"epsilon": "1e-2"},
+        {"epsilon": "1e-5"},
+        {"param_dtype": "fp32"},
+        {"param_dtype": "fp16"},
+        {"default_loop_steps": 1, "max_trained_loop_steps": 2},
+        {"default_loop_steps": 2, "max_trained_loop_steps": 3},
+        {"default_loop_steps": 1, "max_trained_loop_steps": 1},
+    ):
+        with pytest.raises(ValueError):
+            validate_canonical_loop_config_dict(dict(d2, **bad_patch))
+
+    pytest.importorskip("mbridge")
+    from miles_plugins.mbridge.qwen3_8_next import Qwen38NextBridge
+
+    loop_cfg = LoopConfig(
+        prelude_layers=2, core_layers=4, coda_layers=2, num_iters=2, max_iters=2, streams=4, stream_width=8, rank=4, param_dtype="bf16"
+    )
+    wide = loop_cfg.wide_dim
+    base_hc_key = "model.language_model.hyper_connection_mixer.hc_norm.weight"
+    base_hc_tensor = torch.full((wide,), 2.0, dtype=torch.bfloat16)
+
+    def _make_model():
+        m = nn.Module()
+        m.decoder = nn.Module()
+        m.decoder.layers = nn.ModuleList()
+        m.decoder.hc_head_contraction = nn.Module()
+        m.decoder.hc_head_contraction.hc_norm_weight = nn.Parameter(torch.zeros(wide, dtype=torch.bfloat16))
+        m.decoder.loop_adapter = LoopAdapter(loop_cfg)
+        return m
+
+    def _make_bridge(mpu):
+        b = Qwen38NextBridge.__new__(Qwen38NextBridge)
+        b.hf_config = SimpleNamespace(hidden_size=8, head_dim=2, num_attention_heads=4, num_key_value_heads=2, num_experts=0)
+        b.config = SimpleNamespace(gated_linear_unit=True)
+        b.make_vocab_size_divisible_by = None
+        b.mpu = mpu
+        return b
+
+    dist.init_process_group("gloo", init_method=(tmp_path / "gloo_p03").as_uri(), rank=0, world_size=1)
+    try:
+        mpu = SimpleNamespace(
+            tp_rank=0, etp_rank=0, tp_size=1, etp_size=1, ep_size=1, tp_group=dist.group.WORLD, etp_group=dist.group.WORLD
+        )
+
+        # 1) Source key inventory unavailable (no safetensors/index) -> FAIL-CLOSED!
+        empty_dir = tmp_path / "empty_ckpt"
+        empty_dir.mkdir()
+        (empty_dir / "config.json").write_text(json.dumps({"model_type": "qwen4_exp", "text_config": {}}))
+        with pytest.raises(ValueError, match="Cannot verify source HF checkpoint key inventory"):
+            _make_bridge(mpu).load_weights([_make_model()], str(empty_dir), memory_efficient=True, loop_allow_warmstart_init=True)
+
+        # 2) Base warmstart with ANY residual/rogue loop_adapter key -> FAIL-CLOSED!
+        rogue_dir = tmp_path / "base_rogue_loop"
+        rogue_dir.mkdir()
+        save_file(
+            {base_hc_key: base_hc_tensor, f"{LOOP_HF_PREFIX}exit_gamma.9": torch.zeros(wide, dtype=torch.bfloat16)},
+            str(rogue_dir / "model.safetensors"),
+        )
+        (rogue_dir / "config.json").write_text(json.dumps({"model_type": "qwen4_exp", "text_config": {}}))
+        with pytest.raises(ValueError, match="residual loop_adapter"):
+            _make_bridge(mpu).load_weights([_make_model()], str(rogue_dir), memory_efficient=True, loop_allow_warmstart_init=True)
+
+        # 3) Base warmstart missing an expected Base key -> FAIL-CLOSED!
+        miss_base_dir = tmp_path / "base_missing_key"
+        miss_base_dir.mkdir()
+        save_file({"other.unrelated.weight": torch.zeros(1, dtype=torch.bfloat16)}, str(miss_base_dir / "model.safetensors"))
+        (miss_base_dir / "config.json").write_text(json.dumps({"model_type": "qwen4_exp", "text_config": {}}))
+        with pytest.raises(KeyError, match="missing .* required non-loop"):
+            _make_bridge(mpu).load_weights([_make_model()], str(miss_base_dir), memory_efficient=True, loop_allow_warmstart_init=True)
+
+        # 4) Loop resume with mismatched canonical digest (same max_iters/wide_dim/rank, different layer split!) -> FAIL-CLOSED!
+        wrong_split_cfg = LoopConfig(
+            prelude_layers=3, core_layers=3, coda_layers=2, num_iters=2, max_iters=2, streams=4, stream_width=8, rank=4, param_dtype="bf16"
+        )
+        bad_digest_dir = tmp_path / "loop_wrong_digest"
+        bad_digest_dir.mkdir()
+        ref_adapter = LoopAdapter(loop_cfg)
+        loop_tensors = {base_hc_key: base_hc_tensor, **{f"{LOOP_HF_PREFIX}{k}": p.detach().clone() for k, p in ref_adapter.named_parameters()}}
+        save_file(loop_tensors, str(bad_digest_dir / "model.safetensors"))
+        (bad_digest_dir / "config.json").write_text(
+            json.dumps({"model_type": "qwen4_exp", "text_config": {"loop_config": wrong_split_cfg.to_canonical_dict()}})
+        )
+        with pytest.raises(ValueError, match="digest"):
+            _make_bridge(mpu).load_weights([_make_model()], str(bad_digest_dir), memory_efficient=True, loop_allow_warmstart_init=False)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_r2_p0_5_async_ckpt_never_unknown_ram_allow(monkeypatch):
+    """P0-5: _should_fallback_to_sync MUST fail closed to synchronous save when host RAM is unknown."""
+    from miles.backends.megatron_utils import async_ckpt
+
+    monkeypatch.delenv("MILES_ASYNC_SAVE_FORCE_SYNC", raising=False)
+    monkeypatch.setattr(async_ckpt, "get_available_host_ram_bytes", lambda: None)
+
+    fb, reason = async_ckpt._should_fallback_to_sync([], node_snapshot_bytes=1 << 40, node_gpu_bytes=1 << 36)
+    assert fb is True
+    assert "unknown_ram_allow" not in reason
+    assert "unknown_ram_fallback_sync" in reason
+
+    # Even empty buckets on a rank with unreadable RAM must vote for sync fallback!
+    fb_empty, reason_empty = async_ckpt._should_fallback_to_sync([], node_snapshot_bytes=0, node_gpu_bytes=0)
+    assert fb_empty is True
+    assert "unknown_ram_fallback_sync" in reason_empty
+
+
+def test_r2_p1_1_t1_bypass_no_recursion_both_install_orders_with_adaptive_recompute(monkeypatch):
+    """P1-1: T=1 bypass never recurses regardless of adaptive_recompute vs install_loop_decoder install order."""
+    monkeypatch.delenv(FORBIDDEN_INDEXER_CACHE_ENV, raising=False)
+    monkeypatch.setenv(RECOMPUTE_MODE_ENV, "fixed_segment")
+    monkeypatch.setenv("MILES_ADAPTIVE_RECOMPUTE", "1")
+
+    # Local stand-in TransformerBlock class so we can patch/restore cleanly without mutating global MCore.
+    class _MockTB(_TinyDecoder):
+        def __init__(self):
+            super().__init__(num_layers=8, wide_dim=32, dtype=torch.float32, recompute_granularity="full")
+            self.num_layers_per_pipeline_rank = 8
+
+        def _get_layer(self, idx):
+            return self.layers[idx]
+
+    orig_cls_ckpt = _MockTB._checkpointed_forward
+
+    def _fake_adaptive_wrapper(self, hidden_states, attention_mask, context, context_mask, rotary_pos_emb, attention_bias, packed_seq_params, use_inner_quantization_context=False, padding_mask=None, extract_layer_indices=None, layer_offset=0, input_ids=None):
+        loop_ctrl = getattr(self, "_loop_decoder_controller", None)
+        if loop_ctrl is not None:
+            if loop_ctrl.loop_config.num_iters == 1:
+                return orig_cls_ckpt(
+                    self, hidden_states, attention_mask, context, context_mask,
+                    rotary_pos_emb, attention_bias, packed_seq_params,
+                    use_inner_quantization_context, padding_mask=padding_mask, input_ids=input_ids,
+                )
+            return loop_ctrl._checkpointed_forward(
+                hidden_states=hidden_states, attention_mask=attention_mask, context=context,
+                context_mask=context_mask, rotary_pos_emb=rotary_pos_emb, attention_bias=attention_bias,
+                packed_seq_params=packed_seq_params, use_inner_quantization_context=use_inner_quantization_context,
+                padding_mask=padding_mask, input_ids=input_ids,
+            )
+        return orig_cls_ckpt(self, hidden_states)
+
+    _fake_adaptive_wrapper._adaptive_recompute_orig_checkpointed_forward = orig_cls_ckpt
+    _fake_adaptive_wrapper._is_adaptive_recompute_wrapper = True
+
+    torch.manual_seed(101)
+    x = torch.randn(6, 1, 32)
+    ref_dec = _MockTB()
+    ref_out = ref_dec(x)
+
+    # Order A: adaptive_recompute installed FIRST, then install_loop_decoder (T=1).
+    _MockTB._checkpointed_forward = _fake_adaptive_wrapper
+    try:
+        dec_a = copy.deepcopy(ref_dec)
+        m_a = SimpleNamespace(decoder=dec_a, config=dec_a.config, ddp_config=SimpleNamespace(overlap_grad_reduce=False))
+        install_loop_decoder(m_a, _loop_args(num_iters=1, max_iters=1))
+        out_a = dec_a(x)
+        assert (out_a - ref_out).abs().max().item() == 0.0
+    finally:
+        _MockTB._checkpointed_forward = orig_cls_ckpt
+
+    # Order B: install_loop_decoder (T=1) FIRST, then adaptive_recompute installed on class.
+    dec_b = copy.deepcopy(ref_dec)
+    m_b = SimpleNamespace(decoder=dec_b, config=dec_b.config, ddp_config=SimpleNamespace(overlap_grad_reduce=False))
+    install_loop_decoder(m_b, _loop_args(num_iters=1, max_iters=1))
+    _MockTB._checkpointed_forward = _fake_adaptive_wrapper
+    try:
+        out_b = dec_b(x)
+        assert (out_b - ref_out).abs().max().item() == 0.0
+    finally:
+        _MockTB._checkpointed_forward = orig_cls_ckpt
+
+
+def test_r2_p1_2_early_stop_fallback_and_tp_gt_1_rng_tracker_fail_closed(monkeypatch):
+    """P1-2: missing early_stop kwarg uses set_checkpoint_early_stop(False) or fails closed; TP>1 without tracker fails closed."""
+    monkeypatch.delenv(FORBIDDEN_INDEXER_CACHE_ENV, raising=False)
+    monkeypatch.setenv(RECOMPUTE_MODE_ENV, "fixed_segment")
+
+    from miles_plugins.models.qwen3_8_next import loop_decoder as ld
+
+    # 1) Checkpoint without early_stop kwarg + WITH set_checkpoint_early_stop -> uses context manager cleanly.
+    real_ckpt = torch.utils.checkpoint.checkpoint
+    seen_flags = []
+
+    def _old_sig_ckpt(fn, *args, use_reentrant=None, preserve_rng_state=True, context_fn=None):
+        return real_ckpt(fn, *args, use_reentrant=use_reentrant, preserve_rng_state=preserve_rng_state, context_fn=context_fn)
+
+    import contextlib
+
+    @contextlib.contextmanager
+    def _fake_setter(val: bool):
+        seen_flags.append(val)
+        yield
+
+    monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", _old_sig_ckpt)
+    monkeypatch.setattr(torch.utils.checkpoint, "set_checkpoint_early_stop", _fake_setter, raising=False)
+    res = ld._checkpoint_call(lambda t: t * 2.0, torch.ones(2, requires_grad=True), context_fn=lambda: (contextlib.nullcontext(), contextlib.nullcontext()))
+    assert torch.equal(res, torch.full((2,), 2.0))
+    assert seen_flags == [False]
+
+    # 2) Checkpoint without early_stop kwarg AND without set_checkpoint_early_stop -> FAIL-CLOSED!
+    monkeypatch.delattr(torch.utils.checkpoint, "set_checkpoint_early_stop", raising=False)
+    with pytest.raises(RuntimeError, match="early_stop"):
+        ld._assert_checkpoint_early_stop_capable()
+    with pytest.raises(RuntimeError, match="early_stop"):
+        ld._checkpoint_call(lambda t: t, torch.ones(2, requires_grad=True), context_fn=lambda: (contextlib.nullcontext(), contextlib.nullcontext()))
+
+    # Restore real checkpoint before TP>1 checks.
+    monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", real_ckpt)
+
+    # 3) TP > 1 with unavailable TP RNG tracker -> FAIL-CLOSED!
+    m_tp = _TinyModel(num_layers=8, wide_dim=32, recompute_granularity="full")
+    m_tp.config.tensor_model_parallel_size = 4
+    monkeypatch.setattr(ld, "_get_tp_rng_tracker", lambda *, required=False: (_ for _ in ()).throw(RuntimeError("TP RNG unavailable")) if required else None)
+    with pytest.raises(RuntimeError, match="TP RNG unavailable"):
+        install_loop_decoder(m_tp, _loop_args(num_iters=2, max_iters=2))
+
+
+def test_r2_p1_3_strict_partition_check_and_explicit_group_marker_no_multiplier_collision(tmp_path, monkeypatch):
+    """P1-3: verify_optimizer_param_partition rejects empty/foreign/missing/duplicate; warmup ramp ignores non-loop groups sharing lr_mult."""
+    monkeypatch.delenv(FORBIDDEN_INDEXER_CACHE_ENV, raising=False)
+    monkeypatch.setenv(RECOMPUTE_MODE_ENV, "fixed_segment")
+
+    from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+
+    m = _TinyModel(num_layers=8, wide_dim=32)
+    install_loop_decoder(m, _loop_args(num_iters=2, max_iters=2))
+    all_params = [p for p in m.parameters() if p.requires_grad]
+
+    # Empty param groups MUST fail!
+    with pytest.raises(ValueError, match="missing from optimizer"):
+        verify_optimizer_param_partition([m], SimpleNamespace(param_groups=[]))
+    with pytest.raises(ValueError, match="missing from optimizer"):
+        verify_optimizer_param_partition([m], SimpleNamespace(param_groups=[{"params": []}]))
+
+    # Foreign tensor MUST fail!
+    foreign_p = nn.Parameter(torch.zeros(2))
+    with pytest.raises(ValueError, match="foreign"):
+        verify_optimizer_param_partition([m], SimpleNamespace(param_groups=[{"params": [foreign_p]}]))
+    with pytest.raises(ValueError, match="foreign"):
+        verify_optimizer_param_partition([m], SimpleNamespace(param_groups=[{"params": all_params + [foreign_p]}]))
+
+    # Missing 1 trainable param MUST fail!
+    with pytest.raises(ValueError, match="missing from optimizer"):
+        verify_optimizer_param_partition([m], SimpleNamespace(param_groups=[{"params": all_params[:-1]}]))
+
+    # Duplicate param MUST fail!
+    with pytest.raises(ValueError, match="multiple optimizer param groups"):
+        verify_optimizer_param_partition(
+            [m], SimpleNamespace(param_groups=[{"params": all_params}, {"params": [all_params[0]]}])
+        )
+
+    # DistributedOptimizer via model_param_group_index_map: exact coverage passes, missing fails.
+    dist_opt_ok = SimpleNamespace(model_param_group_index_map={p: (0, i) for i, p in enumerate(all_params)})
+    assert verify_optimizer_param_partition([m], dist_opt_ok)["grouped"] == len(all_params)
+    dist_opt_miss = SimpleNamespace(model_param_group_index_map={p: (0, i) for i, p in enumerate(all_params[:-1])})
+    with pytest.raises(ValueError, match="missing from optimizer"):
+        verify_optimizer_param_partition([m], dist_opt_miss)
+
+    # Explicit unique group marker: a non-loop group sharing (wd_mult=0.0, lr_mult=30.0) MUST NOT get 8-step ramp!
+    base_lr, min_lr = 1e-4, 1e-5
+    p_nonloop = nn.Parameter(torch.zeros(4))
+    p_loop = nn.Parameter(torch.zeros(4))
+    opt = torch.optim.AdamW(
+        [
+            {"params": [p_nonloop], "lr": base_lr * 30.0, "max_lr": base_lr * 30.0, "min_lr": min_lr * 30.0, "lr_mult": 30.0, "wd_mult": 0.0},
+            {"params": [p_loop], "lr": base_lr * 30.0, "max_lr": base_lr * 30.0, "min_lr": min_lr * 30.0, "lr_mult": 30.0, "wd_mult": 0.0, "is_loop_adapter_group": True, "loop_group": "2d"},
+        ]
+    )
+    sched = OptimizerParamScheduler(
+        opt,
+        init_lr=0.0,
+        max_lr=base_lr,
+        min_lr=min_lr,
+        lr_warmup_steps=2,
+        lr_decay_steps=100,
+        lr_decay_style="cosine",
+        start_wd=0.1,
+        end_wd=0.1,
+        wd_incr_steps=100,
+        wd_incr_style="constant",
+    )
+    install_loop_warmup_scheduler(sched, loop_warmup_steps=8, global_batch_size=1)
+    sched.step(2)  # k = 2: backbone warmup finished -> non-loop gets 100% (base_lr*30), loop gets 2/8!
+    assert opt.param_groups[0]["lr"] == pytest.approx(base_lr * 30.0, rel=1e-12)
+    assert opt.param_groups[1]["lr"] == pytest.approx(base_lr * 30.0 * (2.0 / 8.0), rel=1e-12)
+
+    # Simulate checkpoint load stripping custom keys from optimizer param_groups -> load_state_dict re-stamps by index!
+    saved = sched.state_dict()
+    opt.param_groups[1].pop("is_loop_adapter_group")
+    opt.param_groups[1].pop("loop_group")
+    sched.num_steps = 0
+    sched.load_state_dict(saved)
+    assert opt.param_groups[0]["lr"] == pytest.approx(base_lr * 30.0, rel=1e-12)
+    assert opt.param_groups[1]["lr"] == pytest.approx(base_lr * 30.0 * (2.0 / 8.0), rel=1e-12)
+
+
+def test_r2_p2_rng_isolation_inference_mode_and_flops_trainer_wiring(monkeypatch):
+    """P2-1: LoopAdapter.__init__ isolates global CPU RNG; P2-2: inference_mode safe; P2-3: FLOPs wired from trainer args."""
+    monkeypatch.delenv(FORBIDDEN_INDEXER_CACHE_ENV, raising=False)
+    monkeypatch.setenv(RECOMPUTE_MODE_ENV, "fixed_segment")
+
+    # P2-1: Global CPU RNG state untouched by LoopAdapter construction.
+    torch.manual_seed(12345)
+    rng_before = torch.get_rng_state()
+    cfg = LoopConfig(prelude_layers=2, core_layers=4, coda_layers=2, num_iters=2, max_iters=2, streams=4, stream_width=8, rank=4)
+    _ = LoopAdapter(cfg)
+    rng_after = torch.get_rng_state()
+    assert torch.equal(rng_before, rng_after)
+
+    # P2-2: torch.inference_mode() works cleanly without version counter error.
+    m = _TinyModel(num_layers=8, wide_dim=32)
+    install_loop_decoder(m, _loop_args(num_iters=3, max_iters=3))
+    m.eval()
+    with torch.inference_mode():
+        out = m(torch.randn(5, 1, 32))
+    assert out.shape == (5, 1, 16) and torch.isfinite(out).all()
+
+    # P2-3: FLOPs trainer-args expansion + breakdown + layers_block_type guard on qwen4_exp.
+    from miles.utils.flops_utils import loop_config_from_trainer_args
+
+    base_hf = {
+        "model_type": "qwen4_exp",
+        "text_config": {
+            "model_type": "qwen4_exp_text",
+            "hidden_size": 2560,
+            "num_hidden_layers": 48,
+            "layer_types": ["full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(48)],
+            "layers_block_type": ["full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(48)],
+            "full_attention_interval": 4,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "indexer_budget": 2048,
+            "indexer_compress_ratio": 4,
+            "indexer_head_dim": 128,
+            "indexer_kv_heads": 1,
+            "indexer_n_heads": 4,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 48,
+            "linear_value_head_dim": 128,
+            "num_experts": 512,
+            "num_experts_per_tok": 10,
+            "moe_intermediate_size": 640,
+            "shared_expert_intermediate_size": 640,
+            "hc_count": 4,
+            "hc_lowrank": 320,
+            "ple_layer_ids": [2],
+            "ple_embed_dim": 2560,
+            "ple_conv_kernel_size": 4,
+            "vocab_size": 248320,
+        },
+    }
+    trainer_args_t2 = SimpleNamespace(
+        loop_prelude_layers=8, loop_core_layers=32, loop_coda_layers=8, loop_num_iters=2, loop_max_iters=2, loop_adapter_rank=320
+    )
+    lc = loop_config_from_trainer_args(trainer_args_t2, base_hf)
+    f_t2 = model_flops_from_hf_config(base_hf, loop_config=lc)
+    assert f_t2.effective_num_layers == 80
+    bd = f_t2.breakdown([4096], recompute_layers=80, recompute_passes_per_layer=2)
+    assert bd["recompute_fwd_flops"] == pytest.approx(2.0 * f_t2.recompute_fwd_flops([4096]))
+    assert bd["total_train_flops"] == pytest.approx(bd["algorithmic_train_flops"] + bd["recompute_fwd_flops"])
+
 

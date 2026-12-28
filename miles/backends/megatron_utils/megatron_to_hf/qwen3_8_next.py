@@ -139,6 +139,30 @@ def _hf_export_passthrough(args: TrainerConfig) -> dict[str, PassthroughGroup]:
 
 def _hf_export_extra_specs(args: TrainerConfig) -> dict[str, tuple[str, tuple[int, ...]]]:
     """Exact expected extra HF keys emitted by trained LoopAdapter (never passthrough)."""
+    loop_cfg = getattr(args, "loop_config", None)
+    if loop_cfg is not None:
+        if isinstance(loop_cfg, dict):
+            max_iters = int(loop_cfg["max_trained_loop_steps"])
+            streams = int(loop_cfg["streams"])
+            stream_width = int(loop_cfg["stream_width"])
+            rank = int(loop_cfg["rank"])
+            dtype = str(loop_cfg.get("param_dtype", "bf16"))
+        else:
+            max_iters = int(getattr(loop_cfg, "max_iters", getattr(loop_cfg, "max_trained_loop_steps", 1)))
+            streams = int(getattr(loop_cfg, "streams", 4))
+            stream_width = int(getattr(loop_cfg, "stream_width", 2560))
+            rank = int(getattr(loop_cfg, "rank", 320))
+            dtype = str(getattr(loop_cfg, "param_dtype", "bf16"))
+        if max_iters < 2:
+            return {}
+        return expected_loop_key_specs(
+            max_iters,
+            LOOP_HF_PREFIX,
+            wide_dim=streams * stream_width,
+            rank=rank,
+            dtype=dtype,
+        )
+
     prelude = int(getattr(args, "loop_prelude_layers", 0) or 0)
     max_iters = int(getattr(args, "loop_max_iters", 1) or 1)
     if prelude <= 0 or max_iters < 2:

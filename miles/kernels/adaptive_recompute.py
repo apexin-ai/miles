@@ -593,6 +593,14 @@ def maybe_install():
             global _LOGGED
             loop_ctrl = getattr(self, "_loop_decoder_controller", None)
             if loop_ctrl is not None:
+                if loop_ctrl.loop_config.num_iters == 1:
+                    return orig_ckpt_fwd(
+                        self, hidden_states, attention_mask, context, context_mask,
+                        rotary_pos_emb, attention_bias, packed_seq_params,
+                        use_inner_quantization_context, padding_mask=padding_mask,
+                        extract_layer_indices=extract_layer_indices,
+                        layer_offset=layer_offset, input_ids=input_ids,
+                    )
                 return loop_ctrl._checkpointed_forward(
                     hidden_states=hidden_states,
                     attention_mask=attention_mask,
@@ -966,6 +974,8 @@ def maybe_install():
                     )
             return hidden_states
 
+        _adaptive_checkpointed_forward._adaptive_recompute_orig_checkpointed_forward = orig_ckpt_fwd
+        _adaptive_checkpointed_forward._is_adaptive_recompute_wrapper = True
         cls._checkpointed_forward = _adaptive_checkpointed_forward
         print(
             f"[ADAPTIVE-RECOMPUTE] Hooked 2-tier sublayer TransformerBlock._checkpointed_forward "

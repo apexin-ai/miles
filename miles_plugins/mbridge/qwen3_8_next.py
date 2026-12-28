@@ -351,6 +351,13 @@ class Qwen38NextBridge(Qwen3_5Bridge):
 
         detached_adapters: list[tuple[torch.nn.Module, str, LoopAdapter]] = []
         if adapters:
+            # Fail-closed: source HF key inventory MUST be obtainable and verifiable.
+            if source_keys is None:
+                raise ValueError(
+                    f"Cannot verify source HF checkpoint key inventory at {weights_path!r}: "
+                    "neither model.safetensors.index.json nor model.safetensors is readable."
+                )
+
             expected_hf_keys: set[str] = set()
             for _, _, adapter in adapters:
                 specs = expected_loop_key_specs(
@@ -360,29 +367,42 @@ class Qwen38NextBridge(Qwen3_5Bridge):
                     rank=adapter.rank,
                     dtype=adapter.loop_config.safetensors_dtype,
                 )
-                local_hf_keys = {map_loop_adapter_mcore_to_hf(f"decoder.loop_adapter.{k}") for k, _ in adapter.named_parameters()}
+                local_hf_keys = {
+                    map_loop_adapter_mcore_to_hf(
+                        f"decoder.loop_adapter.{k}",
+                        max_trained_loop_steps=adapter.loop_config.max_iters,
+                    )
+                    for k, _ in adapter.named_parameters()
+                }
                 if local_hf_keys != set(specs.keys()):
                     raise ValueError(
                         f"LoopAdapter parameter set mismatch: local={sorted(local_hf_keys)} vs expected={sorted(specs.keys())}"
                     )
                 expected_hf_keys |= set(specs.keys())
 
+            source_loop_keys = {k for k in source_keys if "loop_adapter" in k.split(".")}
+
             if source_loop_cfg is not None:
-                # Loop checkpoint: validate contract & require every single loop key (never warmstart-init).
+                # Loop checkpoint: strictly validate canonical loop_config + exact canonical digest + exact key set.
                 src_cfg = LoopConfig.from_canonical_dict(source_loop_cfg)
                 src_digest = compute_loop_config_digest(source_loop_cfg)
                 for _, _, adapter in adapters:
-                    if src_cfg.max_iters != adapter.loop_config.max_iters or src_cfg.wide_dim != adapter.wide_dim or src_cfg.rank != adapter.rank:
+                    expected_digest = compute_loop_config_digest(adapter.loop_config)
+                    if src_digest != expected_digest:
                         raise ValueError(
-                            f"Source loop_config ({src_cfg}, digest={src_digest}) does not match "
-                            f"model LoopAdapter config ({adapter.loop_config})"
+                            f"Source loop_config digest {src_digest} does not match expected "
+                            f"model loop_config digest {expected_digest} ({src_cfg} vs {adapter.loop_config})"
                         )
-                if source_keys is not None:
-                    missing = sorted(expected_hf_keys - source_keys)
-                    if missing:
-                        raise KeyError(
-                            f"Loop HF checkpoint is missing {len(missing)} required loop_adapter key(s): {missing}"
-                        )
+                missing = sorted(expected_hf_keys - source_keys)
+                if missing:
+                    raise KeyError(
+                        f"Loop HF checkpoint is missing {len(missing)} required loop_adapter key(s): {missing}"
+                    )
+                extra_loop = sorted(source_loop_keys - expected_hf_keys)
+                if extra_loop:
+                    raise ValueError(
+                        f"Loop HF checkpoint contains unexpected extra loop_adapter key(s): {extra_loop}"
+                    )
             else:
                 # Base HF checkpoint (no loop_config in config.json).
                 if not loop_allow_warmstart_init:
@@ -390,17 +410,36 @@ class Qwen38NextBridge(Qwen3_5Bridge):
                         "Target model has LoopAdapter parameters, source HF config.json has no loop_config, "
                         "and --loop-allow-warmstart-init is False (fail-closed)."
                     )
-                if source_keys is not None:
-                    unexpected_present = sorted(expected_hf_keys & source_keys)
-                    if unexpected_present:
-                        raise ValueError(
-                            "Source HF config.json has no loop_config but checkpoint already contains "
-                            f"loop_adapter key(s): {unexpected_present} (refusing ambiguous warmstart)."
-                        )
-                # Hide LoopAdapter while loading Base weights so every Base key is still strictly required.
+                if source_loop_keys:
+                    raise ValueError(
+                        "Source HF config.json has no loop_config but checkpoint already contains "
+                        f"residual loop_adapter key(s): {sorted(source_loop_keys)} (refusing ambiguous warmstart)."
+                    )
+                # Hide LoopAdapter while validating and loading Base weights so every Base key is strictly required.
                 for parent, child_name, adapter in adapters:
                     delattr(parent, child_name)
                     detached_adapters.append((parent, child_name, adapter))
+
+                # Fail-closed Base inventory pre-check: every expected non-loop HF key must exist in source_keys.
+                try:
+                    missing_base: list[str] = []
+                    for chunk in chunks:
+                        local_to_global = self._weight_name_mapping_mcore_local_to_global(chunk)
+                        for local_name, global_name in local_to_global.items():
+                            if "_extra_state" in local_name:
+                                continue
+                            for hf_name in self._weight_name_mapping_mcore_to_hf(global_name):
+                                if hf_name not in source_keys:
+                                    missing_base.append(hf_name)
+                    if missing_base:
+                        raise KeyError(
+                            f"Base HF checkpoint is missing {len(missing_base)} required non-loop key(s): "
+                            f"{sorted(set(missing_base))[:10]}"
+                        )
+                except Exception:
+                    for parent, child_name, adapter in detached_adapters:
+                        parent.add_module(child_name, adapter)
+                    raise
 
         originals = []
         self._cached_cpu_reader = None

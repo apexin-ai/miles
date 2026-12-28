@@ -28,6 +28,7 @@ import logging
 import math
 import os
 import threading
+import types
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -390,7 +391,7 @@ def canonical_loop_config_dict(
 
 
 def validate_canonical_loop_config_dict(payload: Mapping[str, Any]) -> None:
-    """Strictly validate a ``text_config.loop_config`` object; reject unknown or mistyped fields."""
+    """Strictly validate a canonical ``text_config.loop_config`` object; reject non-canonical/unknown fields."""
     if not isinstance(payload, Mapping):
         raise ValueError(f"loop_config must be a mapping, got {type(payload).__name__}")
     keys = set(payload.keys())
@@ -401,6 +402,7 @@ def validate_canonical_loop_config_dict(payload: Mapping[str, Any]) -> None:
 
     exact_literals = {
         "schema_version": LOOP_SCHEMA_VERSION,
+        "model_type": "qwen4_exp",
         "order": "whole_core",
         "visit_base": 0,
         "first_visit_bypass": True,
@@ -408,6 +410,8 @@ def validate_canonical_loop_config_dict(payload: Mapping[str, Any]) -> None:
         "gate_type": "anchor_delta_silu_sigmoid_v1",
         "share_mlp": True,
         "norm": "per_stream_rms_1plus",
+        "epsilon": "1e-6",
+        "param_dtype": "bf16",
         "compute": "fp32_gate_bf16_boundary_v1",
         "bridge": "linear_gamma_zero",
         "router_mode": "shared",
@@ -423,13 +427,6 @@ def validate_canonical_loop_config_dict(payload: Mapping[str, Any]) -> None:
         if type(got) is not type(want) or got != want:
             raise ValueError(f"loop_config.{k} must be {want!r}, got {got!r}")
 
-    if not isinstance(payload["model_type"], str) or not payload["model_type"]:
-        raise ValueError(f"loop_config.model_type must be a non-empty string, got {payload['model_type']!r}")
-    if not isinstance(payload["epsilon"], str) or float(payload["epsilon"]) <= 0:
-        raise ValueError(f"loop_config.epsilon must be a positive numeric string, got {payload['epsilon']!r}")
-    if payload["param_dtype"] not in _DTYPE_NAME_TO_TORCH:
-        raise ValueError(f"loop_config.param_dtype unsupported: {payload['param_dtype']!r}")
-
     for k in (
         "num_physical_layers",
         "default_loop_steps",
@@ -441,10 +438,14 @@ def validate_canonical_loop_config_dict(payload: Mapping[str, Any]) -> None:
         if not _is_strict_int(payload[k]) or payload[k] <= 0:
             raise ValueError(f"loop_config.{k} must be a positive int, got {payload[k]!r}")
 
-    if payload["default_loop_steps"] > payload["max_trained_loop_steps"]:
+    if payload["default_loop_steps"] != payload["max_trained_loop_steps"]:
         raise ValueError(
-            f"loop_config.default_loop_steps ({payload['default_loop_steps']}) > "
+            f"loop_config.default_loop_steps ({payload['default_loop_steps']}) must equal "
             f"max_trained_loop_steps ({payload['max_trained_loop_steps']})"
+        )
+    if payload["default_loop_steps"] < 2:
+        raise ValueError(
+            f"loop_config.default_loop_steps must be >= 2 for canonical loop_config, got {payload['default_loop_steps']}"
         )
 
     for k in ("prelude_layers", "core_layers", "coda_layers"):
@@ -724,8 +725,13 @@ class LoopAdapter(nn.Module):
         factory_kwargs = {"device": device, "dtype": self.boundary_dtype}
         self.anchor_norm_weight = nn.Parameter(torch.empty(self.wide_dim, **factory_kwargs))
         self.delta_norm_weight = nn.Parameter(torch.empty(self.wide_dim, **factory_kwargs))
-        self.proj_down = nn.Linear(2 * self.wide_dim, self.rank, bias=False, **factory_kwargs)
-        self.proj_up = nn.Linear(self.rank, self.wide_dim, bias=False, **factory_kwargs)
+        # Isolate nn.Linear's default kaiming init from the caller's global CPU RNG state (P2-1).
+        saved_cpu_rng = torch.get_rng_state()
+        try:
+            self.proj_down = nn.Linear(2 * self.wide_dim, self.rank, bias=False, **factory_kwargs)
+            self.proj_up = nn.Linear(self.rank, self.wide_dim, bias=False, **factory_kwargs)
+        finally:
+            torch.set_rng_state(saved_cpu_rng)
 
         self.entry_bias = nn.ParameterDict()
         self.step_embed = nn.ParameterDict()
@@ -1099,24 +1105,72 @@ def validate_loop_runtime_invariants(
             f"Loop split expects {loop_config.num_physical_layers} physical layers, decoder has {actual}"
         )
 
+    # P1-2: Verify early_stop disabling capability and TP>1 RNG tracker availability fail-closed.
+    _assert_checkpoint_early_stop_capable()
+    tp_size = _resolve_tp_size(cfg, args)
+    if tp_size > 1:
+        _require_tp_rng_tracker(tp_size)
+
     return recompute_mode
 
 
 # ---------------------------------------------------------------------------
-# Megatron TP RNG tracker preservation helpers
+# Megatron TP RNG tracker preservation helpers & checkpoint early_stop guard
 # ---------------------------------------------------------------------------
 
 
-def _get_tp_rng_tracker():
+def _resolve_tp_size(cfg: Any, args: Any = None) -> int:
+    tp_cfg = int(getattr(cfg, "tensor_model_parallel_size", 1) or 1)
+    tp_args = int(getattr(args, "tensor_model_parallel_size", 1) or 1) if args is not None else 1
+    tp_ps = 1
+    try:
+        from megatron.core import parallel_state as ps
+
+        if ps.get_tensor_model_parallel_group(check_initialized=False) is not None:
+            tp_ps = int(ps.get_tensor_model_parallel_world_size())
+    except Exception:
+        tp_ps = 1
+    return max(tp_cfg, tp_args, tp_ps)
+
+
+def _get_tp_rng_tracker(*, required: bool = False):
     try:
         from megatron.core.tensor_parallel import random as tp_random
 
         tracker = tp_random.get_cuda_rng_tracker()
         if tracker is not None and getattr(tracker, "states_", None):
             return tracker
-    except Exception:
-        pass
+        if required:
+            raise RuntimeError(
+                "Megatron TP CUDA RNG tracker is unavailable or uninitialized (states_ empty); "
+                "refusing Loop fixed_segment recompute under TP > 1."
+            )
+    except RuntimeError:
+        if required:
+            raise
+    except Exception as exc:
+        if required:
+            raise RuntimeError(
+                f"Failed to acquire Megatron TP CUDA RNG tracker under TP > 1: {exc}"
+            ) from exc
     return None
+
+
+def _require_tp_rng_tracker(tp_size: int):
+    if tp_size > 1:
+        return _get_tp_rng_tracker(required=True)
+    return _get_tp_rng_tracker(required=False)
+
+
+def _assert_checkpoint_early_stop_capable() -> None:
+    ckpt_fn = torch.utils.checkpoint.checkpoint
+    supports_kw = "early_stop" in inspect.signature(ckpt_fn).parameters
+    has_ctx = hasattr(torch.utils.checkpoint, "set_checkpoint_early_stop")
+    if not supports_kw and not has_ctx:
+        raise RuntimeError(
+            "Loop fixed_segment recompute requires torch.utils.checkpoint.checkpoint(..., early_stop=False) "
+            "or torch.utils.checkpoint.set_checkpoint_early_stop(False); neither is available."
+        )
 
 
 def _clone_rng_states(states: Mapping[Any, Any]) -> dict[Any, Any]:
@@ -1156,15 +1210,40 @@ def _scoped_ple_batch(ple_batch):
 
 
 def _checkpoint_call(fn, *args, context_fn):
-    """Non-reentrant checkpoint with RNG preservation and explicit ``early_stop=False``."""
+    """Non-reentrant checkpoint with RNG preservation and guaranteed early_stop disabled (fail-closed)."""
+    ckpt_fn = torch.utils.checkpoint.checkpoint
+    supports_kw = "early_stop" in inspect.signature(ckpt_fn).parameters
     kwargs: dict[str, Any] = {
         "use_reentrant": False,
         "preserve_rng_state": True,
         "context_fn": context_fn,
     }
-    if _CHECKPOINT_SUPPORTS_EARLY_STOP:
+    if supports_kw:
         kwargs["early_stop"] = False
-    return torch.utils.checkpoint.checkpoint(fn, *args, **kwargs)
+        return ckpt_fn(fn, *args, **kwargs)
+    setter = getattr(torch.utils.checkpoint, "set_checkpoint_early_stop", None)
+    if setter is not None:
+        with setter(False):
+            return ckpt_fn(fn, *args, **kwargs)
+    raise RuntimeError(
+        "Loop fixed_segment recompute cannot disable checkpoint early_stop: neither "
+        "checkpoint(..., early_stop=False) nor torch.utils.checkpoint.set_checkpoint_early_stop is available."
+    )
+
+
+def _unwrap_orig_checkpointed_forward(decoder: nn.Module):
+    """Return the unwrapped bound ``_checkpointed_forward`` bypassing any adaptive_recompute class patch (P1-1)."""
+    fn = getattr(decoder, "_checkpointed_forward", None)
+    if fn is None:
+        return None
+    raw = getattr(fn, "__func__", fn)
+    seen = set()
+    while hasattr(raw, "_adaptive_recompute_orig_checkpointed_forward") and id(raw) not in seen:
+        seen.add(id(raw))
+        raw = getattr(raw, "_adaptive_recompute_orig_checkpointed_forward")
+    if raw is not getattr(fn, "__func__", fn):
+        return types.MethodType(raw, decoder)
+    return fn
 
 
 # ---------------------------------------------------------------------------
@@ -1182,15 +1261,19 @@ class LoopDecoderController:
         loop_config: LoopConfig,
         *,
         recompute_mode: str = "fixed_segment",
+        args: Any = None,
     ) -> None:
         self.model = model
         self.decoder = decoder
         self.loop_config = loop_config
         self.recompute_mode = recompute_mode
         self.config = getattr(decoder, "config", None) or getattr(_unwrap_model_module(model), "config", None)
+        self._tp_size = _resolve_tp_size(self.config, args)
+        self._diag_interval = max(1, int(os.environ.get("MILES_LOOP_DIAG_INTERVAL", "24") or "24"))
+        self._forward_step_counter = 0
 
         self._orig_forward = decoder.forward
-        self._orig_checkpointed_forward = getattr(decoder, "_checkpointed_forward", None)
+        self._orig_checkpointed_forward = _unwrap_orig_checkpointed_forward(decoder)
         self._is_megatron_tb = self._detect_megatron_transformer_block(decoder)
 
         # Attach LoopAdapter only when max_iters >= 2 (independent T=1 training creates no unused params).
@@ -1291,10 +1374,11 @@ class LoopDecoderController:
     ):
         """Return ``(forward_ctx, recompute_ctx)`` deterministically setting ``_LOOP_CTX`` and preserving TP RNG."""
         saved_rng: dict[str, Any] = {"states": None}
+        tp_required = self._tp_size > 1
 
         @contextlib.contextmanager
         def forward_ctx():
-            tracker = _get_tp_rng_tracker()
+            tracker = _get_tp_rng_tracker(required=tp_required)
             if tracker is not None:
                 saved_rng["states"] = _clone_rng_states(tracker.get_states())
             # When running an inner checkpoint during outer recompute, stay in recompute mode.
@@ -1310,11 +1394,13 @@ class LoopDecoderController:
 
         @contextlib.contextmanager
         def recompute_ctx():
-            tracker = _get_tp_rng_tracker()
+            tracker = _get_tp_rng_tracker(required=tp_required)
             external_states = None
             if tracker is not None and saved_rng["states"] is not None:
                 external_states = _clone_rng_states(tracker.get_states())
                 tracker.set_states(_clone_rng_states(saved_rng["states"]))
+            elif tp_required:
+                raise RuntimeError("TP RNG state was not captured during forward before recompute")
             ple_ctx = _scoped_ple_batch(plan.ple_batch) if seg.kind == "prelude" else contextlib.nullcontext()
             try:
                 with (
@@ -1428,8 +1514,12 @@ class LoopDecoderController:
                         prelude_seg, plan, hidden_states, context, layer_kwargs, inner_checkpoint=False
                     )
 
-            # Snapshot Prelude anchor tensor version to catch any illegal in-place mutation of A.
-            anchor_version = anchor._version
+            # Snapshot Prelude anchor tensor version to catch any illegal in-place mutation of A
+            # (inference_mode tensors do not track version counters; skip safely in inference_mode, P2-2).
+            track_anchor_version = not torch.is_inference_mode_enabled()
+            anchor_version = anchor._version if track_anchor_version else None
+            record_diag = (self._forward_step_counter % self._diag_interval) == 0
+            self._forward_step_counter += 1
 
             # 2. Core visit=0 (first visit completely bypasses LoopAdapter).
             core0_seg = plan.segments[1]
@@ -1459,7 +1549,7 @@ class LoopDecoderController:
             # 3. Core visits v = 1 .. T-1 (outer checkpoint covers entry gate + core + exit bridge).
             for seg in plan.segments[2:-1]:
                 assert self.adapter is not None, "LoopAdapter missing for T >= 2"
-                if anchor._version != anchor_version:
+                if track_anchor_version and anchor._version != anchor_version:
                     raise RuntimeError(
                         "Loop invariant violated: Prelude anchor A was modified in-place during Core execution"
                     )
@@ -1472,12 +1562,13 @@ class LoopDecoderController:
                             x_prev_in: Tensor,
                             _seg: LoopSegmentSpec = seg,
                             _v: int = visit,
+                            _rec: bool = record_diag,
                         ) -> Tensor:
-                            z_in = self.adapter.compute_entry(a_in, x_prev_in, visit=_v, record_stats=True)
+                            z_in = self.adapter.compute_entry(a_in, x_prev_in, visit=_v, record_stats=_rec)
                             y_out, _ = self._run_layer_range(
                                 _seg, plan, z_in, None, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
                             )
-                            return self.adapter.compute_exit(x_prev_in, y_out, visit=_v, record_stats=True)
+                            return self.adapter.compute_exit(x_prev_in, y_out, visit=_v, record_stats=_rec)
 
                         x_cur = _checkpoint_call(_core_v_fn, anchor, x_cur, context_fn=ctx_fn)
                     else:
@@ -1487,21 +1578,22 @@ class LoopDecoderController:
                             ctx_t: Tensor,
                             _seg: LoopSegmentSpec = seg,
                             _v: int = visit,
+                            _rec: bool = record_diag,
                         ) -> tuple[Tensor, Tensor]:
-                            z_in = self.adapter.compute_entry(a_in, x_prev_in, visit=_v, record_stats=True)
+                            z_in = self.adapter.compute_entry(a_in, x_prev_in, visit=_v, record_stats=_rec)
                             y_out, out_ctx = self._run_layer_range(
                                 _seg, plan, z_in, ctx_t, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
                             )
-                            return self.adapter.compute_exit(x_prev_in, y_out, visit=_v, record_stats=True), out_ctx
+                            return self.adapter.compute_exit(x_prev_in, y_out, visit=_v, record_stats=_rec), out_ctx
 
                         x_cur, context = _checkpoint_call(_core_v_fn_ctx, anchor, x_cur, context, context_fn=ctx_fn)
                 else:
                     with loop_ctx_scope(visit=visit, segment=seg.name, in_recompute=False):
-                        z_in = self.adapter.compute_entry(anchor, x_cur, visit=visit, record_stats=True)
+                        z_in = self.adapter.compute_entry(anchor, x_cur, visit=visit, record_stats=record_diag)
                         y_out, context = self._run_layer_range(
                             seg, plan, z_in, context, layer_kwargs, inner_checkpoint=False
                         )
-                        x_cur = self.adapter.compute_exit(x_cur, y_out, visit=visit, record_stats=True)
+                        x_cur = self.adapter.compute_exit(x_cur, y_out, visit=visit, record_stats=record_diag)
 
             # 4. Coda (layers P+C..L-1, single final exit).
             coda_seg = plan.segments[-1]
@@ -1551,22 +1643,27 @@ class LoopDecoderController:
         if layer_offset != 0:
             raise ValueError(f"LoopDecoderController requires layer_offset == 0, got {layer_offset}")
 
-        # T=1: exact bitwise bypass to original _checkpointed_forward.
+        # T=1: exact bitwise bypass to unwrapped original _checkpointed_forward (P1-1: never recurses via adaptive_recompute).
         if self.loop_config.num_iters == 1:
-            assert self._orig_checkpointed_forward is not None
+            if self._orig_checkpointed_forward is None:
+                raise RuntimeError("Original _checkpointed_forward missing during T=1 bypass")
             with loop_ctx_scope(active=True, in_recompute=False, visit=0, segment="bypass_t1"):
-                return self._orig_checkpointed_forward(
-                    hidden_states=hidden_states,
-                    attention_mask=attention_mask,
-                    context=context,
-                    context_mask=context_mask,
-                    rotary_pos_emb=rotary_pos_emb,
-                    attention_bias=attention_bias,
-                    packed_seq_params=packed_seq_params,
-                    use_inner_quantization_context=use_inner_quantization_context,
-                    padding_mask=padding_mask,
-                    input_ids=input_ids,
-                )
+                bypass_kwargs = {
+                    "hidden_states": hidden_states,
+                    "attention_mask": attention_mask,
+                    "context": context,
+                    "context_mask": context_mask,
+                    "rotary_pos_emb": rotary_pos_emb,
+                    "attention_bias": attention_bias,
+                    "packed_seq_params": packed_seq_params,
+                    "use_inner_quantization_context": use_inner_quantization_context,
+                    "padding_mask": padding_mask,
+                    "input_ids": input_ids,
+                }
+                sig = inspect.signature(self._orig_checkpointed_forward)
+                if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                    bypass_kwargs = {k: v for k, v in bypass_kwargs.items() if k in sig.parameters}
+                return self._orig_checkpointed_forward(**bypass_kwargs)
 
         layer_kwargs = self._filter_layer_kwargs(
             attention_mask=attention_mask,
@@ -1735,12 +1832,16 @@ def install_loop_decoder(model: Any, args: Any) -> LoopDecoderController | None:
         raise RuntimeError("install_loop_decoder called more than once on the same model/decoder")
 
     recompute_mode = validate_loop_runtime_invariants(model, args, loop_config)
-    controller = LoopDecoderController(model, decoder, loop_config, recompute_mode=recompute_mode)
+    controller = LoopDecoderController(model, decoder, loop_config, recompute_mode=recompute_mode, args=args)
     unwrapped._loop_decoder_installed = True
     decoder._loop_decoder_installed = True
     unwrapped._loop_decoder_controller = controller
     if model_config is not None:
         model_config.qwen3_8_next_loop_config = loop_config
+    try:
+        digest_label = loop_config.digest()[:12]
+    except ValueError:
+        digest_label = "non-canonical"
     logger.info(
         "Installed LoopDecoderController (%d+%d+%d, T=%d/%d, rank=%d, recompute=%s, digest=%s)",
         loop_config.prelude_layers,
@@ -1750,7 +1851,7 @@ def install_loop_decoder(model: Any, args: Any) -> LoopDecoderController | None:
         loop_config.max_iters,
         loop_config.rank,
         recompute_mode,
-        loop_config.digest()[:12],
+        digest_label,
     )
     return controller
 
@@ -1827,6 +1928,7 @@ def loop_config_overrides(
         "max_lr": config.lr * float(lr_mult_2d),
         "min_lr": config.min_lr * float(lr_mult_2d),
         "lr_mult": float(lr_mult_2d),
+        "is_loop_adapter_group": True,
         "loop_group": "2d",
     }
     overrides[key_1d] = {
@@ -1834,6 +1936,7 @@ def loop_config_overrides(
         "max_lr": config.lr * float(lr_mult_1d),
         "min_lr": config.min_lr * float(lr_mult_1d),
         "lr_mult": float(lr_mult_1d),
+        "is_loop_adapter_group": True,
         "loop_group": "1d",
     }
     return overrides
@@ -1875,6 +1978,7 @@ def check_loop_param_groups(
                     "max_lr": config.lr * float(lr_mult_2d),
                     "min_lr": config.min_lr * float(lr_mult_2d),
                     "lr_mult": float(lr_mult_2d),
+                    "is_loop_adapter_group": True,
                     "loop_group": "2d",
                 }
                 if got != want:
@@ -1886,13 +1990,14 @@ def check_loop_param_groups(
                     "max_lr": config.lr * float(lr_mult_1d),
                     "min_lr": config.min_lr * float(lr_mult_1d),
                     "lr_mult": float(lr_mult_1d),
+                    "is_loop_adapter_group": True,
                     "loop_group": "1d",
                 }
                 if got != want:
                     errors.append(f"{name}: got {got}, expected {want}")
             else:
                 counts["backbone"] += 1
-                if got.get("loop_group") is not None:
+                if got.get("is_loop_adapter_group") or got.get("loop_group") is not None:
                     errors.append(f"{name}: non-loop parameter matched loop_group override {got}")
                 # Ensure standard no-decay rule was not dropped for backbone 1D/bias params.
                 std = _resolve(standard, param, name)
@@ -1907,36 +2012,76 @@ def check_loop_param_groups(
 
 
 def verify_optimizer_param_partition(model_chunks: Sequence[Any], optimizer: Any) -> dict[str, int]:
-    """Assert every trainable parameter belongs to exactly one optimizer param group (no drops, no duplicates)."""
-    trainable = {}
+    """Assert every trainable parameter belongs to exactly one optimizer param group (strict fail-closed, P1-3).
+
+    Supports Megatron DistributedOptimizer (via ``model_param_group_index_map``),
+    Float16OptimizerWithFloat16Params (via ``float16_groups`` / ``fp32_from_fp32_groups``), and
+    standard ``torch.optim.Optimizer`` (via ``param_groups``). Rejects empty groups, foreign
+    tensors, duplicate membership, and missing trainable parameters.
+    """
+    trainable: dict[int, str] = {}
     for chunk in model_chunks:
         for name, param in chunk.named_parameters():
             if param.requires_grad:
                 trainable[id(param)] = name
 
-    seen: dict[int, int] = {}
+    seen: dict[int, str] = {}
     inners = getattr(optimizer, "chained_optimizers", None) or [optimizer]
-    for inner in inners:
+    for opt_idx, inner in enumerate(inners):
+        index_map = getattr(inner, "model_param_group_index_map", None)
+        if index_map is not None:
+            for p, loc in index_map.items():
+                pid = id(p)
+                tag = f"dist_opt[{opt_idx}]:{loc}"
+                if pid in seen:
+                    raise ValueError(
+                        f"Parameter {trainable.get(pid, pid)} appears in multiple optimizer groups ({seen[pid]} and {tag})"
+                    )
+                seen[pid] = tag
+            continue
+
+        fp16_groups = getattr(inner, "float16_groups", None)
+        fp32_groups = getattr(inner, "fp32_from_fp32_groups", None)
+        if fp16_groups is not None and fp32_groups is not None:
+            for g_kind, g_list in (("fp16", fp16_groups), ("fp32", fp32_groups)):
+                for g_idx, group_params in enumerate(g_list):
+                    for p in group_params:
+                        pid = id(p)
+                        tag = f"{g_kind}[{opt_idx}:{g_idx}]"
+                        if pid in seen:
+                            raise ValueError(
+                                f"Parameter {trainable.get(pid, pid)} appears in multiple optimizer groups "
+                                f"({seen[pid]} and {tag})"
+                            )
+                        seen[pid] = tag
+            continue
+
         groups = getattr(inner, "param_groups", None)
         if groups is None:
-            groups = getattr(getattr(inner, "optimizer", None), "param_groups", None) or []
+            groups = getattr(getattr(inner, "optimizer", None), "param_groups", None)
+        if groups is None:
+            raise ValueError(f"Unsupported optimizer type without inspectable parameter groups: {type(inner).__name__}")
         for g_idx, group in enumerate(groups):
             for p in group.get("params", ()):
                 pid = id(p)
+                tag = f"group[{opt_idx}:{g_idx}]"
                 if pid in seen:
                     raise ValueError(
                         f"Parameter {trainable.get(pid, pid)} appears in multiple optimizer param groups "
-                        f"({seen[pid]} and {g_idx})"
+                        f"({seen[pid]} and {tag})"
                     )
-                seen[pid] = g_idx
+                seen[pid] = tag
 
-    # Only assert exact coverage when param_groups hold the original model Parameter objects
-    # (non-DistributedOptimizer / torch.optim.AdamW / unit tests); DistributedOptimizer holds
-    # sharded FP32 main_params in param_groups and tracks model params in model_param_group_index_map.
-    if seen and set(seen).issubset(set(trainable)):
-        missing = sorted(trainable[pid] for pid in set(trainable) - set(seen))
-        if missing:
-            raise ValueError(f"{len(missing)} trainable parameters missing from optimizer: {missing[:5]}")
+    trainable_ids = set(trainable)
+    seen_ids = set(seen)
+    foreign = seen_ids - trainable_ids
+    if foreign:
+        raise ValueError(
+            f"Optimizer holds {len(foreign)} foreign/non-trainable parameter(s) not in model_chunks"
+        )
+    missing = sorted(trainable[pid] for pid in trainable_ids - seen_ids)
+    if missing:
+        raise ValueError(f"{len(missing)} trainable parameter(s) missing from optimizer: {missing[:5]}")
     return {"trainable": len(trainable), "grouped": len(seen)}
 
 
@@ -1945,15 +2090,12 @@ def install_loop_warmup_scheduler(
     *,
     loop_warmup_steps: int = 8,
     global_batch_size: int = 1,
-    loop_lr_mults: tuple[float, ...] = (),
 ) -> Any:
     """Attach an independent linear ramp ``min(k / loop_warmup_steps, 1.0)`` to Loop param groups only.
 
-    Backbone and vision parameter groups follow the unmodified ``OptimizerParamScheduler.get_lr``
-    (preserving e.g. ``warmup=2``). For Loop groups, the scheduled LR is multiplied by
-    ``min(k / loop_warmup_steps, 1.0)`` where ``k = num_steps / global_batch_size`` (for ``k >= 1``).
-    Because the ramp is a pure function of ``opt_param_scheduler.num_steps``, checkpoint save and
-    resume through ``state_dict`` / ``load_state_dict`` remain 100% deterministic.
+    Uses explicit unique group markers (``is_loop_adapter_group`` / ``loop_group``) plus fixed
+    optimizer group indices recorded at installation time (never matches by ``lr_mult`` values,
+    preventing misclassification when another group shares the same multiplier, P1-3).
     """
     if opt_param_scheduler is None or loop_warmup_steps <= 0:
         return opt_param_scheduler
@@ -1962,21 +2104,37 @@ def install_loop_warmup_scheduler(
     if not _is_strict_int(loop_warmup_steps) or loop_warmup_steps <= 0:
         raise ValueError(f"loop_warmup_steps must be a positive int, got {loop_warmup_steps!r}")
     step_unit = max(1, int(global_batch_size or 1))
-    loop_mult_set = {float(m) for m in loop_lr_mults if float(m) != 1.0}
+
+    optimizer = getattr(opt_param_scheduler, "optimizer", None)
+    param_groups = getattr(optimizer, "param_groups", None) if optimizer is not None else None
+    loop_group_indices: dict[int, str] = {}
+    if param_groups is not None:
+        for idx, g in enumerate(param_groups):
+            if g.get("is_loop_adapter_group") or g.get("loop_group") in ("2d", "1d"):
+                tag = str(g.get("loop_group") or "loop")
+                g["is_loop_adapter_group"] = True
+                g.setdefault("loop_group", tag)
+                loop_group_indices[idx] = tag
+        if not loop_group_indices:
+            raise ValueError(
+                "install_loop_warmup_scheduler found no param_groups marked with "
+                "is_loop_adapter_group=True / loop_group in ('2d', '1d')"
+            )
+
+    def _restamp_loop_group_markers() -> None:
+        cur_groups = getattr(getattr(opt_param_scheduler, "optimizer", None), "param_groups", None)
+        if cur_groups is None:
+            return
+        for idx, tag in loop_group_indices.items():
+            if idx < len(cur_groups):
+                cur_groups[idx]["is_loop_adapter_group"] = True
+                cur_groups[idx].setdefault("loop_group", tag)
 
     orig_get_lr = opt_param_scheduler.get_lr
+    orig_load_state_dict = getattr(opt_param_scheduler, "load_state_dict", None)
 
     def _is_loop_group(param_group: Mapping[str, Any]) -> bool:
-        if param_group.get("loop_group") in ("2d", "1d"):
-            return True
-        # Fallback if a checkpoint load stripped custom dict keys while keeping (wd_mult, lr_mult).
-        if (
-            loop_mult_set
-            and param_group.get("wd_mult") == 0.0
-            and float(param_group.get("lr_mult", 1.0)) in loop_mult_set
-        ):
-            return True
-        return False
+        return bool(param_group.get("is_loop_adapter_group")) or param_group.get("loop_group") in ("2d", "1d")
 
     def _loop_aware_get_lr(param_group: dict[str, Any]) -> float:
         base_lr = orig_get_lr(param_group)
@@ -1984,8 +2142,6 @@ def install_loop_warmup_scheduler(
             return base_lr
         num_steps = float(opt_param_scheduler.num_steps)
         if num_steps <= 0.0:
-            # Before the first increment: if backbone warmup > 0, base_lr is already init_lr (0.0);
-            # if backbone warmup == 0, apply 1/loop_warmup_steps for update k=1.
             if getattr(opt_param_scheduler, "lr_warmup_steps", 0) > 0:
                 return base_lr
             k = 1.0
@@ -1995,7 +2151,14 @@ def install_loop_warmup_scheduler(
         return base_lr * ramp
 
     opt_param_scheduler.get_lr = _loop_aware_get_lr
+    if callable(orig_load_state_dict):
+        def _loop_aware_load_state_dict(state_dict: dict[str, Any]) -> None:
+            _restamp_loop_group_markers()
+            orig_load_state_dict(state_dict)
+
+        opt_param_scheduler.load_state_dict = _loop_aware_load_state_dict
     opt_param_scheduler._loop_warmup_installed = True
     opt_param_scheduler._loop_warmup_steps = loop_warmup_steps
     opt_param_scheduler._loop_warmup_step_unit = step_unit
+    opt_param_scheduler._loop_group_indices = dict(loop_group_indices)
     return opt_param_scheduler

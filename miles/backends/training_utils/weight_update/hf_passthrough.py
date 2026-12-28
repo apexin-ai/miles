@@ -339,11 +339,21 @@ def _write_raw_shard(target: Path, source: Path, keys) -> None:
                 remaining -= len(chunk)
 
 
-def complete_hf_export(export_dir, base_dir, passthrough: ExportPassthrough) -> dict:
+def complete_hf_export(
+    export_dir,
+    base_dir,
+    passthrough: ExportPassthrough,
+    *,
+    expected_extra_specs: Mapping[str, tuple[str, tuple[int, ...]]] | None = None,
+) -> dict:
     """Add the passthrough tensors of ``base_dir`` to the raw export in ``export_dir``; returns the receipt.
 
     The export must have a ``model.safetensors.index.json``. The base must still be the checkpoint the run
     started from: a missing directory, index or config, or another ``model_type``, is an error.
+
+    When ``expected_extra_specs`` is passed explicitly, validates consistency with
+    ``passthrough.expected_extra_specs`` (if the latter is non-empty) and threads it into
+    ``plan()`` and ``_check_dtype_and_shape()``.
     """
     export_dir, base_dir = Path(export_dir), Path(base_dir)
     if not base_dir.is_dir():
@@ -351,7 +361,17 @@ def complete_hf_export(export_dir, base_dir, passthrough: ExportPassthrough) -> 
     _check_base_config(base_dir, passthrough.model_type)
     base_map = weight_map(base_dir)
     export_map = json.loads((export_dir / INDEX).read_text())["weight_map"]
-    extra_specs = _normalize_extra_specs(passthrough.expected_extra_specs)
+    pt_extra = _normalize_extra_specs(passthrough.expected_extra_specs)
+    if expected_extra_specs is not None:
+        arg_extra = _normalize_extra_specs(expected_extra_specs)
+        if pt_extra and pt_extra != arg_extra:
+            raise ExportIncomplete(
+                "expected_extra_specs argument does not match passthrough.expected_extra_specs: "
+                f"arg={sorted(arg_extra)} vs passthrough={sorted(pt_extra)}"
+            )
+        extra_specs = arg_extra
+    else:
+        extra_specs = pt_extra
     passed, selected = plan(base_map, export_map, passthrough.groups, expected_extra_specs=extra_specs)
     _check_dtype_and_shape(base_dir, base_map, export_dir, export_map, expected_extra_specs=extra_specs)
     check_payloads(base_dir, base_map.values())
