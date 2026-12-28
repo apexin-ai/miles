@@ -51,6 +51,7 @@ from miles_plugins.models.qwen3_8_next.loop_decoder import (
     LoopDecoderController,
     _LOOP_CTX,
     assert_loop_env_invariants,
+    build_pre_shard_param_groups,
     canonical_loop_config_dict,
     canonical_loop_config_json,
     check_loop_param_groups,
@@ -66,6 +67,7 @@ from miles_plugins.models.qwen3_8_next.loop_decoder import (
     validate_canonical_loop_config_dict,
     validate_ple_layer_ids,
     verify_optimizer_param_partition,
+    verify_pre_shard_param_groups,
 )
 from miles_plugins.models.qwen3_8_next.ops.indexer_monitor import IndexerRecallMonitor, summarize_dir
 
@@ -1707,5 +1709,504 @@ def test_r2_p2_rng_isolation_inference_mode_and_flops_trainer_wiring(monkeypatch
     bd = f_t2.breakdown([4096], recompute_layers=80, recompute_passes_per_layer=2)
     assert bd["recompute_fwd_flops"] == pytest.approx(2.0 * f_t2.recompute_fwd_flops([4096]))
     assert bd["total_train_flops"] == pytest.approx(bd["algorithmic_train_flops"] + bd["recompute_fwd_flops"])
+
+
+# ---------------------------------------------------------------------------
+# R3 Final Precision Fixes: P1-3 (P0) DP=8 Sharding + Padding-Only Rank, P0-5 Finite Pod Cgroup Unreadable Current
+# ---------------------------------------------------------------------------
+
+
+class _CpuCudaTypeParameter(nn.Parameter):
+    """CPU tensor reporting ``torch.cuda.FloatTensor`` to exercise Megatron DistributedOptimizer slicing on 0-GPU."""
+
+    def type(self, dtype=None, non_blocking=False, **kwargs):
+        if dtype is None:
+            return "torch.cuda.FloatTensor"
+        return super().type(dtype, non_blocking=non_blocking, **kwargs)
+
+
+class _Dp8LoopModel(nn.Module):
+    """Small model with 128-element params across backbone decay, backbone 1D no-decay, loop_2d, and loop_1d."""
+
+    def __init__(self, *, num_params: int = 8):
+        super().__init__()
+        self.backbone_w0 = _CpuCudaTypeParameter(torch.randn(16, 8, dtype=torch.float32))
+        self.backbone_bias0 = _CpuCudaTypeParameter(torch.randn(128, dtype=torch.float32))
+        self.loop_adapter = nn.Module()
+        self.loop_adapter.h_in_up = _CpuCudaTypeParameter(torch.randn(16, 8, dtype=torch.float32))
+        self.loop_adapter.norm_weight = _CpuCudaTypeParameter(torch.randn(128, dtype=torch.float32))
+        self.backbone_w1 = _CpuCudaTypeParameter(torch.randn(16, 8, dtype=torch.float32))
+        if num_params >= 8:
+            self.backbone_bias1 = _CpuCudaTypeParameter(torch.randn(128, dtype=torch.float32))
+            self.loop_adapter.h_in_down = _CpuCudaTypeParameter(torch.randn(16, 8, dtype=torch.float32))
+            self.loop_adapter.alpha_res = _CpuCudaTypeParameter(torch.randn(128, dtype=torch.float32))
+
+
+def _build_real_megatron_dist_opt_for_rank(
+    model: nn.Module,
+    pre_groups: list[dict],
+    *,
+    dp_size: int,
+    dp_rank: int,
+    config,
+    padded_bucket_numel: int | None = None,
+):
+    """Run real Megatron DistributedOptimizer range/group/shard builders on CPU for a given DP rank."""
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer, Range
+
+    ordered_params = [p for p in model.parameters() if p.requires_grad]
+    param_world_index_map = {}
+    offset = 0
+    for p in ordered_params:
+        n = p.numel()
+        param_world_index_map[p] = (offset, offset + n, 0)
+        offset += n
+
+    total_numel = padded_bucket_numel if padded_bucket_numel is not None else offset
+    assert total_numel >= offset and total_numel % dp_size == 0
+    chunk = total_numel // dp_size
+    gbuf_world_range = Range(dp_rank * chunk, (dp_rank + 1) * chunk)
+
+    param_range_map = DistributedOptimizer._build_model_gbuf_param_range_map(
+        param_world_index_map,
+        gbuf_world_range,
+        bucket_offset=0,
+    )
+    gbuf_ranges = [
+        {
+            torch.float32: [
+                {
+                    "param_map": param_range_map,
+                    "gbuf_world": gbuf_world_range,
+                    "gbuf_world_in_bucket": gbuf_world_range,
+                    "gbuf_local": Range(0, chunk),
+                }
+            ]
+        }
+    ]
+    model_param_gbuf_map = DistributedOptimizer._build_model_param_gbuf_map(gbuf_ranges)
+    # Deep-copy group dicts (preserving parameter tensor identity) so each rank gets an independent orig_group.
+    rank_param_groups = [{**g, "params": list(g["params"])} for g in pre_groups]
+    _, opt_group_ranges = DistributedOptimizer._build_optimizer_group_ranges(rank_param_groups, gbuf_ranges)
+    (
+        model_float16_groups,
+        model_fp32_groups,
+        shard_float16_groups,
+        shard_fp32_groups,
+        shard_fp32_from_float16_groups,
+        model_param_group_index_map,
+    ) = DistributedOptimizer._build_model_and_main_param_groups(
+        gbuf_ranges,
+        model_param_gbuf_map,
+        opt_group_ranges,
+        config,
+    )
+    inner_param_groups = [gr["orig_group"] for gr in opt_group_ranges]
+    inner_opt = SimpleNamespace(param_groups=inner_param_groups)
+    return SimpleNamespace(
+        is_stub_optimizer=False,
+        buffers=[SimpleNamespace(params=list(ordered_params))],
+        gbuf_ranges=gbuf_ranges,
+        model_param_gbuf_map=model_param_gbuf_map,
+        opt_group_ranges=opt_group_ranges,
+        model_float16_groups=model_float16_groups,
+        model_fp32_groups=model_fp32_groups,
+        shard_float16_groups=shard_float16_groups,
+        shard_fp32_groups=shard_fp32_groups,
+        shard_fp32_from_float16_groups=shard_fp32_from_float16_groups,
+        model_param_group_index_map=model_param_group_index_map,
+        optimizer=inner_opt,
+        param_groups=inner_param_groups,
+    )
+
+
+def test_r3_p0_3_distributed_optimizer_dp8_sharding_and_padding_only_rank(monkeypatch):
+    """P1-3 (P0): two-stage pre-shard + post-shard gbuf ownership check passes on real Megatron DP=1/2/8 & padding-only ranks."""
+    from megatron.core.optimizer import OptimizerConfig
+    from miles.backends.megatron_utils import model as model_mod
+
+    opt_cfg = OptimizerConfig(
+        optimizer="adam",
+        lr=1e-4,
+        min_lr=1e-5,
+        weight_decay=0.1,
+        use_distributed_optimizer=True,
+    )
+
+    # 1) 8 params x 128 elems across backbone decay / backbone 1D / loop 2D / loop 1D
+    m8 = _Dp8LoopModel(num_params=8)
+    overrides = loop_config_overrides(opt_cfg, lr_mult_2d=30.0, lr_mult_1d=100.0)
+    pre_groups = build_pre_shard_param_groups([m8], opt_cfg, overrides)
+    pre_summary = verify_pre_shard_param_groups([m8], pre_groups)
+    assert pre_summary["trainable"] == 8 and pre_summary["grouped"] == 8
+
+    # Pre-shard negative checks: empty list, empty group, extra empty group, foreign, duplicate, missing, loop misassignment
+    with pytest.raises(ValueError, match="Empty pre-shard param_groups"):
+        verify_pre_shard_param_groups([m8], [])
+    with pytest.raises(ValueError, match="missing from optimizer"):
+        verify_pre_shard_param_groups([m8], [{"params": []}])
+    with pytest.raises(ValueError, match="Empty pre-shard optimizer param group"):
+        verify_pre_shard_param_groups([m8], pre_groups + [{"params": []}])
+    foreign_p = nn.Parameter(torch.zeros(4))
+    with pytest.raises(ValueError, match="foreign"):
+        verify_pre_shard_param_groups([m8], pre_groups + [{"params": [foreign_p]}])
+    with pytest.raises(ValueError, match="multiple optimizer param groups"):
+        verify_pre_shard_param_groups([m8], pre_groups + [{"params": [m8.backbone_w0]}])
+    trimmed = [{**g, "params": list(g["params"])} for g in pre_groups]
+    trimmed[0]["params"].pop()
+    with pytest.raises(ValueError, match="missing from optimizer"):
+        verify_pre_shard_param_groups([m8], trimmed)
+    swapped = [{**g, "params": list(g["params"])} for g in pre_groups]
+    loop_2d_g = next(g for g in swapped if g.get("loop_group") == "2d")
+    bb_g = next(g for g in swapped if not g.get("is_loop_adapter_group"))
+    lp = loop_2d_g["params"].pop()
+    bb_g["params"].append(lp)
+    with pytest.raises(ValueError, match="invalid optimizer group metadata"):
+        verify_pre_shard_param_groups([m8], swapped)
+
+    # 2) Real Megatron DistributedOptimizer sharding for DP=1, DP=2, DP=8
+    all_m8_ids = {id(p) for p in m8.parameters() if p.requires_grad}
+    for dp_size, expected_per_rank in ((1, 8), (2, 4), (8, 1)):
+        union_owned: set[int] = set()
+        for dp_rank in range(dp_size):
+            dist_opt = _build_real_megatron_dist_opt_for_rank(
+                m8, pre_groups, dp_size=dp_size, dp_rank=dp_rank, config=opt_cfg
+            )
+            chained = SimpleNamespace(chained_optimizers=[dist_opt], param_groups=dist_opt.param_groups)
+            res = verify_optimizer_param_partition([m8], chained, pre_shard_param_groups=pre_groups)
+            assert res == {"trainable": 8, "owned": expected_per_rank, "grouped": expected_per_rank, "sharded": True}
+            union_owned.update(id(p) for p in dist_opt.model_param_group_index_map)
+        assert union_owned == all_m8_ids
+
+    # 3) DP=8 with padding-only ranks (5 params x 128 = 640 elems padded to 1024 -> ranks 5, 6, 7 own 0 params!)
+    m5 = _Dp8LoopModel(num_params=5)
+    pre_groups_5 = build_pre_shard_param_groups([m5], opt_cfg, overrides)
+    verify_pre_shard_param_groups([m5], pre_groups_5)
+    union_5: set[int] = set()
+    for dp_rank in range(8):
+        dist_opt = _build_real_megatron_dist_opt_for_rank(
+            m5, pre_groups_5, dp_size=8, dp_rank=dp_rank, config=opt_cfg, padded_bucket_numel=1024
+        )
+        res = verify_optimizer_param_partition([m5], dist_opt, pre_shard_param_groups=pre_groups_5)
+        expected_owned = 1 if dp_rank < 5 else 0
+        assert res == {"trainable": 5, "owned": expected_owned, "grouped": expected_owned, "sharded": True}
+        union_5.update(id(p) for p in dist_opt.model_param_group_index_map)
+    assert union_5 == {id(p) for p in m5.parameters() if p.requires_grad}
+
+    # 4) Post-shard negative cases on DP=8 rank 2 (owns loop_adapter.h_in_up)
+    dist_r2 = _build_real_megatron_dist_opt_for_rank(m8, pre_groups, dp_size=8, dp_rank=2, config=opt_cfg)
+    owned_p = next(iter(dist_r2.model_param_group_index_map))
+
+    # 4a. Missing rank-owned param from model_param_group_index_map -> MUST fail!
+    bad_miss = copy.copy(dist_r2)
+    bad_miss.model_param_group_index_map = {}
+    with pytest.raises(ValueError, match="rank-owned trainable parameter\\(s\\) missing"):
+        verify_optimizer_param_partition([m8], bad_miss, pre_shard_param_groups=pre_groups)
+
+    # 4b. Wrong group_index (assign loop_2d param to a backbone group) -> MUST fail!
+    bad_gidx = copy.copy(dist_r2)
+    cur_g, cur_ord = dist_r2.model_param_group_index_map[owned_p]
+    wrong_g = next(i for i, g in enumerate(dist_r2.param_groups) if i != cur_g)
+    bad_gidx.model_param_group_index_map = {owned_p: (wrong_g, 0)}
+    with pytest.raises(ValueError, match="group_index mismatch"):
+        verify_optimizer_param_partition([m8], bad_gidx, pre_shard_param_groups=pre_groups)
+
+    # 4c. Consistent corruption where BOTH index_map and opt_group_ranges move loop param to wrong group -> MUST fail!
+    bad_both = copy.copy(dist_r2)
+    bad_both.model_param_group_index_map = {owned_p: (wrong_g, 0)}
+    new_ogr = [{**gr, "params": []} for gr in dist_r2.opt_group_ranges]
+    new_ogr[wrong_g]["params"] = [owned_p]
+    new_pg = [{**g, "params": []} for g in dist_r2.param_groups]
+    new_pg[wrong_g]["params"] = [owned_p.detach().view(-1)]
+    bad_both.opt_group_ranges = new_ogr
+    bad_both.param_groups = new_pg
+    bad_both.optimizer = SimpleNamespace(param_groups=new_pg)
+    with pytest.raises(ValueError, match="mismatched post-shard group|invalid optimizer group metadata"):
+        verify_optimizer_param_partition([m8], bad_both, pre_shard_param_groups=pre_groups)
+
+    # 4d. Foreign param in index_map -> MUST fail!
+    bad_foreign = copy.copy(dist_r2)
+    bad_foreign.model_param_group_index_map = {**dist_r2.model_param_group_index_map, foreign_p: (0, 9)}
+    with pytest.raises(ValueError, match="foreign"):
+        verify_optimizer_param_partition([m8], bad_foreign, pre_shard_param_groups=pre_groups)
+
+    # 4e. Unowned peer-rank param in index_map -> MUST fail!
+    bad_unowned = copy.copy(dist_r2)
+    bad_unowned.model_param_group_index_map = {**dist_r2.model_param_group_index_map, m8.backbone_w0: (0, 1)}
+    with pytest.raises(ValueError, match="not owned by this rank"):
+        verify_optimizer_param_partition([m8], bad_unowned, pre_shard_param_groups=pre_groups)
+
+    # 4f. Duplicate param across two chained DistributedOptimizers -> MUST fail!
+    dup_chained = SimpleNamespace(chained_optimizers=[dist_r2, dist_r2], param_groups=dist_r2.param_groups)
+    with pytest.raises(ValueError, match="appears in multiple optimizer groups"):
+        verify_optimizer_param_partition([m8], dup_chained, pre_shard_param_groups=pre_groups)
+
+    # 4g. Empty gbuf_ranges (0 buckets) -> MUST fail!
+    bad_empty_gbuf = copy.copy(dist_r2)
+    bad_empty_gbuf.gbuf_ranges = []
+    bad_empty_gbuf.model_param_gbuf_map = {}
+    bad_empty_gbuf.model_param_group_index_map = {}
+    with pytest.raises(ValueError, match="empty gbuf_ranges"):
+        verify_optimizer_param_partition([m8], bad_empty_gbuf, pre_shard_param_groups=pre_groups)
+
+    # 5) Real training entry point: setup_model_and_optimizer across ALL 8 DP ranks (including padding-only ranks!)
+    import contextlib
+
+    class _FakeBackend:
+        def __init__(self):
+            self.optimizer = "adam"
+            self.lr = 1e-4
+            self.min_lr = 1e-5
+            self.weight_decay = 0.1
+            self.use_distributed_optimizer = True
+            self.use_gloo_process_groups = False
+            self.optimizer_cpu_offload = False
+            self.optimizer_offload_fraction = 0.0
+            self.global_batch_size = 1
+            self.train_iters = 100
+            self.lr_decay_iters = 100
+            self.lr_wsd_decay_iters = None
+            self.lr_warmup_fraction = None
+            self.lr_warmup_iters = 2
+            self.lr_warmup_init = 0.0
+            self.lr_decay_style = "cosine"
+            self.start_weight_decay = 0.1
+            self.end_weight_decay = 0.1
+            self.weight_decay_incr_style = "constant"
+            self.use_checkpoint_opt_param_scheduler = False
+            self.override_opt_param_scheduler = False
+            self.lr_wsd_decay_style = None
+            self.moe_use_upcycling = False
+
+        @contextlib.contextmanager
+        def mutable(self):
+            yield
+
+    class _FakeTrainerArgs(SimpleNamespace):
+        pass
+
+    fake_args = _FakeTrainerArgs(
+        backend=_FakeBackend(),
+        debug_disable_optimizer=False,
+        stream_optimizer_state_to_disk=False,
+        custom_model_provider_path=None,
+        qwen38_vit_lr_mult=1.0,
+        qwen38_vit_wd_mult=1.0,
+        qwen38_vision_load_from_scope=None,
+        qwen38_vision_lazy="off",
+        qwen38_vision_trainable="full",
+        loop_prelude_layers=2,
+        loop_max_iters=2,
+        loop_2d_lr_mult=30.0,
+        loop_1d_lr_mult=100.0,
+        loop_warmup_steps=8,
+        num_rollout=100,
+        rollout_batch_size=1,
+        n_samples_per_prompt=1,
+        lora_rank=0,
+    )
+
+    monkeypatch.setattr(model_mod, "TrainerConfig", (model_mod.TrainerConfig, _FakeTrainerArgs))
+    monkeypatch.setattr(model_mod, "is_multi_lora_enabled", lambda _a: False)
+    monkeypatch.setattr(model_mod, "is_lora_enabled", lambda _a: False)
+    monkeypatch.setattr(model_mod, "get_model_provider_func", lambda _a, _r: (lambda **_kw: None))
+    monkeypatch.setattr(model_mod.grad_ready_check, "install", lambda _m: None)
+    monkeypatch.setattr(model_mod.f8_guard, "install", lambda _m: None)
+    monkeypatch.setattr(model_mod.ddp_trace, "install", lambda _m: None)
+    monkeypatch.setattr(model_mod.mpu, "get_data_parallel_rank", lambda: 0)
+    monkeypatch.setattr(model_mod.mpu, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(model_mod.mpu, "get_pipeline_model_parallel_rank", lambda: 0)
+
+    for dp_rank in range(8):
+        m_entry = _Dp8LoopModel(num_params=5)
+        monkeypatch.setattr(model_mod, "get_model", lambda *_a, **_kw: [m_entry])
+
+        def _fake_get_megatron_opt(config, model_chunks, use_gloo_process_groups=False, config_overrides=None):
+            pgs = build_pre_shard_param_groups(model_chunks, config, config_overrides)
+            dopt = _build_real_megatron_dist_opt_for_rank(
+                model_chunks[0], pgs, dp_size=8, dp_rank=dp_rank, config=config, padded_bucket_numel=1024
+            )
+            return SimpleNamespace(chained_optimizers=[dopt], param_groups=dopt.param_groups)
+
+        monkeypatch.setattr(model_mod, "get_megatron_optimizer", _fake_get_megatron_opt)
+        _, opt_out, sched_out = model_mod.setup_model_and_optimizer(fake_args)
+        assert opt_out is not None and sched_out is not None
+        assert getattr(sched_out, "_loop_warmup_installed", False) is True
+        # Verify 8-step ramp fires strictly on Loop groups even on padding-only ranks 5, 6, 7!
+        sched_out.step(2)
+        for g in opt_out.param_groups:
+            if g.get("loop_group") == "2d":
+                assert g["lr"] == pytest.approx(1e-4 * 30.0 * (2.0 / 8.0), rel=1e-12)
+            elif g.get("loop_group") == "1d":
+                assert g["lr"] == pytest.approx(1e-4 * 100.0 * (2.0 / 8.0), rel=1e-12)
+            else:
+                assert g["lr"] == pytest.approx(1e-4, rel=1e-12)
+
+    # Corrupted sharded optimizer inside setup_model_and_optimizer MUST fail closed!
+    m_bad = _Dp8LoopModel(num_params=8)
+    monkeypatch.setattr(model_mod, "get_model", lambda *_a, **_kw: [m_bad])
+
+    def _corrupted_get_megatron_opt(config, model_chunks, use_gloo_process_groups=False, config_overrides=None):
+        pgs = build_pre_shard_param_groups(model_chunks, config, config_overrides)
+        dopt = _build_real_megatron_dist_opt_for_rank(
+            model_chunks[0], pgs, dp_size=8, dp_rank=2, config=config
+        )
+        dopt.model_param_group_index_map = {}  # drop owned param!
+        return SimpleNamespace(chained_optimizers=[dopt], param_groups=dopt.param_groups)
+
+    monkeypatch.setattr(model_mod, "get_megatron_optimizer", _corrupted_get_megatron_opt)
+    with pytest.raises(ValueError, match="rank-owned trainable parameter\\(s\\) missing"):
+        model_mod.setup_model_and_optimizer(fake_args)
+
+
+def test_r3_p0_5_finite_pod_cgroup_unreadable_current_forces_sync_over_4tib_host(tmp_path, monkeypatch):
+    """P0-5: host=4TiB + finite Pod cgroup limit + unreadable/missing memory.current MUST fail closed to sync save."""
+    from megatron.core.dist_checkpointing.strategies.async_utils import AsyncRequest
+    from miles.backends.megatron_utils import async_ckpt
+
+    host_4tib_kib = 4 * 1024 * 1024 * 1024  # 4 TiB in KiB
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(f"MemTotal:       {host_4tib_kib} kB\nMemAvailable:   {host_4tib_kib} kB\n", encoding="utf-8")
+
+    proc_cgroup = tmp_path / "cgroup"
+    proc_cgroup.write_text(
+        "0::/kubepods.slice/kubepods-burstable-podxyz.slice/cri-containerd-0.scope\n"
+        "1:memory:/kubepods/burstable/podxyz/ctr0\n",
+        encoding="utf-8",
+    )
+
+    cg_v2_root = tmp_path / "cg_v2"
+    pod_v2_dir = cg_v2_root / "kubepods.slice" / "kubepods-burstable-podxyz.slice"
+    ctr_v2_dir = pod_v2_dir / "cri-containerd-0.scope"
+    ctr_v2_dir.mkdir(parents=True)
+    # Finite Pod limit (200 GiB), but memory.current is MISSING!
+    pod_limit = 200 * (1 << 30)
+    (pod_v2_dir / "memory.max").write_text(f"{pod_limit}\n", encoding="utf-8")
+    (ctr_v2_dir / "memory.max").write_text("max\n", encoding="utf-8")
+    cg_v1_missing = tmp_path / "cg_v1_absent"
+
+    orig_get_avail = async_ckpt.get_available_host_ram_bytes
+
+    # 1) Missing memory.current with finite Pod memory.max -> MUST return None (NOT 4 TiB!)
+    avail = orig_get_avail(
+        proc_cgroup=proc_cgroup,
+        cgroup_v2_root=cg_v2_root,
+        cgroup_v1_memory_root=cg_v1_missing,
+        meminfo=meminfo,
+    )
+    assert avail is None
+
+    # 2) _should_fallback_to_sync with 1 TiB snapshot MUST vote sync fallback!
+    monkeypatch.setattr(async_ckpt, "get_available_host_ram_bytes", lambda: avail)
+    fb, reason = async_ckpt._should_fallback_to_sync([], node_snapshot_bytes=1 << 40, node_gpu_bytes=0)
+    assert fb is True and "unknown_ram" in reason
+
+    # 3) ThreadedAsyncCaller.schedule_async_call MUST choose sync_fallback (NOT async_thread)!
+    called = []
+    caller = async_ckpt.ThreadedAsyncCaller()
+    req = AsyncRequest(lambda *a, **kw: called.append("sync"), (0, [], None), [])
+    caller.schedule_async_call(req)
+    assert caller.last_mode == "sync_fallback"
+    assert called == ["sync"]
+
+    # 4) Malformed / unreadable memory.current with finite memory.high -> MUST also return None!
+    (pod_v2_dir / "memory.max").write_text("max\n", encoding="utf-8")
+    (pod_v2_dir / "memory.high").write_text(f"{pod_limit}\n", encoding="utf-8")
+    (pod_v2_dir / "memory.current").write_text("not_a_number\n", encoding="utf-8")
+    assert (
+        orig_get_avail(
+            proc_cgroup=proc_cgroup,
+            cgroup_v2_root=cg_v2_root,
+            cgroup_v1_memory_root=cg_v1_missing,
+            meminfo=meminfo,
+        )
+        is None
+    )
+
+    # 5) Readable memory.current leaving only 1 byte -> returns 1 byte -> sync fallback!
+    (pod_v2_dir / "memory.current").write_text(f"{pod_limit - 1}\n", encoding="utf-8")
+    avail_1b = orig_get_avail(
+        proc_cgroup=proc_cgroup,
+        cgroup_v2_root=cg_v2_root,
+        cgroup_v1_memory_root=cg_v1_missing,
+        meminfo=meminfo,
+    )
+    assert avail_1b == 1
+    monkeypatch.setattr(async_ckpt, "get_available_host_ram_bytes", lambda: avail_1b)
+    fb_1b, _ = async_ckpt._should_fallback_to_sync([], node_snapshot_bytes=1 << 40, node_gpu_bytes=0)
+    assert fb_1b is True
+
+    # 6) Control: unlimited cgroup (memory.max=max, no memory.high) -> observes 4 TiB host MemAvailable
+    (pod_v2_dir / "memory.high").unlink()
+    (pod_v2_dir / "memory.current").unlink()
+    avail_4t = orig_get_avail(
+        proc_cgroup=proc_cgroup,
+        cgroup_v2_root=cg_v2_root,
+        cgroup_v1_memory_root=cg_v1_missing,
+        meminfo=meminfo,
+    )
+    assert avail_4t == host_4tib_kib * 1024
+
+    # 7) OSError/PermissionError when reading an existing memory.current (works even as root!) -> MUST return None!
+    (pod_v2_dir / "memory.max").write_text(f"{pod_limit}\n", encoding="utf-8")
+    (pod_v2_dir / "memory.current").write_text("12345\n", encoding="utf-8")
+    orig_read_text = Path.read_text
+
+    def _raise_on_current(self, *a, **kw):
+        if self == pod_v2_dir / "memory.current":
+            raise PermissionError("simulated unreadable memory.current")
+        return orig_read_text(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", _raise_on_current)
+    assert (
+        orig_get_avail(
+            proc_cgroup=proc_cgroup,
+            cgroup_v2_root=cg_v2_root,
+            cgroup_v1_memory_root=cg_v1_missing,
+            meminfo=meminfo,
+        )
+        is None
+    )
+    monkeypatch.setattr(Path, "read_text", orig_read_text)
+
+    # 8) Multi-rank dist.all_reduce(MAX) vote: peer rank with unreadable Pod memory.current forces ALL ranks to sync!
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(dist, "get_backend", lambda: "gloo")
+
+    def _fake_all_gather_obj(out, obj):
+        out[0] = (obj[0], 1 << 40, 0)
+        out[1] = (obj[0], 1 << 40, 0)
+
+    def _fake_all_reduce(tensor, op=None):
+        # Peer rank 0 voted 1 (sync) due to finite Pod limit + unreadable memory.current; MAX turns rank 1's 0 into 1!
+        tensor.fill_(1)
+
+    monkeypatch.setattr(dist, "all_gather_object", _fake_all_gather_obj)
+    monkeypatch.setattr(dist, "all_reduce", _fake_all_reduce)
+    monkeypatch.setattr(async_ckpt, "get_available_host_ram_bytes", lambda: host_4tib_kib * 1024)
+    called_peer = []
+    caller_peer = async_ckpt.ThreadedAsyncCaller()
+    req_peer = AsyncRequest(lambda *a, **kw: called_peer.append("sync_peer"), (1, [], None), [])
+    caller_peer.schedule_async_call(req_peer)
+    assert caller_peer.last_mode == "sync_fallback"
+    assert called_peer == ["sync_peer"]
+
+    # 9) Cgroup v1: finite memory.limit_in_bytes + missing memory.usage_in_bytes -> MUST return None!
+    cg_v1_root = tmp_path / "cg_v1"
+    pod_v1_dir = cg_v1_root / "kubepods" / "burstable" / "podxyz"
+    (pod_v1_dir / "ctr0").mkdir(parents=True)
+    (pod_v1_dir / "memory.limit_in_bytes").write_text(f"{pod_limit}\n", encoding="utf-8")
+    assert (
+        orig_get_avail(
+            proc_cgroup=proc_cgroup,
+            cgroup_v2_root=tmp_path / "cg_v2_absent",
+            cgroup_v1_memory_root=cg_v1_root,
+            meminfo=meminfo,
+        )
+        is None
+    )
+
 
 

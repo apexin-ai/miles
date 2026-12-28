@@ -2011,31 +2011,461 @@ def check_loop_param_groups(
     return counts
 
 
-def verify_optimizer_param_partition(model_chunks: Sequence[Any], optimizer: Any) -> dict[str, int]:
-    """Assert every trainable parameter belongs to exactly one optimizer param group (strict fail-closed, P1-3).
+def build_pre_shard_param_groups(
+    model_chunks: Sequence[Any],
+    config: Any,
+    config_overrides: Mapping[Any, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Construct full pre-sharding optimizer ``param_groups`` matching Megatron ``_get_param_groups``."""
+    from megatron.core.optimizer import get_standard_config_overrides
+    from megatron.core.optimizer_param_scheduler import (
+        combine_param_group_overrides,
+        param_group_override_to_tuple,
+    )
 
-    Supports Megatron DistributedOptimizer (via ``model_param_group_index_map``),
-    Float16OptimizerWithFloat16Params (via ``float16_groups`` / ``fp32_from_fp32_groups``), and
-    standard ``torch.optim.Optimizer`` (via ``param_groups``). Rejects empty groups, foreign
-    tensors, duplicate membership, and missing trainable parameters.
+    ov_map = get_standard_config_overrides(config=config) if config_overrides is None else config_overrides
+    params_map: dict[tuple[Any, bool], list[torch.nn.Parameter]] = {}
+    seen_param_ids: set[int] = set()
+
+    for chunk in model_chunks:
+        for name, param in chunk.named_parameters():
+            if not param.requires_grad:
+                continue
+            pid = id(param)
+            if pid in seen_param_ids:
+                continue
+            seen_param_ids.add(pid)
+            matched = [ov for key, ov in ov_map.items() if key.matches(param, name)]
+            param_override = combine_param_group_overrides(matched) if matched else None
+            is_expert_parallel = not getattr(param, "allreduce", True)
+            override_tuple = param_group_override_to_tuple(param_override)
+            key = (override_tuple, is_expert_parallel)
+            params_map.setdefault(key, []).append(param)
+
+    param_groups: list[dict[str, Any]] = []
+    for key in sorted(params_map.keys(), key=lambda x: (x[0] is not None, x[0])):
+        override_tuple, is_expert_parallel = key
+        param_override = {} if override_tuple is None else {k: v for k, v in override_tuple}
+        uses_default_lr_schedule = (not bool(override_tuple)) or not any("lr" in k for k in param_override)
+        default_config: dict[str, Any] = {
+            "wd_mult": 1.0,
+            "lr_mult": 1.0,
+            "is_decoupled_lr": False,
+            "max_lr": config.lr,
+            "min_lr": config.min_lr,
+        }
+        if "params" in param_override:
+            raise ValueError("'params' should not be in param_override, this is a protected key")
+        param_groups.append(
+            {
+                "params": list(params_map[key]),
+                "is_expert_parallel": is_expert_parallel,
+                "default_config": uses_default_lr_schedule,
+                **default_config,
+                **param_override,
+            }
+        )
+    return param_groups
+
+
+def _check_group_loop_semantics(name: str, param: torch.nn.Parameter, group_dict: Mapping[str, Any]) -> None:
+    """Assert a parameter's optimizer group metadata matches its Loop 2D / Loop 1D / backbone role."""
+    if is_loop_2d_parameter(param, name):
+        if (
+            group_dict.get("loop_group") != "2d"
+            or group_dict.get("is_loop_adapter_group") is not True
+            or float(group_dict.get("wd_mult", 1.0)) != 0.0
+        ):
+            raise ValueError(
+                f"Loop 2D parameter {name} assigned to invalid optimizer group metadata: "
+                f"loop_group={group_dict.get('loop_group')!r}, "
+                f"is_loop_adapter_group={group_dict.get('is_loop_adapter_group')!r}, "
+                f"wd_mult={group_dict.get('wd_mult')!r}"
+            )
+    elif is_loop_1d_parameter(param, name):
+        if (
+            group_dict.get("loop_group") != "1d"
+            or group_dict.get("is_loop_adapter_group") is not True
+            or float(group_dict.get("wd_mult", 1.0)) != 0.0
+        ):
+            raise ValueError(
+                f"Loop 1D parameter {name} assigned to invalid optimizer group metadata: "
+                f"loop_group={group_dict.get('loop_group')!r}, "
+                f"is_loop_adapter_group={group_dict.get('is_loop_adapter_group')!r}, "
+                f"wd_mult={group_dict.get('wd_mult')!r}"
+            )
+    else:
+        if group_dict.get("is_loop_adapter_group") or group_dict.get("loop_group") is not None:
+            raise ValueError(
+                f"Backbone parameter {name} misassigned to Loop optimizer group: "
+                f"loop_group={group_dict.get('loop_group')!r}, "
+                f"is_loop_adapter_group={group_dict.get('is_loop_adapter_group')!r}"
+            )
+
+
+def _group_signature(group_dict: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Canonical comparable signature for verifying pre-shard vs post-shard group identity."""
+    return (
+        bool(group_dict.get("is_expert_parallel", False)),
+        float(group_dict.get("wd_mult", 1.0)),
+        float(group_dict.get("lr_mult", 1.0)),
+        group_dict.get("max_lr"),
+        group_dict.get("min_lr"),
+        bool(group_dict.get("is_loop_adapter_group", False)),
+        group_dict.get("loop_group"),
+    )
+
+
+def verify_pre_shard_param_groups(
+    model_chunks: Sequence[Any],
+    param_groups: Sequence[Mapping[str, Any]],
+    *,
+    allow_empty_groups: bool = False,
+) -> dict[str, int]:
+    """Stage 1 (pre-sharding): assert EVERY trainable parameter belongs to exactly one full param group.
+
+    Rejects empty ``param_groups``, empty individual groups (unless ``allow_empty_groups=True``),
+    foreign/non-trainable tensors, duplicates, missing trainable parameters, and Loop/backbone
+    group misassignment.
     """
-    trainable: dict[int, str] = {}
+    trainable: dict[int, tuple[str, torch.nn.Parameter]] = {}
     for chunk in model_chunks:
         for name, param in chunk.named_parameters():
             if param.requires_grad:
-                trainable[id(param)] = name
+                trainable[id(param)] = (name, param)
+
+    groups_list = list(param_groups)
+    if trainable and not groups_list:
+        raise ValueError(f"Empty pre-shard param_groups: {len(trainable)} trainable parameter(s) missing from optimizer")
+
+    has_loop_markers = any(
+        isinstance(g, Mapping) and (g.get("is_loop_adapter_group") or g.get("loop_group") is not None)
+        for g in groups_list
+    )
+    seen: dict[int, int] = {}
+    empty_group_indices: list[int] = []
+    for g_idx, group in enumerate(groups_list):
+        if not isinstance(group, Mapping):
+            raise ValueError(f"Pre-shard param_groups[{g_idx}] must be a mapping, got {type(group).__name__}")
+        g_params = list(group.get("params", ()))
+        if not g_params:
+            empty_group_indices.append(g_idx)
+            continue
+        for p in g_params:
+            pid = id(p)
+            if pid not in trainable:
+                raise ValueError(
+                    f"Pre-shard param_groups[{g_idx}] holds foreign/non-trainable parameter not in model_chunks"
+                )
+            if pid in seen:
+                raise ValueError(
+                    f"Parameter {trainable[pid][0]} appears in multiple optimizer param groups "
+                    f"(group[{seen[pid]}] and group[{g_idx}])"
+                )
+            seen[pid] = g_idx
+            if has_loop_markers:
+                _check_group_loop_semantics(trainable[pid][0], trainable[pid][1], group)
+
+    missing = sorted(trainable[pid][0] for pid in set(trainable) - set(seen))
+    if missing:
+        raise ValueError(f"{len(missing)} trainable parameter(s) missing from optimizer: {missing[:5]}")
+    if empty_group_indices and not allow_empty_groups:
+        raise ValueError(f"Empty pre-shard optimizer param group(s) at indices {empty_group_indices}")
+    return {"trainable": len(trainable), "grouped": len(seen), "num_groups": len(groups_list)}
+
+
+def verify_optimizer_param_partition(
+    model_chunks: Sequence[Any],
+    optimizer: Any,
+    *,
+    pre_shard_param_groups: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Assert optimizer parameter partition is exact on both unsharded and DP-sharded DistributedOptimizers (P0/P1-3).
+
+    Two-stage contract:
+    1. When ``pre_shard_param_groups`` is provided, verifies full-model pre-shard coverage first via
+       :func:`verify_pre_shard_param_groups` (exact 1-to-1 coverage of all trainable parameters).
+    2. Post-sharding:
+       - For Megatron ``DistributedOptimizer`` (has ``gbuf_ranges`` or ``model_param_gbuf_map`` alongside
+         ``model_param_group_index_map``): validates per-rank ownership strictly against THIS rank's
+         ``gbuf_ranges`` / ``model_param_gbuf_map`` (supporting DP>1 shards AND padding-only ranks where
+         the rank owns 0 parameters), validates every owned parameter's ``(group_index, order)`` against
+         ``opt_group_ranges`` / ``param_groups`` / pre-shard group identity, and (when ``buffers`` carry
+         ``.params``) verifies the full grad buffers cover 100% of ``model_chunks`` trainable params.
+       - For unsharded optimizers (``Float16OptimizerWithFloat16Params``, standard ``torch.optim.Optimizer``,
+         or mocks exposing only ``model_param_group_index_map`` without ``gbuf_ranges``/``model_param_gbuf_map``):
+         enforces exact 100% full-model coverage and rejects empty groups, foreign tensors, duplicates,
+         and missing trainable parameters.
+    """
+    trainable: dict[int, tuple[str, torch.nn.Parameter]] = {}
+    for chunk in model_chunks:
+        for name, param in chunk.named_parameters():
+            if param.requires_grad:
+                trainable[id(param)] = (name, param)
+
+    pre_group_by_pid: dict[int, Mapping[str, Any]] | None = None
+    pre_groups_list: list[Mapping[str, Any]] | None = None
+    if pre_shard_param_groups is not None:
+        verify_pre_shard_param_groups(model_chunks, pre_shard_param_groups)
+        pre_groups_list = list(pre_shard_param_groups)
+        pre_group_by_pid = {}
+        for g in pre_groups_list:
+            for p in g.get("params", ()):
+                pre_group_by_pid[id(p)] = g
 
     seen: dict[int, str] = {}
     inners = getattr(optimizer, "chained_optimizers", None) or [optimizer]
+    sharded_inners = 0
+    unsharded_inners = 0
+    total_owned = 0
+    buffer_param_ids: set[int] = set()
+    all_sharded_have_buffer_params = True
+
     for opt_idx, inner in enumerate(inners):
         index_map = getattr(inner, "model_param_group_index_map", None)
+        gbuf_ranges = getattr(inner, "gbuf_ranges", None)
+        gbuf_map = getattr(inner, "model_param_gbuf_map", None)
+        is_stub = bool(getattr(inner, "is_stub_optimizer", False))
+
+        if index_map is not None and (gbuf_ranges is not None or gbuf_map is not None):
+            sharded_inners += 1
+            owned_in_inner: dict[int, torch.nn.Parameter] = {}
+
+            if gbuf_ranges is not None:
+                bucket_count = 0
+                for gbuf_idx, gbuf_range_map in enumerate(gbuf_ranges):
+                    for _dtype, bucket_list in gbuf_range_map.items():
+                        for b_idx, bucket_map in enumerate(bucket_list):
+                            bucket_count += 1
+                            pmap = bucket_map.get("param_map", {})
+                            for p in pmap:
+                                pid = id(p)
+                                if pid not in trainable:
+                                    raise ValueError(
+                                        f"DistributedOptimizer[{opt_idx}] gbuf_ranges[{gbuf_idx}][{b_idx}] holds "
+                                        "foreign/non-trainable parameter not in model_chunks"
+                                    )
+                                if pid in owned_in_inner:
+                                    raise ValueError(
+                                        f"Parameter {trainable[pid][0]} appears in multiple gbuf_ranges buckets "
+                                        f"in DistributedOptimizer[{opt_idx}]"
+                                    )
+                                owned_in_inner[pid] = p
+                if trainable and bucket_count == 0 and not is_stub:
+                    raise ValueError(
+                        f"DistributedOptimizer[{opt_idx}] has empty gbuf_ranges with no grad buffer buckets"
+                    )
+                if gbuf_map is not None:
+                    gbuf_map_ids = set()
+                    for p in gbuf_map:
+                        pid = id(p)
+                        if pid not in trainable:
+                            raise ValueError(
+                                f"DistributedOptimizer[{opt_idx}] model_param_gbuf_map holds foreign/non-trainable parameter"
+                            )
+                        gbuf_map_ids.add(pid)
+                    if gbuf_map_ids != set(owned_in_inner):
+                        raise ValueError(
+                            f"DistributedOptimizer[{opt_idx}] model_param_gbuf_map ({len(gbuf_map_ids)} params) "
+                            f"disagrees with gbuf_ranges ownership ({len(owned_in_inner)} params)"
+                        )
+            else:
+                for p in gbuf_map:
+                    pid = id(p)
+                    if pid not in trainable:
+                        raise ValueError(
+                            f"DistributedOptimizer[{opt_idx}] model_param_gbuf_map holds foreign/non-trainable parameter"
+                        )
+                    owned_in_inner[pid] = p
+
+            inner_buffers = getattr(inner, "buffers", None)
+            if inner_buffers and all(hasattr(buf, "params") for buf in inner_buffers):
+                for buf in inner_buffers:
+                    for p in buf.params:
+                        pid = id(p)
+                        if pid not in trainable:
+                            raise ValueError(
+                                f"DistributedOptimizer[{opt_idx}] grad buffer holds foreign/non-trainable parameter"
+                            )
+                        buffer_param_ids.add(pid)
+            else:
+                all_sharded_have_buffer_params = False
+
+            inner_seen: dict[int, tuple[int, int]] = {}
+            seen_slots: set[tuple[int, int]] = set()
+            for p, loc in index_map.items():
+                pid = id(p)
+                if pid not in trainable:
+                    raise ValueError(
+                        f"Optimizer holds foreign/non-trainable parameter not in model_chunks (dist_opt[{opt_idx}])"
+                    )
+                if pid not in owned_in_inner:
+                    raise ValueError(
+                        f"Parameter {trainable[pid][0]} in model_param_group_index_map is not owned by "
+                        f"this rank's gbuf_ranges (dist_opt[{opt_idx}])"
+                    )
+                if not (
+                    isinstance(loc, tuple)
+                    and len(loc) == 2
+                    and _is_strict_int(loc[0])
+                    and _is_strict_int(loc[1])
+                    and loc[0] >= 0
+                    and loc[1] >= 0
+                ):
+                    raise ValueError(
+                        f"Invalid model_param_group_index_map entry for {trainable[pid][0]}: {loc!r}"
+                    )
+                if loc in seen_slots:
+                    raise ValueError(
+                        f"Duplicate optimizer slot {loc} in dist_opt[{opt_idx}] for {trainable[pid][0]}"
+                    )
+                seen_slots.add(loc)
+                tag = f"dist_opt[{opt_idx}]:{loc}"
+                if pid in seen:
+                    raise ValueError(
+                        f"Parameter {trainable[pid][0]} appears in multiple optimizer groups ({seen[pid]} and {tag})"
+                    )
+                seen[pid] = tag
+                inner_seen[pid] = loc
+
+            missing_owned = sorted(trainable[pid][0] for pid in set(owned_in_inner) - set(inner_seen))
+            if missing_owned:
+                raise ValueError(
+                    f"{len(missing_owned)} rank-owned trainable parameter(s) missing from optimizer "
+                    f"(dist_opt[{opt_idx}]): {missing_owned[:5]}"
+                )
+
+            opt_group_ranges = getattr(inner, "opt_group_ranges", None)
+            inner_groups = getattr(inner, "param_groups", None)
+            if inner_groups is None:
+                inner_groups = getattr(getattr(inner, "optimizer", None), "param_groups", None)
+
+            group_dicts: list[Mapping[str, Any] | None] | None = None
+            if inner_groups is not None:
+                group_dicts = list(inner_groups)
+            elif opt_group_ranges is not None:
+                group_dicts = [gr.get("orig_group") for gr in opt_group_ranges]
+
+            if opt_group_ranges is not None:
+                if trainable and not opt_group_ranges and not is_stub:
+                    raise ValueError(f"DistributedOptimizer[{opt_idx}] has empty opt_group_ranges")
+                if inner_groups is not None and len(inner_groups) != len(opt_group_ranges):
+                    raise ValueError(
+                        f"DistributedOptimizer[{opt_idx}] param_groups length ({len(inner_groups)}) "
+                        f"!= opt_group_ranges length ({len(opt_group_ranges)})"
+                    )
+                for g_idx, gr in enumerate(opt_group_ranges):
+                    gr_params = list(gr.get("params", ()))
+                    gr_pids: list[int] = []
+                    for p in gr_params:
+                        pid = id(p)
+                        if pid not in owned_in_inner:
+                            raise ValueError(
+                                f"DistributedOptimizer[{opt_idx}] opt_group_ranges[{g_idx}] contains parameter "
+                                "not owned by this rank's gbuf_ranges"
+                            )
+                        if pid in gr_pids:
+                            raise ValueError(
+                                f"Parameter {trainable[pid][0]} duplicated in opt_group_ranges[{g_idx}]"
+                            )
+                        gr_pids.append(pid)
+                        if inner_seen[pid][0] != g_idx:
+                            raise ValueError(
+                                f"Parameter {trainable[pid][0]} group_index mismatch: "
+                                f"model_param_group_index_map={inner_seen[pid][0]} vs opt_group_ranges={g_idx}"
+                            )
+                    mapped_in_g = [pid for pid, (gi, _ord) in inner_seen.items() if gi == g_idx]
+                    if set(mapped_in_g) != set(gr_pids):
+                        raise ValueError(
+                            f"DistributedOptimizer[{opt_idx}] group {g_idx} parameter set mismatch between "
+                            "model_param_group_index_map and opt_group_ranges"
+                        )
+                    orders = {inner_seen[pid][1] for pid in mapped_in_g}
+                    if orders != set(range(len(gr_pids))):
+                        raise ValueError(
+                            f"DistributedOptimizer[{opt_idx}] group {g_idx} non-contiguous param orders: {sorted(orders)}"
+                        )
+                    if inner_groups is not None:
+                        shard_params = list(inner_groups[g_idx].get("params", ()))
+                        if len(shard_params) != len(gr_pids):
+                            raise ValueError(
+                                f"DistributedOptimizer[{opt_idx}] group {g_idx} shard param count "
+                                f"({len(shard_params)}) != owned model param count ({len(gr_pids)})"
+                            )
+            elif inner_groups is not None:
+                if trainable and not inner_groups and not is_stub:
+                    raise ValueError(f"DistributedOptimizer[{opt_idx}] has empty param_groups")
+                for pid, (g_idx, order) in inner_seen.items():
+                    if not (0 <= g_idx < len(inner_groups)):
+                        raise ValueError(
+                            f"Parameter {trainable[pid][0]} has out-of-range group_index {g_idx} "
+                            f"(num_groups={len(inner_groups)})"
+                        )
+                    g_len = len(inner_groups[g_idx].get("params", ()))
+                    if not (0 <= order < g_len):
+                        raise ValueError(
+                            f"Parameter {trainable[pid][0]} has out-of-range order {order} in group {g_idx} "
+                            f"(group_len={g_len})"
+                        )
+
+            if group_dicts is not None:
+                has_loop_markers = any(
+                    isinstance(gd, Mapping) and (gd.get("is_loop_adapter_group") or gd.get("loop_group") is not None)
+                    for gd in group_dicts
+                )
+                exact_idx_by_pid: dict[int, int] | None = None
+                if pre_groups_list is not None and group_dicts and all(isinstance(gd, Mapping) for gd in group_dicts):
+                    # When this sub-optimizer holds all dense (or all expert) groups without cross-PP extra groups,
+                    # enforce exact integer group_index equality against pre-shard param_groups.
+                    inner_ep_flags = {bool(gd.get("is_expert_parallel", False)) for gd in group_dicts if gd is not None}
+                    if len(inner_ep_flags) == 1:
+                        ep_flag = next(iter(inner_ep_flags))
+                        filtered_pre = [
+                            g for g in pre_groups_list if bool(g.get("is_expert_parallel", False)) == ep_flag
+                        ]
+                    else:
+                        filtered_pre = pre_groups_list
+                    if len(filtered_pre) == len(group_dicts):
+                        exact_idx_by_pid = {}
+                        for exp_idx, g in enumerate(filtered_pre):
+                            for p in g.get("params", ()):
+                                exact_idx_by_pid[id(p)] = exp_idx
+
+                for pid, (g_idx, _order) in inner_seen.items():
+                    if not (0 <= g_idx < len(group_dicts)):
+                        raise ValueError(
+                            f"Parameter {trainable[pid][0]} has out-of-range group_index {g_idx} "
+                            f"(num_groups={len(group_dicts)})"
+                        )
+                    name, param = trainable[pid]
+                    gd = group_dicts[g_idx]
+                    if pre_group_by_pid is not None and isinstance(gd, Mapping):
+                        exp_g = pre_group_by_pid[pid]
+                        if _group_signature(gd) != _group_signature(exp_g):
+                            raise ValueError(
+                                f"Parameter {name} assigned to mismatched post-shard group[{g_idx}]: "
+                                f"got {_group_signature(gd)}, expected {_group_signature(exp_g)}"
+                            )
+                        if exact_idx_by_pid is not None and pid in exact_idx_by_pid and exact_idx_by_pid[pid] != g_idx:
+                            raise ValueError(
+                                f"Parameter {name} assigned to wrong group_index {g_idx}, "
+                                f"expected {exact_idx_by_pid[pid]}"
+                            )
+                    if has_loop_markers and isinstance(gd, Mapping):
+                        _check_group_loop_semantics(name, param, gd)
+
+            total_owned += len(owned_in_inner)
+            continue
+
+        unsharded_inners += 1
         if index_map is not None:
             for p, loc in index_map.items():
                 pid = id(p)
                 tag = f"dist_opt[{opt_idx}]:{loc}"
                 if pid in seen:
                     raise ValueError(
-                        f"Parameter {trainable.get(pid, pid)} appears in multiple optimizer groups ({seen[pid]} and {tag})"
+                        f"Parameter {trainable.get(pid, (pid, None))[0]} appears in multiple optimizer groups "
+                        f"({seen[pid]} and {tag})"
                     )
                 seen[pid] = tag
             continue
@@ -2050,7 +2480,7 @@ def verify_optimizer_param_partition(model_chunks: Sequence[Any], optimizer: Any
                         tag = f"{g_kind}[{opt_idx}:{g_idx}]"
                         if pid in seen:
                             raise ValueError(
-                                f"Parameter {trainable.get(pid, pid)} appears in multiple optimizer groups "
+                                f"Parameter {trainable.get(pid, (pid, None))[0]} appears in multiple optimizer groups "
                                 f"({seen[pid]} and {tag})"
                             )
                         seen[pid] = tag
@@ -2061,16 +2491,50 @@ def verify_optimizer_param_partition(model_chunks: Sequence[Any], optimizer: Any
             groups = getattr(getattr(inner, "optimizer", None), "param_groups", None)
         if groups is None:
             raise ValueError(f"Unsupported optimizer type without inspectable parameter groups: {type(inner).__name__}")
+        empty_unsharded: list[int] = []
+        has_loop_markers = any(
+            isinstance(g, Mapping) and (g.get("is_loop_adapter_group") or g.get("loop_group") is not None)
+            for g in groups
+        )
         for g_idx, group in enumerate(groups):
-            for p in group.get("params", ()):
+            g_params = list(group.get("params", ()))
+            if not g_params:
+                empty_unsharded.append(g_idx)
+                continue
+            for p in g_params:
                 pid = id(p)
                 tag = f"group[{opt_idx}:{g_idx}]"
                 if pid in seen:
                     raise ValueError(
-                        f"Parameter {trainable.get(pid, pid)} appears in multiple optimizer param groups "
+                        f"Parameter {trainable.get(pid, (pid, None))[0]} appears in multiple optimizer param groups "
                         f"({seen[pid]} and {tag})"
                     )
                 seen[pid] = tag
+                if has_loop_markers and pid in trainable:
+                    _check_group_loop_semantics(trainable[pid][0], trainable[pid][1], group)
+        if empty_unsharded:
+            missing_preview = sorted(trainable[pid][0] for pid in set(trainable) - set(seen))
+            suffix = (
+                f"; {len(missing_preview)} trainable parameter(s) missing from optimizer: {missing_preview[:5]}"
+                if missing_preview
+                else ""
+            )
+            raise ValueError(f"Empty optimizer param group(s) at indices {empty_unsharded}{suffix}")
+
+    if sharded_inners > 0 and unsharded_inners == 0:
+        if all_sharded_have_buffer_params and trainable:
+            missing_buf = sorted(trainable[pid][0] for pid in set(trainable) - buffer_param_ids)
+            if missing_buf:
+                raise ValueError(
+                    f"{len(missing_buf)} trainable parameter(s) missing from DistributedOptimizer grad buffers: "
+                    f"{missing_buf[:5]}"
+                )
+        return {
+            "trainable": len(trainable),
+            "owned": total_owned,
+            "grouped": len(seen),
+            "sharded": True,
+        }
 
     trainable_ids = set(trainable)
     seen_ids = set(seen)
@@ -2079,10 +2543,15 @@ def verify_optimizer_param_partition(model_chunks: Sequence[Any], optimizer: Any
         raise ValueError(
             f"Optimizer holds {len(foreign)} foreign/non-trainable parameter(s) not in model_chunks"
         )
-    missing = sorted(trainable[pid] for pid in trainable_ids - seen_ids)
+    missing = sorted(trainable[pid][0] for pid in trainable_ids - seen_ids)
     if missing:
         raise ValueError(f"{len(missing)} trainable parameter(s) missing from optimizer: {missing[:5]}")
-    return {"trainable": len(trainable), "grouped": len(seen)}
+    return {
+        "trainable": len(trainable),
+        "owned": len(trainable),
+        "grouped": len(seen),
+        "sharded": False,
+    }
 
 
 def install_loop_warmup_scheduler(

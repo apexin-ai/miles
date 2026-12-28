@@ -352,18 +352,32 @@ def setup_model_and_optimizer(
     else:
         config_overrides = _qwen38_vision_config_overrides(args, config, model)
         config_overrides = _merge_loop_config_overrides(args, config, model, config_overrides)
+        has_loop_overrides = config_overrides is not None and any(
+            getattr(v, "get", lambda _k, _d=None: None)("loop_group") is not None for v in config_overrides.values()
+        )
+        pre_shard_param_groups = None
+        if has_loop_overrides:
+            from miles_plugins.models.qwen3_8_next.loop_decoder import (
+                build_pre_shard_param_groups,
+                verify_pre_shard_param_groups,
+            )
+
+            pre_shard_param_groups = build_pre_shard_param_groups(model, config, config_overrides)
+            verify_pre_shard_param_groups(model, pre_shard_param_groups)
         optimizer = get_megatron_optimizer(
             config=config,
             model_chunks=model,
             use_gloo_process_groups=args.backend.use_gloo_process_groups,
             **({} if config_overrides is None else {"config_overrides": config_overrides}),
         )
-        if config_overrides is not None and any(
-            getattr(v, "get", lambda _k, _d=None: None)("loop_group") is not None for v in config_overrides.values()
-        ):
+        if has_loop_overrides:
             from miles_plugins.models.qwen3_8_next.loop_decoder import verify_optimizer_param_partition
 
-            verify_optimizer_param_partition(model, optimizer)
+            verify_optimizer_param_partition(
+                model,
+                optimizer,
+                pre_shard_param_groups=pre_shard_param_groups,
+            )
         if config.optimizer_cpu_offload and config.optimizer_offload_fraction < 1.0:
             # HDO with a GPU sub-optimizer: keep its group step across resumes (M-023); before vision_lazy wraps step
             from miles.backends.megatron_utils import hdo_group_step

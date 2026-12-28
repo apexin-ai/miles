@@ -188,13 +188,18 @@ def get_available_host_ram_bytes(
 ) -> Optional[int]:
     """Best-effort available Host RAM in bytes (min of effective cgroup headroom and /proc/meminfo MemAvailable).
 
-    Walks upward along ``/proc/self/cgroup`` through both cgroup v2 (``memory.max`` / ``memory.current`` /
-    ``memory.stat``) and cgroup v1 (``memory.limit_in_bytes`` / ``memory.usage_in_bytes`` / ``memory.stat``)
-    hierarchies so privileged Kubernetes Pods (where ``/sys/fs/cgroup`` mounts the host root and the pod's
-    memory limit lives on ``kubepods-burstable-pod<uid>.slice``) observe the real container limit rather than
-    host RAM. ``memory.current`` includes reclaimable CPFS page cache (``inactive_file``), so usable headroom
-    is ``limit - max(0, current - inactive_file)``. Returns None when neither /proc/meminfo nor any finite
-    cgroup limit is readable (e.g. macOS).
+    Walks upward along ``/proc/self/cgroup`` through both cgroup v2 (``memory.max`` / ``memory.high`` /
+    ``memory.current`` / ``memory.stat``) and cgroup v1 (``memory.limit_in_bytes`` / ``memory.usage_in_bytes`` /
+    ``memory.stat``) hierarchies so privileged Kubernetes Pods (where ``/sys/fs/cgroup`` mounts the host root
+    and the pod's memory limit lives on ``kubepods-burstable-pod<uid>.slice``) observe the real container limit
+    rather than host RAM. ``memory.current`` includes reclaimable CPFS page cache (``inactive_file``), so usable
+    headroom is ``limit - max(0, current - inactive_file)``.
+
+    Fail-closed contract (P0-5): if any finite Pod/cgroup memory limit is detected along the cgroup hierarchy
+    (or if a cgroup limit file exists but is unreadable/malformed), and the corresponding usage file
+    (``memory.current`` / ``memory.usage_in_bytes``) is missing, unreadable, or malformed, this function MUST
+    return ``None`` immediately instead of ignoring the Pod limit and falling back to host ``/proc/meminfo``.
+    Returns ``None`` when neither ``/proc/meminfo`` nor any finite cgroup limit is readable (e.g. macOS).
     """
     candidates: List[int] = []
 
@@ -209,51 +214,78 @@ def get_available_host_ram_bytes(
         except Exception:
             pass
 
+    if proc_cgroup.is_file():
+        try:
+            proc_cgroup.read_text(encoding="utf-8")
+        except OSError:
+            return None
     v2_rel, v1_rel = _parse_cgroup_paths(proc_cgroup)
 
     # Cgroup v2: walk from process's cgroup leaf upward to cgroup_v2_root and take tightest limit.
+    # Inspect finite limits FIRST; if a finite Pod limit exists but memory.current is unreadable, fail closed.
     if cgroup_v2_root.is_dir():
         for cg_dir in _walk_cgroup_ancestors(cgroup_v2_root, v2_rel):
+            finite_limits: List[int] = []
+            for lim_name in ("memory.max", "memory.high"):
+                cg_lim = cg_dir / lim_name
+                if not cg_lim.is_file():
+                    continue
+                try:
+                    raw_lim = cg_lim.read_text(encoding="utf-8").strip()
+                except OSError:
+                    return None
+                if raw_lim == "max":
+                    continue
+                if raw_lim.isdigit():
+                    finite_limits.append(int(raw_lim))
+                else:
+                    return None
+            if not finite_limits:
+                continue
             cg_cur = cg_dir / "memory.current"
             if not cg_cur.is_file():
-                continue
+                return None
             try:
                 raw_cur = cg_cur.read_text(encoding="utf-8").strip()
-                if not raw_cur.isdigit():
-                    continue
-                cur_b = int(raw_cur)
-                inactive_file = _read_inactive_file_bytes(cg_dir / "memory.stat", prefer_total=False)
-                used_nonreclaim = max(0, cur_b - inactive_file)
-                for lim_name in ("memory.max", "memory.high"):
-                    cg_lim = cg_dir / lim_name
-                    if not cg_lim.is_file():
-                        continue
-                    raw_lim = cg_lim.read_text(encoding="utf-8").strip()
-                    if raw_lim.isdigit():
-                        candidates.append(max(0, int(raw_lim) - used_nonreclaim))
-            except Exception:
-                pass
+            except OSError:
+                return None
+            if not raw_cur.isdigit():
+                return None
+            cur_b = int(raw_cur)
+            inactive_file = _read_inactive_file_bytes(cg_dir / "memory.stat", prefer_total=False)
+            used_nonreclaim = max(0, cur_b - inactive_file)
+            for lim_b in finite_limits:
+                candidates.append(max(0, lim_b - used_nonreclaim))
 
     # Cgroup v1 fallback/compat: walk memory controller hierarchy upward to cgroup_v1_memory_root.
+    # Inspect memory.limit_in_bytes FIRST; if a finite limit exists but usage_in_bytes is unreadable, fail closed.
     if cgroup_v1_memory_root.is_dir():
         for cg_dir in _walk_cgroup_ancestors(cgroup_v1_memory_root, v1_rel):
             cg_max = cg_dir / "memory.limit_in_bytes"
-            cg_cur = cg_dir / "memory.usage_in_bytes"
-            if not (cg_max.is_file() and cg_cur.is_file()):
+            if not cg_max.is_file():
                 continue
             try:
                 raw_max = cg_max.read_text(encoding="utf-8").strip()
+            except OSError:
+                return None
+            if not raw_max.isdigit():
+                return None
+            limit_b = int(raw_max)
+            if limit_b >= _CGROUP_V1_UNLIMITED_THRESHOLD:
+                continue
+            cg_cur = cg_dir / "memory.usage_in_bytes"
+            if not cg_cur.is_file():
+                return None
+            try:
                 raw_cur = cg_cur.read_text(encoding="utf-8").strip()
-                if raw_max.isdigit() and raw_cur.isdigit():
-                    limit_b = int(raw_max)
-                    if limit_b >= _CGROUP_V1_UNLIMITED_THRESHOLD:
-                        continue
-                    cur_b = int(raw_cur)
-                    inactive_file = _read_inactive_file_bytes(cg_dir / "memory.stat", prefer_total=True)
-                    used_nonreclaim = max(0, cur_b - inactive_file)
-                    candidates.append(max(0, limit_b - used_nonreclaim))
-            except Exception:
-                pass
+            except OSError:
+                return None
+            if not raw_cur.isdigit():
+                return None
+            cur_b = int(raw_cur)
+            inactive_file = _read_inactive_file_bytes(cg_dir / "memory.stat", prefer_total=True)
+            used_nonreclaim = max(0, cur_b - inactive_file)
+            candidates.append(max(0, limit_b - used_nonreclaim))
 
     return min(candidates) if candidates else None
 
