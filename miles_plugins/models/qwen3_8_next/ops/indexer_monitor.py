@@ -41,7 +41,7 @@ class IndexerRecallMonitor:
         self.every = every
         self.out_dir = out_dir
         self.rows = rows
-        self._calls: dict[int, int] = defaultdict(int)
+        self._calls: dict[int | tuple[int, int], int] = defaultdict(int)
 
     @classmethod
     def from_env(cls) -> "IndexerRecallMonitor":
@@ -65,24 +65,48 @@ class IndexerRecallMonitor:
         ratio: int,
         scale: float,
         block_topk: int,
+        *,
+        visit: int | None = None,
     ):
-        """Count one call of ``layer_number``; on every ``every``-th call, measure and append a record.
+        """Count one call of ``layer_number`` (or ``(layer_number, visit)`` under Loop);
+        on every ``every``-th call, measure and append a record.
+
+        When Loop execution is active, recompute passes are skipped deterministically via
+        ``_LOOP_CTX.in_recompute`` without advancing the call counter.
 
         ``blocks`` / ``cu_seqlens`` are what the packed kernel's index is built from
         (``qsa_selected_blocks``): per query its selected whole-block ids, ``-1`` unused.
         """
-        call = self._calls[layer_number]
-        self._calls[layer_number] = call + 1
+        from miles_plugins.models.qwen3_8_next.loop_decoder import _LOOP_CTX
+
+        if _LOOP_CTX.active:
+            if _LOOP_CTX.in_recompute:
+                return None
+            if visit is None:
+                visit = _LOOP_CTX.visit
+
+        call_key: int | tuple[int, int] = (layer_number, int(visit)) if visit is not None else layer_number
+        call = self._calls[call_key]
+        self._calls[call_key] = call + 1
         if call % self.every:
             return None
         lo, hi, blk_base = row_geometry(cu_seqlens, query.shape[0], ratio)
-        rows = sample_rows(lo, hi, ratio, block_topk, self.rows, seed=layer_number * 1_000_003 + call)
+        seed = (
+            layer_number * 1_000_003 + int(visit) * 10_007 + call
+            if visit is not None
+            else layer_number * 1_000_003 + call
+        )
+        rows = sample_rows(lo, hi, ratio, block_topk, self.rows, seed=seed)
         if rows.numel() == 0:
             return None
         stats = measure_rows(
             query, key, blocks, lo, hi, blk_base, ratio, scale, block_topk, rows, tp_group=_tp_group()
         )
-        record = {"layer": layer_number, "call": call, **_ranks(), **summarize_rows(stats)}
+        record: dict = {"layer": layer_number, "call": call}
+        if visit is not None:
+            record["visit"] = int(visit)
+        record.update(_ranks())
+        record.update(summarize_rows(stats))
         path = Path(self.out_dir) / f"rank{record['rank']}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a") as f:
@@ -216,17 +240,17 @@ def summarize_rows(stats: list[dict]) -> dict:
 
 
 def summarize_dir(out_dir: str, baseline_records: int = 3, alarm_drop: float = 0.01) -> list[str]:
-    """Per layer: baseline (first records) vs latest recall; flag drops above ``alarm_drop``."""
-    by_layer: dict[int, list[dict]] = defaultdict(list)
+    """Per layer (or ``(layer, visit)`` under Loop): baseline vs latest recall; flag drops above ``alarm_drop``."""
+    by_key: dict[tuple[int, int | None], list[dict]] = defaultdict(list)
     for path in sorted(Path(out_dir).glob("rank*.jsonl")):
         for line in path.read_text().splitlines():
             if line.strip():
                 rec = json.loads(line)
                 if rec.get("n"):
-                    by_layer[rec["layer"]].append(rec)
+                    by_key[(rec["layer"], rec.get("visit"))].append(rec)
     lines = []
-    for layer in sorted(by_layer):
-        recs = sorted(by_layer[layer], key=lambda r: r["call"])
+    for layer, visit in sorted(by_key, key=lambda kv: (kv[0], -1 if kv[1] is None else kv[1])):
+        recs = sorted(by_key[(layer, visit)], key=lambda r: r["call"])
         calls = sorted({r["call"] for r in recs})
         mean_at = lambda c, k: sum(r[k] for r in recs if r["call"] == c) / sum(1 for r in recs if r["call"] == c)  # noqa: E731
         base_calls = calls[:baseline_records]
@@ -234,8 +258,9 @@ def summarize_dir(out_dir: str, baseline_records: int = 3, alarm_drop: float = 0
         last = mean_at(calls[-1], "recall_mean")
         overlap = mean_at(calls[-1], "overlap_mean")
         flag = "  ALARM" if base - last > alarm_drop else ""
+        label = f"layer {layer}" if visit is None else f"layer {layer} (visit {visit})"
         lines.append(
-            f"layer {layer}: recall base {base:.4f} -> last {last:.4f} (call {calls[-1]}), "
+            f"{label}: recall base {base:.4f} -> last {last:.4f} (call {calls[-1]}), "
             f"overlap last {overlap:.4f}, records {len(recs)}{flag}"
         )
     return lines

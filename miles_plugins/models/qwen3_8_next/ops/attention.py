@@ -27,6 +27,10 @@ from miles_plugins.models.qwen3_8_next.ops.cp import (
     gather_sequence_no_grad,
     local_rows,
 )
+from miles_plugins.models.qwen3_8_next.loop_decoder import (
+    FORBIDDEN_INDEXER_CACHE_ENV,
+    _LOOP_CTX,
+)
 from miles_plugins.models.qwen3_8_next.ops.indexer_monitor import get_monitor
 from miles_plugins.models.qwen3_8_next.ops.qsa_indexer import Qwen38NextQSAIndexer, indexer_rope_table
 
@@ -82,18 +86,32 @@ class Qwen38NextQSACoreAttention(MegatronModule):
                 query = torch.nn.functional.pad(query, (0, 0, 0, 0, lo, total - hi))
                 blocks = torch.nn.functional.pad(blocks, (0, 0, lo, total - hi), value=-1)
             monitor = get_monitor()
-            # the recompute pass would measure the same rows twice
-            if monitor.enabled and not (is_checkpointing() and torch.is_grad_enabled()):
-                monitor.maybe_record(
-                    self.layer_number,
-                    query,
-                    key,
-                    blocks,
-                    cu_seqlens,
-                    ratio,
-                    self.softmax_scale,
-                    self._owner.indexer.block_topk,
-                )
+            # Deterministic skip during loop recompute (never guess via is_checkpointing/is_grad_enabled).
+            if monitor.enabled:
+                if _LOOP_CTX.active:
+                    if not _LOOP_CTX.in_recompute:
+                        monitor.maybe_record(
+                            self.layer_number,
+                            query,
+                            key,
+                            blocks,
+                            cu_seqlens,
+                            ratio,
+                            self.softmax_scale,
+                            self._owner.indexer.block_topk,
+                            visit=_LOOP_CTX.visit,
+                        )
+                elif not (is_checkpointing() and torch.is_grad_enabled()):
+                    monitor.maybe_record(
+                        self.layer_number,
+                        query,
+                        key,
+                        blocks,
+                        cu_seqlens,
+                        ratio,
+                        self.softmax_scale,
+                        self._owner.indexer.block_topk,
+                    )
             index = build_qsa_block_index(
                 blocks,
                 cu_seqlens,
@@ -170,6 +188,11 @@ class Qwen38NextAttention(SelfAttention):
         return idx - boundaries[seg]
 
     def forward(self, hidden_states: Tensor, *args, **kwargs):
+        if _LOOP_CTX.active and FORBIDDEN_INDEXER_CACHE_ENV in os.environ:
+            raise RuntimeError(
+                f"{FORBIDDEN_INDEXER_CACHE_ENV} must not be set in os.environ while Loop is active "
+                f"(found {os.environ.get(FORBIDDEN_INDEXER_CACHE_ENV)!r})."
+            )
         packed = kwargs.get("packed_seq_params")
         use_recompute_cache = (
             os.environ.get("MILES_QSA_INDEXER_RECOMPUTE_CACHE", "0") == "1"

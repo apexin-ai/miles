@@ -1180,6 +1180,7 @@ def miles_validate_args(args):
         assert args.save is not None, "'--save' is required when custom_megatron_post_save_hook_path is set."
 
     validate_lora_args(args)
+    _validate_loop_args(args)
     _resolve_data_source_path(args)
 
     assert not (args.kl_coef != 0 and args.kl_loss_coef != 0), "Only one of kl_coef and kl_loss_coef can be set"
@@ -1956,3 +1957,32 @@ def _resolve_data_source_path(args: argparse.Namespace) -> None:
     if args.partial_rollout and args.data_source_path == "miles.rollout.data_source.RolloutDataSource":
         args.data_source_path = "miles.rollout.data_source.LegacyRolloutDataSourceWithBuffer"
         logger.info("Partial rollout uses the legacy buffered data source by default")
+
+
+def _validate_loop_args(args: argparse.Namespace) -> None:
+    """Fail-closed validation of Qwen3.8 Loop Transformer CLI arguments and env invariants."""
+    from miles_plugins.models.qwen3_8_next.loop_decoder import (
+        assert_loop_env_invariants,
+        check_loop_optimizer_args,
+        loop_config_from_args,
+    )
+
+    loop_cfg = loop_config_from_args(args)
+    if loop_cfg is None:
+        return
+    assert_loop_env_invariants()
+    check_loop_optimizer_args(
+        getattr(args, "loop_2d_lr_mult", 30.0),
+        getattr(args, "loop_1d_lr_mult", 100.0),
+        getattr(args, "loop_warmup_steps", 8),
+    )
+    if getattr(args, "pipeline_model_parallel_size", 1) not in (None, 1):
+        raise ValueError("Loop Transformer requires --pipeline-model-parallel-size 1")
+    if getattr(args, "num_layers_per_virtual_pipeline_stage", None) is not None:
+        raise ValueError("Loop Transformer does not support virtual pipeline parallelism")
+    if getattr(args, "context_parallel_size", 1) not in (None, 1):
+        raise ValueError("Loop Transformer requires --context-parallel-size 1")
+    if getattr(args, "overlap_grad_reduce", False):
+        raise ValueError("Loop Transformer locks NO-F8: --overlap-grad-reduce must be disabled")
+    if getattr(args, "use_rollout_routing_replay", False):
+        raise ValueError("Loop Transformer requires routing replay to be disabled")

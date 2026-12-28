@@ -229,6 +229,56 @@ class Qwen38VisionMegatronPluginsConfig(BaseConfig):
     ] = False
 
 
+class Qwen38LoopMegatronPluginsConfig(BaseConfig):
+    """Qwen3.8-125B 8+32+8 Loop Transformer opt-in training controls."""
+
+    loop_prelude_layers: A[
+        int,
+        Arg(help="Number of Prelude physical layers (0 disables Loop Transformer)."),
+    ] = 0
+    loop_core_layers: A[
+        int,
+        Arg(help="Number of recurrent Core physical layers executed T times."),
+    ] = 0
+    loop_coda_layers: A[
+        int,
+        Arg(help="Number of Coda physical layers executed once at the final exit."),
+    ] = 0
+    loop_num_iters: A[
+        int,
+        Arg(help="Active loop iterations T (1 = diagnostic bypass, 2 or 3 = looped)."),
+    ] = 1
+    loop_max_iters: A[
+        int,
+        Arg(help="Maximum trained loop iterations allocating per-visit adapter slots (1..max_iters-1)."),
+    ] = 1
+    loop_adapter_rank: A[
+        int,
+        Arg(help="Bottleneck rank of the shared low-rank LoopAdapter gate MLP (canonical 320)."),
+    ] = 320
+    loop_2d_lr_mult: A[
+        float,
+        Arg(help="LR multiplier for 2D LoopAdapter projection matrices (wd=0.0)."),
+    ] = 30.0
+    loop_1d_lr_mult: A[
+        float,
+        Arg(help="LR multiplier for 1D LoopAdapter norm/bias/embed/gamma vectors (wd=0.0)."),
+    ] = 100.0
+    loop_warmup_steps: A[
+        int,
+        Arg(help="Independent linear warmup ramp steps min(k/W, 1) for LoopAdapter param groups only."),
+    ] = 8
+    loop_allow_warmstart_init: A[
+        bool,
+        Arg(
+            help=(
+                "Allow deterministic initialization of the exact expected LoopAdapter keys ONLY when "
+                "loading a Base HF checkpoint whose config.json has no loop_config."
+            )
+        ),
+    ] = False
+
+
 class DsaMegatronPluginsConfig(BaseConfig):
     dsa_impl: A[str, Arg(choices=["miles", "megatron"])] = "miles"
     miles_dsa_topk_backend: A[

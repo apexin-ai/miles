@@ -5,7 +5,9 @@ and a QSA indexer on the full-attention layers. The checkpoint has no block or f
 layernorms (each ``hc_norm`` is the pre-block norm), so the inherited entries are popped.
 """
 
+import json
 from functools import lru_cache
+from pathlib import Path
 
 import torch
 from mbridge.core import register_model
@@ -13,6 +15,14 @@ from mbridge.core import register_model
 from miles.backends.megatron_utils.megatron_to_hf.linear_attn_layout import LINEAR_ATTN_LAYOUT_KEY
 from miles.backends.megatron_utils.megatron_to_hf.qwen3_8_next import qwen38_mtp_hf_name, qwen38_mtp_weight
 from miles_plugins.mbridge.qwen3_5 import Qwen3_5Bridge
+from miles_plugins.models.qwen3_8_next.loop_decoder import (
+    LOOP_HF_PREFIX,
+    LoopAdapter,
+    LoopConfig,
+    compute_loop_config_digest,
+    expected_loop_key_specs,
+    map_loop_adapter_mcore_to_hf,
+)
 
 
 @register_model(["qwen3.8_next", "qwen3_8_next", "qwen4_exp", "qwen4_moe"])
@@ -189,6 +199,8 @@ class Qwen38NextBridge(Qwen3_5Bridge):
         raise NotImplementedError(f"Unsupported parameter name: {mcore_weights_name}")
 
     def _weight_name_mapping_mcore_to_hf(self, mcore_weights_name: str) -> list[str]:
+        if "loop_adapter" in mcore_weights_name.split("."):
+            return [map_loop_adapter_mcore_to_hf(mcore_weights_name)]
         if mcore_weights_name.startswith("mtp."):
             target = qwen38_mtp_weight(mcore_weights_name)
             if target.startswith("mtp."):
@@ -217,6 +229,10 @@ class Qwen38NextBridge(Qwen3_5Bridge):
         return io
 
     def _weight_split_across_tp(self, mcore_weights_name, mcore_weights, param, tp_split_size):
+        if mcore_weights_name.startswith(("decoder.loop_adapter.", "loop_adapter.", "module.decoder.loop_adapter.", "module.module.decoder.loop_adapter.")):
+            if mcore_weights.shape != param.shape:
+                raise ValueError(f"Native replicated loop_adapter shape mismatch: {mcore_weights_name}")
+            return [mcore_weights] * tp_split_size
         if mcore_weights_name.startswith("vision_model."):
             # The native HF tower is replicated, including its non-gated linear_fc1.
             # mbridge's decoder-name heuristics otherwise split that matrix as a GLU.
@@ -269,15 +285,123 @@ class Qwen38NextBridge(Qwen3_5Bridge):
         self._select_gdn_layout(models)
         return super().export_weights(models, *args, **kwargs)
 
-    def load_weights(self, model, *args, **kwargs):
+    @staticmethod
+    def _read_source_loop_config(weights_path: str | Path | None) -> dict | None:
+        if not weights_path:
+            return None
+        cfg_path = Path(weights_path) / "config.json"
+        if not cfg_path.is_file():
+            return None
+        raw = json.loads(cfg_path.read_text())
+        text_cfg = raw.get("text_config")
+        if isinstance(text_cfg, dict) and "loop_config" in text_cfg:
+            return text_cfg["loop_config"]
+        return raw.get("loop_config")
+
+    @staticmethod
+    def _read_source_hf_keys(weights_path: str | Path | None) -> set[str] | None:
+        if not weights_path:
+            return None
+        base = Path(weights_path)
+        idx = base / "model.safetensors.index.json"
+        if idx.is_file():
+            return set(json.loads(idx.read_text())["weight_map"].keys())
+        single = base / "model.safetensors"
+        if single.is_file():
+            from miles.backends.training_utils.weight_update.hf_passthrough import read_header
+
+            return set(read_header(single)[1].keys())
+        return None
+
+    @staticmethod
+    def _find_loop_adapters(chunks) -> list[tuple[torch.nn.Module, str, LoopAdapter]]:
+        found = []
+        seen = set()
+        for chunk in chunks:
+            for parent in chunk.modules():
+                for child_name, child in list(parent.named_children()):
+                    if isinstance(child, LoopAdapter) and id(child) not in seen:
+                        seen.add(id(child))
+                        found.append((parent, child_name, child))
+        return found
+
+    def load_weights(self, model, *args, loop_allow_warmstart_init: bool = False, **kwargs):
         """Memoise ``state_dict()`` for the load, then drop the device cache.
 
-        mbridge calls ``state_dict()`` once per parameter, which is quadratic with
-        per-expert params. Caching is safe because the load only writes into existing
-        tensors in place.
+        For Loop models:
+          - If the source HF ``config.json`` contains ``loop_config``, every expected loop key
+            must exist in the checkpoint (warmstart init is forbidden on Loop checkpoints).
+          - Missing the exact expected loop key set is permitted ONLY when
+            ``loop_allow_warmstart_init=True`` AND the source HF ``config.json`` has NO
+            ``loop_config`` (Base warmstart); those keys are deterministically initialized.
+          - Any partial or missing key in non-warmstart / resume mode fails closed.
         """
         self._select_gdn_layout(model)
         chunks = model if isinstance(model, (list, tuple)) else [model]
+        weights_path = args[0] if args else kwargs.get("weights_path")
+        source_loop_cfg = self._read_source_loop_config(weights_path)
+        source_keys = self._read_source_hf_keys(weights_path)
+        adapters = self._find_loop_adapters(chunks)
+
+        if source_loop_cfg is not None and not adapters:
+            raise ValueError(
+                "Source HF checkpoint declares text_config.loop_config, but the target Megatron model "
+                "has no LoopAdapter installed (refusing silent fallback to non-loop 48-layer load)."
+            )
+
+        detached_adapters: list[tuple[torch.nn.Module, str, LoopAdapter]] = []
+        if adapters:
+            expected_hf_keys: set[str] = set()
+            for _, _, adapter in adapters:
+                specs = expected_loop_key_specs(
+                    adapter.loop_config.max_iters,
+                    LOOP_HF_PREFIX,
+                    wide_dim=adapter.wide_dim,
+                    rank=adapter.rank,
+                    dtype=adapter.loop_config.safetensors_dtype,
+                )
+                local_hf_keys = {map_loop_adapter_mcore_to_hf(f"decoder.loop_adapter.{k}") for k, _ in adapter.named_parameters()}
+                if local_hf_keys != set(specs.keys()):
+                    raise ValueError(
+                        f"LoopAdapter parameter set mismatch: local={sorted(local_hf_keys)} vs expected={sorted(specs.keys())}"
+                    )
+                expected_hf_keys |= set(specs.keys())
+
+            if source_loop_cfg is not None:
+                # Loop checkpoint: validate contract & require every single loop key (never warmstart-init).
+                src_cfg = LoopConfig.from_canonical_dict(source_loop_cfg)
+                src_digest = compute_loop_config_digest(source_loop_cfg)
+                for _, _, adapter in adapters:
+                    if src_cfg.max_iters != adapter.loop_config.max_iters or src_cfg.wide_dim != adapter.wide_dim or src_cfg.rank != adapter.rank:
+                        raise ValueError(
+                            f"Source loop_config ({src_cfg}, digest={src_digest}) does not match "
+                            f"model LoopAdapter config ({adapter.loop_config})"
+                        )
+                if source_keys is not None:
+                    missing = sorted(expected_hf_keys - source_keys)
+                    if missing:
+                        raise KeyError(
+                            f"Loop HF checkpoint is missing {len(missing)} required loop_adapter key(s): {missing}"
+                        )
+            else:
+                # Base HF checkpoint (no loop_config in config.json).
+                if not loop_allow_warmstart_init:
+                    raise ValueError(
+                        "Target model has LoopAdapter parameters, source HF config.json has no loop_config, "
+                        "and --loop-allow-warmstart-init is False (fail-closed)."
+                    )
+                if source_keys is not None:
+                    unexpected_present = sorted(expected_hf_keys & source_keys)
+                    if unexpected_present:
+                        raise ValueError(
+                            "Source HF config.json has no loop_config but checkpoint already contains "
+                            f"loop_adapter key(s): {unexpected_present} (refusing ambiguous warmstart)."
+                        )
+                # Hide LoopAdapter while loading Base weights so every Base key is still strictly required.
+                for parent, child_name, adapter in adapters:
+                    delattr(parent, child_name)
+                    detached_adapters.append((parent, child_name, adapter))
+
         originals = []
         self._cached_cpu_reader = None
         for chunk in chunks:
@@ -285,7 +409,7 @@ class Qwen38NextBridge(Qwen3_5Bridge):
             originals.append((chunk, chunk.state_dict))
             chunk.state_dict = lambda *a, _c=cached, **k: _c
         try:
-            return super().load_weights(model, *args, **kwargs)
+            result = super().load_weights(model, *args, **kwargs)
         finally:
             if self._cached_cpu_reader is not None:
                 self._cached_cpu_reader.cache_clear()
@@ -295,9 +419,15 @@ class Qwen38NextBridge(Qwen3_5Bridge):
                     del chunk.state_dict
                 except AttributeError:
                     chunk.state_dict = orig
+            for parent, child_name, adapter in detached_adapters:
+                parent.add_module(child_name, adapter)
             self._gpu_weight_cache = {}
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+
+        for _, _, adapter in detached_adapters:
+            adapter.reset_parameters()
+        return result
 
     def _build_config(self):
         text_config = self._get_text_config()

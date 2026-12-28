@@ -42,7 +42,7 @@ from argparse import Namespace
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
@@ -84,9 +84,11 @@ class PassthroughGroup:
 class ExportPassthrough:
     model_type: str
     groups: Mapping[str, PassthroughGroup]
+    expected_extra_specs: Mapping[str, tuple[str, tuple[int, ...]]] = field(default_factory=dict)
 
 
 _REGISTRY: dict[str, Callable[[Namespace], Mapping[str, PassthroughGroup]]] = {}
+_EXTRA_SPECS_REGISTRY: dict[str, Callable[[Namespace], Mapping[str, tuple[str, tuple[int, ...]]]]] = {}
 
 
 def register_hf_export_passthrough(
@@ -96,11 +98,46 @@ def register_hf_export_passthrough(
     _REGISTRY[model_type] = groups
 
 
+def register_hf_export_extra_specs(
+    model_type: str,
+    specs_fn: Callable[[Namespace], Mapping[str, tuple[str, tuple[int, ...]]]],
+) -> None:
+    """Register exact expected extra exported keys (e.g. LoopAdapter) not present in the base checkpoint."""
+    _EXTRA_SPECS_REGISTRY[model_type] = specs_fn
+
+
 def hf_export_passthrough(model_type: str | None, args: Namespace) -> ExportPassthrough | None:
     """The passthrough of the model a run trains, fixed when the run starts; None: plain raw export."""
     if model_type not in _REGISTRY:
         return None
-    return ExportPassthrough(model_type, dict(_REGISTRY[model_type](args)))
+    extra_fn = _EXTRA_SPECS_REGISTRY.get(model_type)
+    extra_specs = _normalize_extra_specs(extra_fn(args)) if extra_fn is not None else {}
+    return ExportPassthrough(model_type, dict(_REGISTRY[model_type](args)), expected_extra_specs=extra_specs)
+
+
+def _normalize_extra_specs(
+    expected_extra_specs: Mapping[str, tuple[str, tuple[int, ...]]] | None,
+) -> dict[str, tuple[str, tuple[int, ...]]]:
+    """Validate an exact ``{key: (safetensors_dtype, shape)}`` extra-key spec table (no regexes)."""
+    if expected_extra_specs is None:
+        return {}
+    if not isinstance(expected_extra_specs, Mapping):
+        raise ExportIncomplete(f"expected_extra_specs must be a mapping, got {type(expected_extra_specs).__name__}")
+    normalized: dict[str, tuple[str, tuple[int, ...]]] = {}
+    for key, spec in expected_extra_specs.items():
+        if not isinstance(key, str) or not key:
+            raise ExportIncomplete(f"expected_extra_specs key must be a non-empty string, got {key!r}")
+        if not isinstance(spec, (tuple, list)) or len(spec) != 2:
+            raise ExportIncomplete(f"expected_extra_specs[{key!r}] must be (dtype, shape), got {spec!r}")
+        dtype, shape = spec
+        if dtype not in _DTYPE_BYTES:
+            raise ExportIncomplete(f"expected_extra_specs[{key!r}] has unknown safetensors dtype {dtype!r}")
+        if not isinstance(shape, (tuple, list)) or not all(
+            isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in shape
+        ):
+            raise ExportIncomplete(f"expected_extra_specs[{key!r}] has invalid shape {shape!r}")
+        normalized[key] = (dtype, tuple(shape))
+    return normalized
 
 
 def read_header(path: Path) -> tuple[int, dict]:
@@ -152,12 +189,30 @@ def tensor_hashes(directory: Path, files: Mapping[str, str], keys) -> dict[str, 
         return dict(pool.map(one, sorted(keys)))
 
 
-def plan(base_map: Mapping[str, str], export_map: Mapping[str, str], groups: Mapping[str, PassthroughGroup]):
+def plan(
+    base_map: Mapping[str, str],
+    export_map: Mapping[str, str],
+    groups: Mapping[str, PassthroughGroup],
+    *,
+    expected_extra_specs: Mapping[str, tuple[str, tuple[int, ...]]] | None = None,
+):
     """(names of the groups passed through, their keys), or ExportIncomplete naming what is wrong."""
+    extra_specs = _normalize_extra_specs(expected_extra_specs)
+    expected_extra = set(extra_specs)
     problems = []
-    extra = sorted(set(export_map) - set(base_map))
-    if extra:
-        problems.append(f"{len(extra)} exported keys are not in the base checkpoint: {extra[:5]}")
+
+    overlap = sorted(expected_extra & set(base_map))
+    if overlap:
+        problems.append(f"{len(overlap)} expected extra keys already exist in the base checkpoint: {overlap[:5]}")
+
+    unexpected_extra = sorted(set(export_map) - set(base_map) - expected_extra)
+    if unexpected_extra:
+        problems.append(f"{len(unexpected_extra)} exported keys are not in the base checkpoint: {unexpected_extra[:5]}")
+
+    missing_extra = sorted(expected_extra - set(export_map))
+    if missing_extra:
+        problems.append(f"{len(missing_extra)} expected extra keys were not exported: {missing_extra[:5]}")
+
     passed, selected = [], set()
     for name, group in groups.items():
         pattern = re.compile(group.pattern)
@@ -206,7 +261,15 @@ def check_payloads(directory: Path, files) -> None:
         raise ExportIncomplete(f"{len(problems)} safetensors payload problems in {directory}: {problems[:5]}")
 
 
-def _check_dtype_and_shape(base_dir, base_map, export_dir, export_map) -> set[str]:
+def _check_dtype_and_shape(
+    base_dir,
+    base_map,
+    export_dir,
+    export_map,
+    *,
+    expected_extra_specs: Mapping[str, tuple[str, tuple[int, ...]]] | None = None,
+) -> set[str]:
+    extra_specs = _normalize_extra_specs(expected_extra_specs)
     model_type = checkpoint_model_type(base_dir)
     widened = set()
     base_headers = _headers(base_dir, base_map.values())
@@ -214,6 +277,17 @@ def _check_dtype_and_shape(base_dir, base_map, export_dir, export_map) -> set[st
     wrong = []
     for key, filename in export_map.items():
         got = export_headers[filename][1][key]
+        if key in extra_specs:
+            want_dtype, want_shape = extra_specs[key]
+            if tuple(got["shape"]) == want_shape and got["dtype"] == want_dtype:
+                continue
+            wrong.append(
+                f"{key}: {got['dtype']}{got['shape']} vs expected extra {want_dtype}{list(want_shape)}"
+            )
+            continue
+        if key not in base_map:
+            wrong.append(f"{key}: unexpected exported key not in base or expected_extra_specs")
+            continue
         want = base_headers[base_map[key]][1][key]
         if got["shape"] == want["shape"]:
             if got["dtype"] == want["dtype"]:
@@ -277,8 +351,9 @@ def complete_hf_export(export_dir, base_dir, passthrough: ExportPassthrough) -> 
     _check_base_config(base_dir, passthrough.model_type)
     base_map = weight_map(base_dir)
     export_map = json.loads((export_dir / INDEX).read_text())["weight_map"]
-    passed, selected = plan(base_map, export_map, passthrough.groups)
-    _check_dtype_and_shape(base_dir, base_map, export_dir, export_map)
+    extra_specs = _normalize_extra_specs(passthrough.expected_extra_specs)
+    passed, selected = plan(base_map, export_map, passthrough.groups, expected_extra_specs=extra_specs)
+    _check_dtype_and_shape(base_dir, base_map, export_dir, export_map, expected_extra_specs=extra_specs)
     check_payloads(base_dir, base_map.values())
     check_payloads(export_dir, export_map.values())
 
@@ -331,6 +406,8 @@ def complete_hf_export(export_dir, base_dir, passthrough: ExportPassthrough) -> 
         "passthrough_files": partial_files,
         "passthrough_sha256": {k: exported_hashes[k] for k in sorted(selected)},
     }
+    if extra_specs:
+        receipt["expected_extra_keys"] = sorted(extra_specs)
     (export_dir / RECEIPT).write_text(json.dumps(receipt, indent=1))
     return receipt
 
@@ -391,23 +468,40 @@ def _report_groups(base_dir: Path) -> Mapping[str, PassthroughGroup]:
     return {} if passthrough is None else passthrough.groups
 
 
-def verify_export(export_dir, base_dir, *, expect_unchanged=()) -> dict:
+def verify_export(
+    export_dir,
+    base_dir,
+    *,
+    expect_unchanged=(),
+    expected_extra_specs: Mapping[str, tuple[str, tuple[int, ...]]] | None = None,
+) -> dict:
     """Key-by-key comparison of a completed export with its base; raises ExportIncomplete on a violation.
 
     The keys that must equal the base are the receipt's passthrough keys plus ``expect_unchanged`` (regexes,
-    searched); the export must hold every base key, with a compatible dtype and the base shape, and change at least one.
+    searched); the export must hold every base key (with a compatible dtype and the base shape) plus the exact
+    keys/dtypes/shapes declared in ``expected_extra_specs``, and change at least one base key.
     """
     export_dir, base_dir = Path(export_dir), Path(base_dir)
+    extra_specs = _normalize_extra_specs(expected_extra_specs)
     base_map, export_map = weight_map(base_dir), weight_map(export_dir)
-    if set(base_map) != set(export_map):
+    overlap = sorted(set(base_map) & set(extra_specs))
+    if overlap:
+        raise ExportIncomplete(f"expected_extra_specs overlaps base keys: {overlap[:5]}")
+    expected_all = set(base_map) | set(extra_specs)
+    if set(export_map) != expected_all:
         raise ExportIncomplete(
-            f"keys differ: missing {sorted(set(base_map) - set(export_map))[:5]}, "
-            f"extra {sorted(set(export_map) - set(base_map))[:5]}"
+            f"keys differ: missing {sorted(expected_all - set(export_map))[:5]}, "
+            f"extra {sorted(set(export_map) - expected_all)[:5]}"
         )
-    widened = _check_dtype_and_shape(base_dir, base_map, export_dir, export_map)
+    widened = _check_dtype_and_shape(
+        base_dir, base_map, export_dir, export_map, expected_extra_specs=extra_specs
+    )
     check_payloads(base_dir, base_map.values())
     check_payloads(export_dir, export_map.values())
     passthrough = set(json.loads((export_dir / RECEIPT).read_text())["passthrough_sha256"])
+    extra_in_pt = sorted(set(extra_specs) & passthrough)
+    if extra_in_pt:
+        raise ExportIncomplete(f"expected extra keys must never come from passthrough: {extra_in_pt[:5]}")
     exported_hashes = tensor_hashes(export_dir, export_map, export_map)
     base_hashes = tensor_hashes(base_dir, base_map, base_map)
     byte_changes = {k for k in base_map if exported_hashes[k] != base_hashes[k]}
@@ -422,12 +516,16 @@ def verify_export(export_dir, base_dir, *, expect_unchanged=()) -> dict:
                 changed.discard(key)
     must_match = passthrough | {k for k in base_map for p in expect_unchanged if re.search(p, k)}
     report = {
-        "keys": len(base_map),
+        "keys": len(export_map),
+        "base_keys": len(base_map),
+        "extra_keys": len(extra_specs),
         "passthrough": len(passthrough),
         "changed": len(changed),
         "changed_by_group": {},
         "unchanged_trained_keys": sorted(set(base_map) - changed - must_match),
     }
+    if extra_specs:
+        report["extra_key_names"] = sorted(extra_specs)
     patterns = {name: re.compile(group.pattern) for name, group in _report_groups(base_dir).items()}
     for key in base_map:
         group = next((name for name, pattern in patterns.items() if pattern.fullmatch(key)), "other")

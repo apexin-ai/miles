@@ -9,8 +9,17 @@ import re
 import torch
 
 from miles.backends.megatron_utils.megatron_to_hf.qwen3_5 import convert_qwen3_5_to_hf
-from miles.backends.training_utils.weight_update.hf_passthrough import PassthroughGroup, register_hf_export_passthrough
+from miles.backends.training_utils.weight_update.hf_passthrough import (
+    PassthroughGroup,
+    register_hf_export_extra_specs,
+    register_hf_export_passthrough,
+)
 from miles.utils.args.runtime import TrainerConfig
+from miles_plugins.models.qwen3_8_next.loop_decoder import (
+    LOOP_HF_PREFIX,
+    expected_loop_key_specs,
+    map_loop_adapter_mcore_to_hf,
+)
 
 # mcore suffix (under decoder.layers.N.) -> HF suffix (under the HF layer prefix)
 _HC_SUFFIX_MAPPING = {
@@ -82,6 +91,9 @@ def qwen38_mtp_hf_name(decoder_name: str) -> str:
 
 
 def convert_qwen3_8_next_to_hf(args: TrainerConfig, name: str, param: torch.Tensor) -> list[tuple[str, torch.Tensor]]:
+    if "loop_adapter" in name.split("."):
+        max_iters = int(getattr(args, "loop_max_iters", 0) or 0) or None
+        return [(map_loop_adapter_mcore_to_hf(name, max_trained_loop_steps=max_iters), param)]
     if name.startswith("module.module.mtp."):
         target = qwen38_mtp_weight(name.removeprefix("module.module."))
         if target.startswith("mtp."):
@@ -125,5 +137,26 @@ def _hf_export_passthrough(args: TrainerConfig) -> dict[str, PassthroughGroup]:
     return groups
 
 
+def _hf_export_extra_specs(args: TrainerConfig) -> dict[str, tuple[str, tuple[int, ...]]]:
+    """Exact expected extra HF keys emitted by trained LoopAdapter (never passthrough)."""
+    prelude = int(getattr(args, "loop_prelude_layers", 0) or 0)
+    max_iters = int(getattr(args, "loop_max_iters", 1) or 1)
+    if prelude <= 0 or max_iters < 2:
+        return {}
+    backend = getattr(args, "backend", None)
+    hidden = int(getattr(backend, "hidden_size", 0) or getattr(args, "hidden_size", 2560) or 2560)
+    streams = int(getattr(backend, "num_residual_streams", 0) or getattr(args, "num_residual_streams", 4) or 4)
+    rank = int(getattr(args, "loop_adapter_rank", 320) or 320)
+    return expected_loop_key_specs(
+        max_iters,
+        LOOP_HF_PREFIX,
+        wide_dim=streams * hidden,
+        rank=rank,
+        dtype="BF16",
+    )
+
+
 register_hf_export_passthrough("qwen4_exp", _hf_export_passthrough)
 register_hf_export_passthrough("qwen4_moe", _hf_export_passthrough)
+register_hf_export_extra_specs("qwen4_exp", _hf_export_extra_specs)
+register_hf_export_extra_specs("qwen4_moe", _hf_export_extra_specs)

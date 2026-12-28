@@ -374,4 +374,7 @@ def get_qwen38_vision_model_provider(pre_process=True, post_process=True, vp_sta
     )
     _install_ple_context_hooks(model)
     _install_qwen38_perf_hooks(model)
+    from miles_plugins.models.qwen3_8_next.loop_decoder import install_loop_decoder
+
+    install_loop_decoder(model, args)
     return model

@@ -370,7 +370,13 @@ def _load_hf_weights_with_mbridge(ddp_model, args, load_path: str) -> None:
         bypass,
     ):
         bridge = AutoBridge.from_pretrained(load_path, trust_remote_code=True)
-        bridge.load_weights(ddp_model, load_path, memory_efficient=True)
+        load_kwargs = {"memory_efficient": True}
+        if bool(getattr(args, "loop_allow_warmstart_init", False)):
+            import inspect
+
+            if "loop_allow_warmstart_init" in inspect.signature(bridge.load_weights).parameters:
+                load_kwargs["loop_allow_warmstart_init"] = True
+        bridge.load_weights(ddp_model, load_path, **load_kwargs)
     torch.cuda.synchronize()
 
 

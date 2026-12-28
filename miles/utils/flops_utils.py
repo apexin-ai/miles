@@ -77,10 +77,17 @@ class LayerFlops:
 class ModelFlops:
     layers: tuple[LayerFlops, ...]
     lm_head: float
+    loop_adapter_per_token: float = 0.0
+    num_physical_layers: int | None = None
+    loop_steps: int = 1
+
+    @functools.cached_property
+    def effective_num_layers(self) -> int:
+        return len(self.layers)
 
     @functools.cached_property
     def per_token(self) -> float:
-        return self.lm_head + sum(layer.per_token for layer in self.layers)
+        return self.lm_head + self.loop_adapter_per_token + sum(layer.per_token for layer in self.layers)
 
     @functools.cached_property
     def key_terms(self) -> dict[tuple[int, int | None], float]:
@@ -98,15 +105,55 @@ class ModelFlops:
         """Forward FLOPs of packed sequences of these lengths (causal attention within each)."""
         return _sequence_flops(seq_lens, self.per_token, self.key_terms)
 
-    def train_flops(self, seq_lens: Iterable[int], trains_indexers: bool = False) -> float:
+    def recompute_fwd_flops(
+        self,
+        seq_lens: Iterable[int],
+        recompute_layer_indices: Iterable[int] | None = None,
+        *,
+        include_loop_adapter: bool = True,
+    ) -> float:
+        """Forward FLOPs spent re-running recomputed layer executions during backward."""
+        seq_lens = list(seq_lens)
+        indices = range(len(self.layers)) if recompute_layer_indices is None else list(recompute_layer_indices)
+        selected = [self.layers[i] for i in indices]
+        per_tok = sum(layer.per_token for layer in selected)
+        if include_loop_adapter and recompute_layer_indices is None:
+            per_tok += self.loop_adapter_per_token
+        keys = _merge_key_terms(term for layer in selected for term in layer.key_terms)
+        return _sequence_flops(seq_lens, per_tok, keys)
+
+    def train_flops(
+        self,
+        seq_lens: Iterable[int],
+        trains_indexers: bool = False,
+        *,
+        recompute_layers: int | Iterable[int] | None = None,
+        recompute_passes_per_layer: int = 1,
+    ) -> float:
         """Forward plus backward FLOPs: backward is twice the forward, except for an indexer
-        that has no training loss of its own, which runs forward only."""
+        that has no training loss of its own, which runs forward only.
+
+        When ``recompute_layers`` is provided (an int count of recomputed layer executions from
+        the effective layer stack, or an explicit iterable of effective layer indices), adds
+        ``recompute_passes_per_layer`` extra forward passes for those recomputed executions
+        (plus recomputed LoopAdapter projections when full stack is recomputed).
+        """
         seq_lens = list(seq_lens)
         total = 3 * self.fwd_flops(seq_lens)
-        if trains_indexers:
-            return total
-        indexer_per_token = sum(layer.indexer_per_token for layer in self.layers)
-        return total - 2 * _sequence_flops(seq_lens, indexer_per_token, self.indexer_key_terms)
+        if not trains_indexers:
+            indexer_per_token = sum(layer.indexer_per_token for layer in self.layers)
+            total -= 2 * _sequence_flops(seq_lens, indexer_per_token, self.indexer_key_terms)
+        if recompute_layers is not None and recompute_passes_per_layer > 0:
+            if isinstance(recompute_layers, int):
+                if recompute_layers < 0 or recompute_layers > len(self.layers):
+                    raise ValueError(
+                        f"recompute_layers={recompute_layers} out of range [0, {len(self.layers)}]"
+                    )
+                indices = None if recompute_layers == len(self.layers) else range(recompute_layers)
+            else:
+                indices = list(recompute_layers)
+            total += recompute_passes_per_layer * self.recompute_fwd_flops(seq_lens, indices)
+        return total
 
 
 def _merge_key_terms(terms: Iterable[KeyTerm]) -> dict[tuple[int, int | None], float]:
@@ -159,7 +206,50 @@ def model_flops_from_hf_config(config: Any) -> ModelFlops:
         _attention(config, i) + _mlp(config, i) + _hyper_connections(config) + _ngram_embedding(config, i)
         for i in range(num_layers)
     )
+    loop_cfg = _first(config, "loop_config")
+    if loop_cfg is not None:
+        return _apply_loop_config_flops(layers, lm_head, loop_cfg)
     return ModelFlops(layers, lm_head)
+
+
+def _apply_loop_config_flops(
+    physical_layers: tuple[LayerFlops, ...], lm_head: float, loop_cfg: Any
+) -> ModelFlops:
+    """Expand physical layers to single-exit Prelude + T*Core + Coda plus LoopAdapter gate FLOPs."""
+    num_phys = len(physical_layers)
+    p0, p1 = _field(loop_cfg, "prelude_layers")
+    c0, c1 = _field(loop_cfg, "core_layers")
+    d0, d1 = _field(loop_cfg, "coda_layers")
+    if (p0, p1, c0, c1, d0, d1) != (0, p1, p1, c1, c1, num_phys) or not (0 < p1 < c1 < num_phys):
+        raise ValueError(
+            f"loop_config spans {[p0, p1]}/{[c0, c1]}/{[d0, d1]} do not partition {num_phys} physical layers"
+        )
+    readout = _field(loop_cfg, "readout", "final_coda")
+    if readout != "final_coda":
+        raise ValueError(f"Unsupported loop_config readout for FLOPs accounting: {readout!r}")
+    steps = int(_field(loop_cfg, "default_loop_steps"))
+    if steps < 1:
+        raise ValueError(f"loop_config default_loop_steps must be >= 1, got {steps}")
+
+    effective_layers = (
+        physical_layers[p0:p1]
+        + physical_layers[c0:c1] * steps
+        + physical_layers[d0:d1]
+    )
+    extra_visits = max(0, steps - 1)
+    streams = int(_field(loop_cfg, "streams"))
+    stream_width = int(_field(loop_cfg, "stream_width"))
+    rank = int(_field(loop_cfg, "rank"))
+    wide = streams * stream_width
+    # Per extra visit: proj_down (2 * 2W * r) + proj_up (2 * r * W) = 6 * W * r FLOPs/token.
+    adapter_per_token = float(extra_visits * 6 * wide * rank)
+    return ModelFlops(
+        layers=effective_layers,
+        lm_head=lm_head,
+        loop_adapter_per_token=adapter_per_token,
+        num_physical_layers=num_phys,
+        loop_steps=steps,
+    )
 
 
 class _AttrDict(dict):

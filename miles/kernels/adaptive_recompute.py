@@ -330,6 +330,22 @@ def _extract_local_mb_tokens(data_iterator, num_microbatches: int, model, args):
         return None, 1
 
 
+def _has_active_loop_controller(model) -> bool:
+    model_list = model if isinstance(model, (list, tuple)) else ([model] if model is not None else [])
+    for m in model_list:
+        cur = m
+        seen = set()
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            if getattr(cur, "_loop_decoder_controller", None) is not None:
+                return True
+            dec = getattr(cur, "decoder", None)
+            if dec is not None and getattr(dec, "_loop_decoder_controller", None) is not None:
+                return True
+            cur = getattr(cur, "module", None)
+    return False
+
+
 def prepare_step_schedule(
     data_iterator,
     num_microbatches: int,
@@ -342,6 +358,10 @@ def prepare_step_schedule(
     global _STEP_CTX
     _STEP_CTX = None
     _reset_meminfo_cache()
+    if _has_active_loop_controller(model):
+        # LoopDecoderController owns fixed_segment recompute independently of adaptive_recompute;
+        # never populate _STEP_CTX cursors or issue per-step DP presyncs for looped models.
+        return {"mode": "loop_fixed_segment"}
     if not is_enabled():
         return {"mode": "disabled"}
 
@@ -571,6 +591,22 @@ def maybe_install():
             input_ids=None,
         ):
             global _LOGGED
+            loop_ctrl = getattr(self, "_loop_decoder_controller", None)
+            if loop_ctrl is not None:
+                return loop_ctrl._checkpointed_forward(
+                    hidden_states=hidden_states,
+                    attention_mask=attention_mask,
+                    context=context,
+                    context_mask=context_mask,
+                    rotary_pos_emb=rotary_pos_emb,
+                    attention_bias=attention_bias,
+                    packed_seq_params=packed_seq_params,
+                    use_inner_quantization_context=use_inner_quantization_context,
+                    padding_mask=padding_mask,
+                    extract_layer_indices=extract_layer_indices,
+                    layer_offset=layer_offset,
+                    input_ids=input_ids,
+                )
             cfg = self.config
             if (
                 not (self.training and torch.is_grad_enabled())

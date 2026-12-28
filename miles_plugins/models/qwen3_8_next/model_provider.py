@@ -90,6 +90,9 @@ def get_qwen3_8_next_model_provider(
     _install_ple_context_hooks(model)
     assert_qsa_indexers_frozen(model)
     _install_qwen38_perf_hooks(model)
+    from miles_plugins.models.qwen3_8_next.loop_decoder import install_loop_decoder
+
+    install_loop_decoder(model, args)
     return model
 
 

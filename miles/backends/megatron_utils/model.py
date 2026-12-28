@@ -137,6 +137,21 @@ def get_optimizer_param_scheduler(args: TrainerConfig, optimizer: MegatronOptimi
         lr_wsd_decay_style=args.backend.lr_wsd_decay_style,
     )
 
+    if int(getattr(args, "loop_prelude_layers", 0) or 0) > 0 and int(getattr(args, "loop_max_iters", 1) or 1) >= 2:
+        loop_warmup = int(getattr(args, "loop_warmup_steps", 8) or 0)
+        if loop_warmup > 0:
+            from miles_plugins.models.qwen3_8_next.loop_decoder import install_loop_warmup_scheduler
+
+            install_loop_warmup_scheduler(
+                opt_param_scheduler,
+                loop_warmup_steps=loop_warmup,
+                global_batch_size=int(args.backend.global_batch_size or 1),
+                loop_lr_mults=(
+                    float(getattr(args, "loop_2d_lr_mult", 30.0)),
+                    float(getattr(args, "loop_1d_lr_mult", 100.0)),
+                ),
+            )
+
     return opt_param_scheduler
 
 
@@ -195,6 +210,45 @@ def _log_qwen38_vision_optimizer(model, optimizer) -> None:
             mpu.get_pipeline_model_parallel_rank(),
             vision_optimizer.describe_optimizer(model, optimizer),
         )
+
+
+def _merge_loop_config_overrides(
+    args: TrainerConfig, config: OptimizerConfig, model, base_overrides: dict | None
+) -> dict | None:
+    """Merge LoopAdapter 2D/1D param groups onto standard/vision overrides (even when vision returns None)."""
+    from miles_plugins.models.qwen3_8_next import loop_decoder
+
+    has_loop_params = any(
+        p.requires_grad and loop_decoder.is_loop_adapter_parameter_name(name)
+        for chunk in model
+        for name, p in chunk.named_parameters()
+    )
+    if not has_loop_params:
+        return base_overrides
+
+    lr_mult_2d = float(getattr(args, "loop_2d_lr_mult", 30.0))
+    lr_mult_1d = float(getattr(args, "loop_1d_lr_mult", 100.0))
+    warmup_steps = int(getattr(args, "loop_warmup_steps", 8))
+    loop_decoder.check_loop_optimizer_args(lr_mult_2d, lr_mult_1d, warmup_steps)
+    merged = loop_decoder.loop_config_overrides(
+        config,
+        base_overrides=base_overrides,
+        lr_mult_2d=lr_mult_2d,
+        lr_mult_1d=lr_mult_1d,
+    )
+    counts = loop_decoder.check_loop_param_groups(
+        model, config, merged, lr_mult_2d=lr_mult_2d, lr_mult_1d=lr_mult_1d
+    )
+    if mpu.get_data_parallel_rank() == 0 and mpu.get_tensor_model_parallel_rank() == 0:
+        logger.info(
+            "qwen38 loop param groups (pp rank %d): %s (2d=%.2fx, 1d=%.2fx, wd=0.0, loop_warmup=%d)",
+            mpu.get_pipeline_model_parallel_rank(),
+            counts,
+            lr_mult_2d,
+            lr_mult_1d,
+            warmup_steps,
+        )
+    return merged
 
 
 def setup_model_and_optimizer(
@@ -301,12 +355,19 @@ def setup_model_and_optimizer(
         return model, None, None
     else:
         config_overrides = _qwen38_vision_config_overrides(args, config, model)
+        config_overrides = _merge_loop_config_overrides(args, config, model, config_overrides)
         optimizer = get_megatron_optimizer(
             config=config,
             model_chunks=model,
             use_gloo_process_groups=args.backend.use_gloo_process_groups,
             **({} if config_overrides is None else {"config_overrides": config_overrides}),
         )
+        if config_overrides is not None and any(
+            getattr(v, "get", lambda _k, _d=None: None)("loop_group") is not None for v in config_overrides.values()
+        ):
+            from miles_plugins.models.qwen3_8_next.loop_decoder import verify_optimizer_param_partition
+
+            verify_optimizer_param_partition(model, optimizer)
         if config.optimizer_cpu_offload and config.optimizer_offload_fraction < 1.0:
             # HDO with a GPU sub-optimizer: keep its group step across resumes (M-023); before vision_lazy wraps step
             from miles.backends.megatron_utils import hdo_group_step
