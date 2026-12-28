@@ -2209,4 +2209,164 @@ def test_r3_p0_5_finite_pod_cgroup_unreadable_current_forces_sync_over_4tib_host
     )
 
 
+# ---------------------------------------------------------------------------
+# SMOKEFIX: Reentrant checkpoint immunity to 512E MoE routing shape jitter (190853 vs 190846)
+# ---------------------------------------------------------------------------
+
+
+class _JitterMoELayer(nn.Module):
+    """Simulates a 512E MoE layer whose internal routed token count jitters between forward ([100, D]) and recompute ([97, D])."""
+
+    def __init__(self, wide_dim: int, expert_dim: int = 16):
+        super().__init__()
+        self.proj_in = nn.Linear(wide_dim, expert_dim, bias=False)
+        self.expert_fc1 = nn.Linear(expert_dim, expert_dim, bias=False)
+        self.expert_fc2 = nn.Linear(expert_dim, wide_dim, bias=False)
+        self.call_count = 0
+        self.seen_in_recompute: list[tuple[bool, int, int]] = []
+
+    def forward(self, hidden_states, context=None, **kwargs):
+        self.call_count += 1
+        # Forward sees 100 routed tokens; recompute sees 97 routed tokens (mirrors 190853 vs 190846 on 32xB300!).
+        n_routed = 97 if _LOOP_CTX.in_recompute else 100
+        self.seen_in_recompute.append((bool(_LOOP_CTX.in_recompute), int(_LOOP_CTX.visit), n_routed))
+
+        # Project hidden_states -> [S, B, expert_dim], gather dynamic n_routed tokens through expert MLP, scatter back.
+        flat = self.proj_in(hidden_states).reshape(-1, self.expert_fc1.in_features)
+        idx = torch.arange(n_routed, device=flat.device) % flat.shape[0]
+        routed = flat.index_select(0, idx)  # saved tensor shape: [100, 16] in fwd vs [97, 16] in recompute!
+        expert_out = torch.nn.functional.silu(self.expert_fc1(routed))
+        # Aggregate back into [S, B, wide_dim] cleanly with autograd flowing through expert_fc1/expert_fc2/proj_in.
+        agg = expert_out.mean(dim=0, keepdim=True)
+        delta = self.expert_fc2(agg).view(1, 1, -1)
+        return hidden_states + 0.05 * delta, context
+
+
+def test_smokefix_reentrant_checkpoint_immune_to_moe_routing_shape_jitter_and_cuda_dispatch(tmp_path, monkeypatch):
+    """SMOKEFIX: fixed_segment reentrant checkpoint survives MoE routed-token shape jitter ([100, 16] vs [97, 16])."""
+    monkeypatch.delenv(FORBIDDEN_INDEXER_CACHE_ENV, raising=False)
+    monkeypatch.setenv(RECOMPUTE_MODE_ENV, "fixed_segment")
+
+    from miles_plugins.models.qwen3_8_next import loop_decoder as ld
+
+    # 1) Positive reproduction of the exact bug under use_reentrant=False: MUST raise CheckpointError!
+    jitter_probe = _JitterMoELayer(wide_dim=32, expert_dim=16)
+    x_probe = torch.randn(8, 1, 32, requires_grad=True)
+    step_flag = {"recomp": False}
+
+    def _probe_fn(hs):
+        in_rec = step_flag["recomp"]
+        step_flag["recomp"] = True
+        with loop_ctx_scope(active=True, in_recompute=in_rec, visit=1):
+            out, _ = jitter_probe(hs)
+            return out
+
+    y_probe = torch.utils.checkpoint.checkpoint(_probe_fn, x_probe, use_reentrant=False)
+    with pytest.raises(torch.utils.checkpoint.CheckpointError, match="different metadata"):
+        y_probe.pow(2).mean().backward()
+
+    # 2) Same dynamic-shape MoE layer inside Loop fixed_segment (reentrant) MUST pass for T=2 and T=3
+    #    at BOTH Step 0 (exit_gamma == 0, exact analytical dL/dgamma + synchronous Core recompute) and Step 1 (gamma != 0)!
+    for num_iters in (2, 3):
+        torch.manual_seed(404 + num_iters)
+        model = _TinyModel(num_layers=8, wide_dim=32, dtype=torch.float32, recompute_granularity="full")
+        # Replace Core layer 3 with dynamic-routing _JitterMoELayer.
+        jitter_layer = _JitterMoELayer(wide_dim=32, expert_dim=16)
+        model.decoder.layers[3] = jitter_layer
+        ctrl = install_loop_decoder(model, _loop_args(num_iters=num_iters, max_iters=num_iters))
+        assert ctrl is not None
+
+        # Also hook an IndexerRecallMonitor call on layer 3 to prove in_recompute=True prevents double-counting!
+        from miles_plugins.models.qwen3_8_next.ops import indexer_monitor
+
+        monkeypatch.setattr(indexer_monitor, "BUCKETS", ((8, 1 << 62, "all"),))
+        mon = IndexerRecallMonitor(every=1, out_dir=str(tmp_path / f"mon_t{num_iters}"), rows=4)
+        q_t = torch.randn(32, 4, 8)
+        k_t = torch.randn(32, 2, 8)
+        blk_t = torch.full((32, 4), -1, dtype=torch.int32)
+        blk_t[:, 0] = 0
+        cu_t = torch.tensor([0, 32], dtype=torch.int32)
+        orig_jitter_fwd = jitter_layer.forward
+        mon_recorded = []
+
+        def _wrapped_jitter_fwd(hidden_states, context=None, _orig=orig_jitter_fwd, _mon=mon, _rec=mon_recorded, **kw):
+            r = _mon.maybe_record(3, q_t, k_t, blk_t, cu_t, 4, 8**-0.5, 2)
+            if r is not None:
+                _rec.append((r["visit"], r["call"]))
+            return _orig(hidden_states, context=context, **kw)
+
+        jitter_layer.forward = _wrapped_jitter_fwd
+
+        # Step 0: exit_gamma == 0 -> NO CheckpointError, Core STILL recomputes synchronously, dL/dgamma is finite & non-zero!
+        x = torch.randn(8, 1, 32)
+        target = torch.randn(8, 1, 16)
+        ctrl.reset_diagnostics()
+        out0 = model(x)
+        ((out0 - target).pow(2).mean()).backward()
+
+        for v in range(num_iters):
+            assert ctrl.physical_forward_calls[(3, v)] == 1
+            assert ctrl.recompute_forward_calls.get((3, v), 0) >= 1
+        # Monitor MUST have recorded EXACTLY 1 call per visit (0..num_iters-1), zero recompute duplicates!
+        assert sorted(mon_recorded) == [(v, 0) for v in range(num_iters)]
+        # Verify forward saw n_routed=100 while recompute saw n_routed=97 (no CheckpointError!).
+        assert any((not rec) and n == 100 for rec, _v, n in jitter_layer.seen_in_recompute)
+        assert any(rec and n == 97 for rec, _v, n in jitter_layer.seen_in_recompute)
+
+        for v in range(1, num_iters):
+            g_param = model.decoder.loop_adapter.exit_gamma[str(v)]
+            assert g_param.grad is not None and torch.isfinite(g_param.grad).all()
+            assert g_param.grad.abs().max().item() > 0.0
+
+        # Step 1: non-zero exit_gamma -> NO CheckpointError, all adapter & jitter expert grads finite & non-zero!
+        with torch.no_grad():
+            for v in range(1, num_iters):
+                model.decoder.loop_adapter.exit_gamma[str(v)].fill_(0.25)
+        model.zero_grad(set_to_none=True)
+        out1 = model(x)
+        ((out1 - target).pow(2).mean()).backward()
+        for name, p in model.decoder.loop_adapter.named_parameters():
+            assert p.grad is not None and torch.isfinite(p.grad).all(), name
+            assert p.grad.abs().max().item() > 0.0, name
+        for name, p in jitter_layer.named_parameters():
+            assert p.grad is not None and torch.isfinite(p.grad).all(), name
+
+    # 3) Verify startup succeeds even if torch.utils.checkpoint.checkpoint lacks early_stop (no longer needed for reentrant),
+    #    while TP > 1 with missing TP RNG tracker STILL fails closed!
+    real_ckpt = torch.utils.checkpoint.checkpoint
+
+    def _no_early_stop_ckpt(fn, *args, use_reentrant=True, preserve_rng_state=True):
+        return real_ckpt(fn, *args, use_reentrant=use_reentrant, preserve_rng_state=preserve_rng_state)
+
+    monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", _no_early_stop_ckpt)
+    monkeypatch.delattr(torch.utils.checkpoint, "set_checkpoint_early_stop", raising=False)
+    m_ok = _TinyModel(num_layers=8, wide_dim=32, recompute_granularity="full")
+    ctrl_ok = install_loop_decoder(m_ok, _loop_args(num_iters=2, max_iters=2))
+    assert ctrl_ok is not None
+    monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", real_ckpt)
+
+    # 4) Verify CUDA path dispatches to Megatron native tensor_parallel.checkpoint(fn, distribute_saved_activations=False, *args)
+    dispatched = []
+
+    def _fake_tp_ckpt(fn, distribute_saved_activations, *args):
+        dispatched.append((distribute_saved_activations, len(args)))
+        return real_ckpt(fn, *args, use_reentrant=True, preserve_rng_state=True)
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    monkeypatch.setattr(ld, "_get_megatron_tp_checkpoint", lambda: _fake_tp_ckpt)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    fake_t = torch.randn(4, 8).as_subclass(_FakeCudaTensor).requires_grad_(True)
+    plan = ld.build_microbatch_loop_plan(ctrl_ok.loop_config, recompute_mode="fixed_segment", inner_checkpoint=True)
+    seg = plan.segments[2]
+    out_cuda = ld._reentrant_checkpoint_call(lambda t: t * 3.0, fake_t, seg=seg, plan=plan, tp_size=1, is_inner=False)
+    out_cuda.sum().backward()
+    assert dispatched == [(False, 1)]
+    assert fake_t.grad is not None and torch.allclose(fake_t.grad, torch.full((4, 8), 3.0))
+
+
+
 

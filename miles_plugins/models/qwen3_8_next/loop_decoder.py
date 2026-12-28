@@ -1105,8 +1105,7 @@ def validate_loop_runtime_invariants(
             f"Loop split expects {loop_config.num_physical_layers} physical layers, decoder has {actual}"
         )
 
-    # P1-2: Verify early_stop disabling capability and TP>1 RNG tracker availability fail-closed.
-    _assert_checkpoint_early_stop_capable()
+    # P1-2: Verify TP>1 RNG tracker availability fail-closed (reentrant checkpoint never early-stops).
     tp_size = _resolve_tp_size(cfg, args)
     if tp_size > 1:
         _require_tp_rng_tracker(tp_size)
@@ -1209,8 +1208,119 @@ def _scoped_ple_batch(ple_batch):
         ple_mod._state.batch = prev
 
 
+def _get_megatron_tp_checkpoint():
+    try:
+        from megatron.core import tensor_parallel
+
+        return getattr(tensor_parallel, "checkpoint", None)
+    except Exception:
+        return None
+
+
+def _reentrant_checkpoint_call(
+    fn,
+    *args: Tensor,
+    seg: LoopSegmentSpec,
+    plan: MicrobatchLoopPlan,
+    tp_size: int = 1,
+    is_inner: bool = False,
+):
+    """Reentrant checkpoint using Megatron ``tensor_parallel.checkpoint`` (CUDA) or ``torch.utils.checkpoint`` (CPU).
+
+    Why reentrant (``use_reentrant=True`` / ``distribute_saved_activations=False``):
+    - On 512-expert MoE (32xB300), cross-layer BF16 non-determinism can flip a handful of boundary
+      top-10 tokens between forward and backward recompute (e.g. ``[190853, 1280]`` vs ``[190846, 1280]``).
+    - PyTorch ``use_reentrant=False`` validates every saved tensor's metadata via ``saved_tensors_hooks``
+      and aborts with ``CheckpointError``.
+    - Reentrant checkpoint executes forward under ``torch.no_grad()`` (saving zero inner activations and
+      running no ``saved_tensors_hooks`` shape checks), then recomputes synchronously in ``torch.enable_grad()``
+      across all EP ranks (never early-stops, even at Step 0 when ``exit_gamma == 0``), and preserves
+      Megatron TP CUDA RNG states natively on CUDA (and explicitly via bidirectional tracker save/restore on CPU).
+    """
+    tp_required = tp_size > 1
+    megatron_ckpt = _get_megatron_tp_checkpoint()
+    has_cuda_tensor = any(isinstance(a, torch.Tensor) and a.is_cuda for a in args)
+    use_megatron_ckpt = bool(megatron_ckpt is not None and torch.cuda.is_available() and has_cuda_tensor)
+
+    if tp_required:
+        _get_tp_rng_tracker(required=True)
+
+    # Reentrant autograd.Function needs at least one positional tensor input with requires_grad=True
+    # so autograd attaches grad_fn (e.g. raw input x with requires_grad=False entering Prelude in tests).
+    needs_dummy = not any(isinstance(a, torch.Tensor) and a.requires_grad for a in args)
+    if needs_dummy:
+        ref_t = next((a for a in args if isinstance(a, torch.Tensor)), None)
+        dummy_dev = ref_t.device if ref_t is not None else torch.device("cpu")
+        dummy_dtype = ref_t.dtype if (ref_t is not None and ref_t.is_floating_point()) else torch.float32
+        dummy = torch.empty((), device=dummy_dev, dtype=dummy_dtype, requires_grad=True)
+        call_args: tuple[Any, ...] = (*args, dummy)
+    else:
+        call_args = args
+
+    state: dict[str, Any] = {"forward_done": False, "rng_states": None}
+
+    def _wrapped(*in_args):
+        real_args = in_args[:-1] if needs_dummy else in_args
+        is_recomp = bool(state["forward_done"])
+
+        if not is_recomp:
+            tracker = None if use_megatron_ckpt else _get_tp_rng_tracker(required=tp_required)
+            if tracker is not None:
+                state["rng_states"] = _clone_rng_states(tracker.get_states())
+            in_recomp_flag = _LOOP_CTX.in_recompute if is_inner else False
+            try:
+                with loop_ctx_scope(
+                    active=True,
+                    in_recompute=in_recomp_flag,
+                    visit=seg.visit,
+                    segment=seg.name,
+                    plan=plan,
+                ):
+                    return fn(*real_args)
+            finally:
+                state["forward_done"] = True
+        else:
+            tracker = None if use_megatron_ckpt else _get_tp_rng_tracker(required=tp_required)
+            external_states = None
+            if tracker is not None:
+                if state["rng_states"] is None:
+                    if tp_required:
+                        raise RuntimeError("TP RNG state was not captured during forward before recompute")
+                else:
+                    external_states = _clone_rng_states(tracker.get_states())
+                    tracker.set_states(_clone_rng_states(state["rng_states"]))
+            elif tp_required and not use_megatron_ckpt:
+                raise RuntimeError("Megatron TP CUDA RNG tracker unavailable during recompute under TP > 1")
+
+            ple_ctx = _scoped_ple_batch(plan.ple_batch) if seg.kind == "prelude" else contextlib.nullcontext()
+            try:
+                with (
+                    ple_ctx,
+                    loop_ctx_scope(
+                        active=True,
+                        in_recompute=True,
+                        visit=seg.visit,
+                        segment=seg.name,
+                        plan=plan,
+                    ),
+                ):
+                    return fn(*real_args)
+            finally:
+                if tracker is not None and external_states is not None:
+                    tracker.set_states(external_states)
+
+    if use_megatron_ckpt:
+        return megatron_ckpt(_wrapped, False, *call_args)
+    return torch.utils.checkpoint.checkpoint(
+        _wrapped,
+        *call_args,
+        use_reentrant=True,
+        preserve_rng_state=True,
+    )
+
+
 def _checkpoint_call(fn, *args, context_fn):
-    """Non-reentrant checkpoint with RNG preservation and guaranteed early_stop disabled (fail-closed)."""
+    """Legacy non-reentrant helper retained for compatibility; Loop hot path uses ``_reentrant_checkpoint_call``."""
     ckpt_fn = torch.utils.checkpoint.checkpoint
     supports_kw = "early_stop" in inspect.signature(ckpt_fn).parameters
     kwargs: dict[str, Any] = {
@@ -1440,14 +1550,20 @@ class LoopDecoderController:
                     layer_end=layer_idx + 1,
                     apply_adapter=False,
                 )
-                ctx_fn = self._make_segment_context_fn(layer_seg, plan, is_inner=True)
 
                 if context is None:
                     def _run_one(hs: Tensor, _idx: int = layer_idx, _v: int = seg.visit) -> Tensor:
                         out_hs, _ = self._call_physical_layer(_idx, _v, hs, None, layer_kwargs)
                         return out_hs
 
-                    hidden_states = _checkpoint_call(_run_one, hidden_states, context_fn=ctx_fn)
+                    hidden_states = _reentrant_checkpoint_call(
+                        _run_one,
+                        hidden_states,
+                        seg=layer_seg,
+                        plan=plan,
+                        tp_size=self._tp_size,
+                        is_inner=True,
+                    )
                 else:
                     def _run_one_ctx(
                         hs: Tensor, ctx_t: Tensor, _idx: int = layer_idx, _v: int = seg.visit
@@ -1455,8 +1571,14 @@ class LoopDecoderController:
                         out_hs, out_ctx = self._call_physical_layer(_idx, _v, hs, ctx_t, layer_kwargs)
                         return out_hs, out_ctx
 
-                    hidden_states, context = _checkpoint_call(
-                        _run_one_ctx, hidden_states, context, context_fn=ctx_fn
+                    hidden_states, context = _reentrant_checkpoint_call(
+                        _run_one_ctx,
+                        hidden_states,
+                        context,
+                        seg=layer_seg,
+                        plan=plan,
+                        tp_size=self._tp_size,
+                        is_inner=True,
                     )
             else:
                 hidden_states, context = self._call_physical_layer(
@@ -1492,7 +1614,6 @@ class LoopDecoderController:
             # 1. Prelude (layers 0..P-1, visit=0, executed once; A is read-only).
             prelude_seg = plan.segments[0]
             if recompute_active:
-                ctx_fn = self._make_segment_context_fn(prelude_seg, plan, is_inner=False)
                 if context is None:
                     def _prelude_fn(hs: Tensor) -> Tensor:
                         out_hs, _ = self._run_layer_range(
@@ -1500,14 +1621,29 @@ class LoopDecoderController:
                         )
                         return out_hs
 
-                    anchor = _checkpoint_call(_prelude_fn, hidden_states, context_fn=ctx_fn)
+                    anchor = _reentrant_checkpoint_call(
+                        _prelude_fn,
+                        hidden_states,
+                        seg=prelude_seg,
+                        plan=plan,
+                        tp_size=self._tp_size,
+                        is_inner=False,
+                    )
                 else:
                     def _prelude_fn_ctx(hs: Tensor, ctx_t: Tensor) -> tuple[Tensor, Tensor]:
                         return self._run_layer_range(
                             prelude_seg, plan, hs, ctx_t, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
                         )
 
-                    anchor, context = _checkpoint_call(_prelude_fn_ctx, hidden_states, context, context_fn=ctx_fn)
+                    anchor, context = _reentrant_checkpoint_call(
+                        _prelude_fn_ctx,
+                        hidden_states,
+                        context,
+                        seg=prelude_seg,
+                        plan=plan,
+                        tp_size=self._tp_size,
+                        is_inner=False,
+                    )
             else:
                 with loop_ctx_scope(visit=0, segment=prelude_seg.name, in_recompute=False):
                     anchor, context = self._run_layer_range(
@@ -1524,7 +1660,6 @@ class LoopDecoderController:
             # 2. Core visit=0 (first visit completely bypasses LoopAdapter).
             core0_seg = plan.segments[1]
             if recompute_active:
-                ctx_fn = self._make_segment_context_fn(core0_seg, plan, is_inner=False)
                 if context is None:
                     def _core0_fn(hs: Tensor) -> Tensor:
                         out_hs, _ = self._run_layer_range(
@@ -1532,21 +1667,40 @@ class LoopDecoderController:
                         )
                         return out_hs
 
-                    x_cur = _checkpoint_call(_core0_fn, anchor, context_fn=ctx_fn)
+                    x_cur = _reentrant_checkpoint_call(
+                        _core0_fn,
+                        anchor,
+                        seg=core0_seg,
+                        plan=plan,
+                        tp_size=self._tp_size,
+                        is_inner=False,
+                    )
                 else:
                     def _core0_fn_ctx(hs: Tensor, ctx_t: Tensor) -> tuple[Tensor, Tensor]:
                         return self._run_layer_range(
                             core0_seg, plan, hs, ctx_t, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
                         )
 
-                    x_cur, context = _checkpoint_call(_core0_fn_ctx, anchor, context, context_fn=ctx_fn)
+                    x_cur, context = _reentrant_checkpoint_call(
+                        _core0_fn_ctx,
+                        anchor,
+                        context,
+                        seg=core0_seg,
+                        plan=plan,
+                        tp_size=self._tp_size,
+                        is_inner=False,
+                    )
             else:
                 with loop_ctx_scope(visit=0, segment=core0_seg.name, in_recompute=False):
                     x_cur, context = self._run_layer_range(
                         core0_seg, plan, anchor, context, layer_kwargs, inner_checkpoint=False
                     )
 
-            # 3. Core visits v = 1 .. T-1 (outer checkpoint covers entry gate + core + exit bridge).
+            # 3. Core visits v = 1 .. T-1.
+            # Keep LoopAdapter entry gate and exit_gamma bridge OUTSIDE outer Core reentrant checkpoint so:
+            # (a) Z_t.requires_grad is guaranteed True,
+            # (b) Step 0 zero-bridge dL/dgamma is exact analytically without extra saved tensors, and
+            # (c) Core 32 layers recompute via reentrant tensor_parallel.checkpoint immune to MoE routing jitter.
             for seg in plan.segments[2:-1]:
                 assert self.adapter is not None, "LoopAdapter missing for T >= 2"
                 if track_anchor_version and anchor._version != anchor_version:
@@ -1554,51 +1708,56 @@ class LoopDecoderController:
                         "Loop invariant violated: Prelude anchor A was modified in-place during Core execution"
                     )
                 visit = seg.visit
+                with loop_ctx_scope(visit=visit, segment=seg.name, in_recompute=False):
+                    z_in = self.adapter.compute_entry(anchor, x_cur, visit=visit, record_stats=record_diag)
                 if recompute_active:
-                    ctx_fn = self._make_segment_context_fn(seg, plan, is_inner=False)
+                    if not z_in.requires_grad:
+                        raise RuntimeError(
+                            f"Loop invariant violated: Core visit {visit} entry tensor Z_t must have requires_grad=True"
+                        )
                     if context is None:
-                        def _core_v_fn(
-                            a_in: Tensor,
-                            x_prev_in: Tensor,
-                            _seg: LoopSegmentSpec = seg,
-                            _v: int = visit,
-                            _rec: bool = record_diag,
-                        ) -> Tensor:
-                            z_in = self.adapter.compute_entry(a_in, x_prev_in, visit=_v, record_stats=_rec)
-                            y_out, _ = self._run_layer_range(
-                                _seg, plan, z_in, None, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
+                        def _core_v_fn(hs: Tensor, _seg: LoopSegmentSpec = seg) -> Tensor:
+                            out_hs, _ = self._run_layer_range(
+                                _seg, plan, hs, None, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
                             )
-                            return self.adapter.compute_exit(x_prev_in, y_out, visit=_v, record_stats=_rec)
+                            return out_hs
 
-                        x_cur = _checkpoint_call(_core_v_fn, anchor, x_cur, context_fn=ctx_fn)
+                        y_out = _reentrant_checkpoint_call(
+                            _core_v_fn,
+                            z_in,
+                            seg=seg,
+                            plan=plan,
+                            tp_size=self._tp_size,
+                            is_inner=False,
+                        )
                     else:
                         def _core_v_fn_ctx(
-                            a_in: Tensor,
-                            x_prev_in: Tensor,
-                            ctx_t: Tensor,
-                            _seg: LoopSegmentSpec = seg,
-                            _v: int = visit,
-                            _rec: bool = record_diag,
+                            hs: Tensor, ctx_t: Tensor, _seg: LoopSegmentSpec = seg
                         ) -> tuple[Tensor, Tensor]:
-                            z_in = self.adapter.compute_entry(a_in, x_prev_in, visit=_v, record_stats=_rec)
-                            y_out, out_ctx = self._run_layer_range(
-                                _seg, plan, z_in, ctx_t, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
+                            return self._run_layer_range(
+                                _seg, plan, hs, ctx_t, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
                             )
-                            return self.adapter.compute_exit(x_prev_in, y_out, visit=_v, record_stats=_rec), out_ctx
 
-                        x_cur, context = _checkpoint_call(_core_v_fn_ctx, anchor, x_cur, context, context_fn=ctx_fn)
+                        y_out, context = _reentrant_checkpoint_call(
+                            _core_v_fn_ctx,
+                            z_in,
+                            context,
+                            seg=seg,
+                            plan=plan,
+                            tp_size=self._tp_size,
+                            is_inner=False,
+                        )
                 else:
                     with loop_ctx_scope(visit=visit, segment=seg.name, in_recompute=False):
-                        z_in = self.adapter.compute_entry(anchor, x_cur, visit=visit, record_stats=record_diag)
                         y_out, context = self._run_layer_range(
                             seg, plan, z_in, context, layer_kwargs, inner_checkpoint=False
                         )
-                        x_cur = self.adapter.compute_exit(x_cur, y_out, visit=visit, record_stats=record_diag)
+                with loop_ctx_scope(visit=visit, segment=seg.name, in_recompute=False):
+                    x_cur = self.adapter.compute_exit(x_cur, y_out, visit=visit, record_stats=record_diag)
 
             # 4. Coda (layers P+C..L-1, single final exit).
             coda_seg = plan.segments[-1]
             if recompute_active:
-                ctx_fn = self._make_segment_context_fn(coda_seg, plan, is_inner=False)
                 if context is None:
                     def _coda_fn(hs: Tensor) -> Tensor:
                         out_hs, _ = self._run_layer_range(
@@ -1606,14 +1765,29 @@ class LoopDecoderController:
                         )
                         return out_hs
 
-                    hidden_states = _checkpoint_call(_coda_fn, x_cur, context_fn=ctx_fn)
+                    hidden_states = _reentrant_checkpoint_call(
+                        _coda_fn,
+                        x_cur,
+                        seg=coda_seg,
+                        plan=plan,
+                        tp_size=self._tp_size,
+                        is_inner=False,
+                    )
                 else:
                     def _coda_fn_ctx(hs: Tensor, ctx_t: Tensor) -> tuple[Tensor, Tensor]:
                         return self._run_layer_range(
                             coda_seg, plan, hs, ctx_t, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
                         )
 
-                    hidden_states, context = _checkpoint_call(_coda_fn_ctx, x_cur, context, context_fn=ctx_fn)
+                    hidden_states, context = _reentrant_checkpoint_call(
+                        _coda_fn_ctx,
+                        x_cur,
+                        context,
+                        seg=coda_seg,
+                        plan=plan,
+                        tp_size=self._tp_size,
+                        is_inner=False,
+                    )
             else:
                 with loop_ctx_scope(visit=coda_seg.visit, segment=coda_seg.name, in_recompute=False):
                     hidden_states, context = self._run_layer_range(
