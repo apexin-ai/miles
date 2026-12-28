@@ -221,6 +221,11 @@ class Qwen38NextPLEHyperConnection(Qwen38NextHyperConnection):
         overwritten by a later microbatch, so the checkpointed pass enqueues its batch
         and the recompute pass pops it. FIFO matches non-interleaved 1F1B.
         """
+        from .loop_decoder import _LOOP_CTX
+
+        if _LOOP_CTX.active:
+            return current_ple_batch()
+
         if not hasattr(self, "_ple_recompute_fifo"):  # config-access-exempt: the recompute FIFO is created lazily
             self._ple_recompute_fifo = []
 

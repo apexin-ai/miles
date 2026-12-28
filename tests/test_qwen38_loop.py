@@ -2368,5 +2368,134 @@ def test_smokefix_reentrant_checkpoint_immune_to_moe_routing_shape_jitter_and_cu
     assert fake_t.grad is not None and torch.allclose(fake_t.grad, torch.full((4, 8), 3.0))
 
 
+def test_smokefix_r2_nested_reentrant_ple_batch_isolation_and_non_loop_fifo(monkeypatch):
+    """SMOKEFIX-R2: real Megatron CheckpointFunction nested recompute uses _scoped_ple_batch (FIFO stays empty); non-Loop preserves FIFO."""
+    import contextlib
+    from megatron.core.tensor_parallel import random as tp_random
+    from miles_plugins.models.qwen3_8_next.hyper_connection import Qwen38NextPLEHyperConnection
+    from miles_plugins.models.qwen3_8_next.ops import ple as ple_mod
 
+    monkeypatch.delenv(FORBIDDEN_INDEXER_CACHE_ENV, raising=False)
+    monkeypatch.setenv(RECOMPUTE_MODE_ENV, "fixed_segment")
 
+    # Drive REAL Megatron CheckpointFunction (real _set_checkpointing / is_checkpointing) on CPU.
+    monkeypatch.setattr(tp_random, "_get_all_rng_states", lambda: ())
+    monkeypatch.setattr(tp_random, "_set_all_rng_states", lambda *a: None)
+    monkeypatch.setattr(tp_random, "_fork_rng", contextlib.nullcontext)
+    monkeypatch.setattr(
+        torch.utils.checkpoint,
+        "checkpoint",
+        lambda fn, *args, **kw: tp_random.checkpoint(fn, False, *args),
+    )
+
+    ple_hc = Qwen38NextPLEHyperConnection.__new__(Qwen38NextPLEHyperConnection)
+
+    torch.manual_seed(512)
+    model = _TinyModel(num_layers=8, wide_dim=32, dtype=torch.float32, recompute_granularity="full")
+    ctrl = install_loop_decoder(model, _loop_args(num_iters=2, max_iters=2))
+    assert ctrl is not None
+
+    # Instrument Prelude layer 1 to invoke the REAL Qwen38NextPLEHyperConnection._resolve_ple_batch.
+    orig_l1 = model.decoder.layers[1].forward
+    l1_events: list[tuple[bool, bool, bool, int, Any]] = []
+
+    def _ple_l1_forward(hidden_states, context=None, **kwargs):
+        resolved = ple_hc._resolve_ple_batch()
+        assert resolved is not None, "PLE batch must never be None inside Loop Prelude L1"
+        ngram_ids, _cu = resolved
+        assert ngram_ids.shape[0] == hidden_states.shape[0], (
+            f"PLE batch seq mismatch: ngram_ids={tuple(ngram_ids.shape)} vs hidden_states={tuple(hidden_states.shape)}"
+        )
+        l1_events.append(
+            (
+                bool(tp_random.is_checkpointing()),
+                bool(torch.is_grad_enabled()),
+                bool(_LOOP_CTX.in_recompute),
+                int(hidden_states.shape[0]),
+                resolved,
+            )
+        )
+        # Ensure PLE FIFO is NEVER populated while _LOOP_CTX.active!
+        assert getattr(ple_hc, "_ple_recompute_fifo", []) == []
+        return orig_l1(hidden_states, context=context, **kwargs)
+
+    model.decoder.layers[1].forward = _ple_l1_forward
+
+    # (a) Consecutive variable-length microbatches (5, 9, 7): all forwards first, clear side channel, then backwards!
+    var_batches = []
+    var_outs = []
+    for tag, seq_len in ((101, 5), (102, 9), (103, 7)):
+        b_obj = (torch.full((seq_len, 1, 2), tag, dtype=torch.int64), torch.tensor([0, seq_len], dtype=torch.int32))
+        var_batches.append((seq_len, b_obj))
+        ple_mod._state.batch = b_obj
+        out = model(torch.randn(seq_len, 1, 32))
+        var_outs.append(out)
+    # Overwrite side channel with None before ANY backward runs (simulating 1F1B / cleared side channel).
+    ple_mod._state.batch = None
+
+    for (seq_len, b_obj), out in zip(var_batches, var_outs):
+        before_idx = len(l1_events)
+        out.pow(2).mean().backward()
+        bwd_events = l1_events[before_idx:]
+        # Nested double reentrant checkpointing triggers BOTH inner no_grad AND inner grad recompute calls!
+        assert any((is_ckpt and not grad_en and in_rec) for is_ckpt, grad_en, in_rec, _s, _b in bwd_events)
+        assert any((is_ckpt and grad_en and in_rec) for is_ckpt, grad_en, in_rec, _s, _b in bwd_events)
+        for _is_ckpt, _grad_en, in_rec, seen_seq, seen_b in bwd_events:
+            assert in_rec is True
+            assert seen_seq == seq_len
+            assert seen_b is b_obj
+    assert getattr(ple_hc, "_ple_recompute_fifo", []) == []
+
+    # (b) Consecutive SAME-LENGTH microbatches with DISTINCT n-gram IDs (must never silently reuse previous batch!)
+    l1_events.clear()
+    same_len = 8
+    b_first = (torch.full((same_len, 1, 2), 1111, dtype=torch.int64), torch.tensor([0, same_len], dtype=torch.int32))
+    b_second = (torch.full((same_len, 1, 2), 2222, dtype=torch.int64), torch.tensor([0, same_len], dtype=torch.int32))
+
+    ple_mod._state.batch = b_first
+    out_first = model(torch.randn(same_len, 1, 32))
+    ple_mod._state.batch = b_second
+    out_second = model(torch.randn(same_len, 1, 32))
+    # Leave side channel pointing to b_second while running b_first backward!
+    b1_start = len(l1_events)
+    out_first.pow(2).mean().backward()
+    b1_events = l1_events[b1_start:]
+    assert len(b1_events) >= 2
+    assert all(seen_b is b_first and int(seen_b[0][0, 0, 0].item()) == 1111 for *_r, seen_b in b1_events)
+
+    ple_mod._state.batch = None
+    b2_start = len(l1_events)
+    out_second.pow(2).mean().backward()
+    b2_events = l1_events[b2_start:]
+    assert len(b2_events) >= 2
+    assert all(seen_b is b_second and int(seen_b[0][0, 0, 0].item()) == 2222 for *_r, seen_b in b2_events)
+    assert getattr(ple_hc, "_ple_recompute_fifo", []) == []
+
+    # (c) Non-Loop (_LOOP_CTX.active == False): original FIFO enqueue on checkpointed forward and FIFO pop on backward!
+    assert _LOOP_CTX.active is False
+    ple_hc_nonloop = Qwen38NextPLEHyperConnection.__new__(Qwen38NextPLEHyperConnection)
+    nonloop_seen: list[tuple[bool, Any]] = []
+    w = nn.Parameter(torch.ones(4, 4))
+
+    def _nonloop_layer(hs):
+        b = ple_hc_nonloop._resolve_ple_batch()
+        nonloop_seen.append((bool(torch.is_grad_enabled()), b))
+        return hs @ w
+
+    b_nl_0 = (torch.full((5, 1, 2), 10, dtype=torch.int64), torch.tensor([0, 5], dtype=torch.int32))
+    b_nl_1 = (torch.full((9, 1, 2), 20, dtype=torch.int64), torch.tensor([0, 9], dtype=torch.int32))
+
+    ple_mod._state.batch = b_nl_0
+    o0 = tp_random.checkpoint(_nonloop_layer, False, torch.randn(5, 4, requires_grad=True))
+    ple_mod._state.batch = b_nl_1
+    o1 = tp_random.checkpoint(_nonloop_layer, False, torch.randn(9, 4, requires_grad=True))
+    assert ple_hc_nonloop._ple_recompute_fifo == [b_nl_0, b_nl_1]
+
+    # Clear side channel; backward pops strictly in FIFO order [b_nl_0, b_nl_1].
+    ple_mod._state.batch = None
+    o0.sum().backward()
+    assert nonloop_seen[-1] == (True, b_nl_0)
+    assert ple_hc_nonloop._ple_recompute_fifo == [b_nl_1]
+    o1.sum().backward()
+    assert nonloop_seen[-1] == (True, b_nl_1)
+    assert ple_hc_nonloop._ple_recompute_fifo == []
