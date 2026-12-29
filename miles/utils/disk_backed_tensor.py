@@ -67,7 +67,10 @@ def flush_mapping(tensor: torch.Tensor) -> int:
 
 
 def optimizer_state_dir_root(args) -> str:
-    return os.path.join(args.offload_train_disk_dir, "optimizer_state")
+    trainer_id = (
+        getattr(args, "trainer_id", None) or "actor"
+    )  # config-access-exempt: standalone test stubs may omit trainer_id
+    return os.path.join(args.offload_train_disk_dir, "optimizer_state", trainer_id)
 
 
 def purge_rank_dir(dir_root: str) -> str:

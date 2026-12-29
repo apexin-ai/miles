@@ -486,7 +486,30 @@ class TestEnvironmentVariables:
             spec.env_var(_make_context(spec, args, cell_index=1, worker_in_cell_index=i))["TMS_DISK_BACKUP_DIR"]
             for i in range(2)
         ]
-        assert directories == ["/tmp/offload/cell00001_rank00000", "/tmp/offload/cell00001_rank00001"]
+        assert directories == [
+            "/tmp/offload/actor/cell00001_rank00000",
+            "/tmp/offload/actor/cell00001_rank00001",
+        ]
+
+    def test_disk_offload_isolates_actor_and_critic_directories(self, monkeypatch):
+        """Colocated actor and critic sharing offload_train_disk_dir must not overwrite each other's TMS backup."""
+        _install_fake_torch_memory_saver(monkeypatch, MagicMock(return_value=Path("/opt/tms.so")))
+        args = _make_args(
+            offload_train=True,
+            offload_train_target="disk",
+            use_critic=True,
+        )
+
+        by_trainer = {
+            spec.args.trainer_id: spec.env_var(_make_context(spec, args, cell_index=0, worker_in_cell_index=0))[
+                "TMS_DISK_BACKUP_DIR"
+            ]
+            for spec in specs_trainer(args)
+        }
+        assert by_trainer == {
+            "actor": "/tmp/offload/actor/cell00000_rank00000",
+            "critic": "/tmp/offload/critic/cell00000_rank00000",
+        }
 
     def test_a_library_without_the_disk_backend_is_rejected(self, monkeypatch):
         """Launching disk offload against a library that cannot write to disk would
