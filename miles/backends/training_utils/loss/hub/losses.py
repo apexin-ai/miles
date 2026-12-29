@@ -487,6 +487,91 @@ def sft_loss_function(
     """
     response_lengths = batch["response_lengths"]
     total_lengths = batch["total_lengths"]
+    max_seq_lens = batch.get("max_seq_lens", None)
+
+    def _ce_for_logits(target_logits) -> tuple[torch.Tensor, torch.Tensor]:
+        lpe = get_log_probs_and_entropy(
+            target_logits,
+            args=args,
+            unconcat_tokens=batch["unconcat_tokens"],
+            total_lengths=total_lengths,
+            response_lengths=response_lengths,
+            with_entropy=False,
+            max_seq_lens=max_seq_lens,
+        )
+        lp = torch.cat(lpe["log_probs"], dim=0)
+        return -sum_of_sample_mean(lp), lp
+
+    from miles.backends.training_utils.loss.hub.chunked_lm_head import DeferredLMHeadOutput
+
+    if isinstance(logits, DeferredLMHeadOutput) and (
+        logits.aux_readouts or logits.zero_bridge_probe_hidden is not None
+    ):
+        primary_loss, primary_lp = _ce_for_logits(logits)
+        metrics: dict[str, torch.Tensor] = {}
+
+        if logits.aux_readouts:
+            primary_v = logits.primary_visit if logits.primary_visit is not None else len(logits.aux_readouts)
+            total_loss = logits.primary_weight * primary_loss
+            metrics[f"loss_v{primary_v}"] = primary_loss.clone().detach()
+            v0_loss = None
+            for aux_v, aux_w, aux_h in logits.aux_readouts:
+                aux_deferred = DeferredLMHeadOutput(
+                    hidden_states=aux_h,
+                    output_layer=logits.output_layer,
+                    output_weight=logits.output_weight,
+                    sequence_parallel=logits.sequence_parallel,
+                    tp_group=logits.tp_group,
+                    total_tokens=logits.total_tokens,
+                    vocab_local=logits.vocab_local,
+                )
+                aux_loss, _ = _ce_for_logits(aux_deferred)
+                total_loss = total_loss + aux_w * aux_loss
+                metrics[f"loss_v{aux_v}"] = aux_loss.clone().detach()
+                if aux_v == 0:
+                    v0_loss = aux_loss
+            if primary_lp.numel() == 0:
+                total_loss = total_loss + 0 * logits.sum(dtype=torch.float32)
+            metrics["loss"] = total_loss.clone().detach()
+            if v0_loss is not None:
+                metrics["zero_bridge_ce_diff"] = (primary_loss - v0_loss).clone().detach()
+            return total_loss, metrics
+
+        # Single-exit Arm B with optional lightweight no_grad zero-bridge probe on diagnostic steps.
+        # Keep returned `metrics` keys identical across all microbatches so aggregate_train_losses never mismatches;
+        # record probe scalars directly onto the thread-local/controller diagnostic slot for rank-0 step logging.
+        if primary_lp.numel() == 0:
+            primary_loss = primary_loss + 0 * logits.sum(dtype=torch.float32)
+        metrics["loss"] = primary_loss.clone().detach()
+        if logits.zero_bridge_probe_hidden is not None:
+            with torch.no_grad():
+                zb_deferred = DeferredLMHeadOutput(
+                    hidden_states=logits.zero_bridge_probe_hidden,
+                    output_layer=logits.output_layer,
+                    output_weight=logits.output_weight,
+                    sequence_parallel=logits.sequence_parallel,
+                    tp_group=logits.tp_group,
+                    total_tokens=logits.total_tokens,
+                    vocab_local=logits.vocab_local,
+                )
+                zb_loss, zb_lp = _ce_for_logits(zb_deferred)
+                denom = max(1, int(sum(m.sum().item() for m in batch["loss_masks"]))) if args.backend.calculate_per_token_loss else max(1, len(response_lengths))
+                full_ce_val = float(primary_loss.detach().item()) / float(denom)
+                zb_ce_val = float(zb_loss.detach().item()) / float(denom)
+                rescued = (
+                    float((primary_lp.detach() > zb_lp.detach()).float().mean().item())
+                    if primary_lp.numel() > 0 and zb_lp.shape == primary_lp.shape
+                    else 0.0
+                )
+            from miles_plugins.models.qwen3_8_next.loop_decoder import record_loop_zero_bridge_probe
+
+            record_loop_zero_bridge_probe(
+                full_ce=full_ce_val,
+                zb_ce=zb_ce_val,
+                ce_diff=full_ce_val - zb_ce_val,
+                rescued_frac=rescued,
+            )
+        return primary_loss, metrics
 
     log_probs_and_entropy = get_log_probs_and_entropy(
         logits,
@@ -495,7 +580,7 @@ def sft_loss_function(
         total_lengths=total_lengths,
         response_lengths=response_lengths,
         with_entropy=False,
-        max_seq_lens=batch.get("max_seq_lens", None),
+        max_seq_lens=max_seq_lens,
     )
 
     log_probs = log_probs_and_entropy["log_probs"]

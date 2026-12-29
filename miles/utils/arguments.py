@@ -1986,3 +1986,5 @@ def _validate_loop_args(args: argparse.Namespace) -> None:
         raise ValueError("Loop Transformer locks NO-F8: --overlap-grad-reduce must be disabled")
     if getattr(args, "use_rollout_routing_replay", False):
         raise ValueError("Loop Transformer requires routing replay to be disabled")
+    if loop_cfg.deep_supervision_weights is not None and getattr(args, "loss_type", "sft_loss") != "sft_loss":
+        raise ValueError("Loop Deep Supervision (--loop-deep-supervision-weights) currently requires --loss-type sft_loss")

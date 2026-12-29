@@ -366,11 +366,17 @@ class Qwen38NextBridge(Qwen3_5Bridge):
                     wide_dim=adapter.wide_dim,
                     rank=adapter.rank,
                     dtype=adapter.loop_config.safetensors_dtype,
+                    router_delta_rank=adapter.loop_config.router_delta_rank,
+                    core_range=adapter.loop_config.core_range,
+                    num_experts=adapter.loop_config.num_experts,
+                    stream_width=adapter.stream_width,
                 )
                 local_hf_keys = {
                     map_loop_adapter_mcore_to_hf(
                         f"decoder.loop_adapter.{k}",
                         max_trained_loop_steps=adapter.loop_config.max_iters,
+                        core_range=adapter.loop_config.core_range,
+                        allow_router_delta=adapter.loop_config.router_delta_rank > 0,
                     )
                     for k, _ in adapter.named_parameters()
                 }

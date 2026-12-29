@@ -58,6 +58,10 @@ class DeferredLMHeadOutput:
     tp_group: dist.ProcessGroup | None
     total_tokens: int
     vocab_local: int
+    aux_readouts: tuple[tuple[int, float, Tensor], ...] = ()
+    primary_weight: float = 1.0
+    primary_visit: int | None = None
+    zero_bridge_probe_hidden: Tensor | None = None
 
     @property
     def device(self) -> torch.device:
@@ -73,7 +77,10 @@ class DeferredLMHeadOutput:
 
     def sum(self, dtype=None) -> Tensor:
         w = self.output_weight if self.output_weight is not None else self.output_layer.weight
-        return self.hidden_states.sum(dtype=dtype) + w.sum(dtype=dtype)
+        total = self.hidden_states.sum(dtype=dtype) + w.sum(dtype=dtype)
+        for _, _, aux_h in self.aux_readouts:
+            total = total + aux_h.sum(dtype=dtype)
+        return total
 
 
 _LOGGED = False
@@ -100,7 +107,7 @@ def capture_hidden_for_chunked_lm_head(
     weight = output_weight if output_weight is not None else output_layer.weight
     sp = bool(getattr(output_layer, "sequence_parallel", False))
     tp_group = getattr(output_layer, "tp_group", None)
-    if tp_group is None:
+    if tp_group is None and dist.is_initialized():
         from miles.backends.training_utils.parallel import get_parallel_state
         tp_group = get_parallel_state().tp.group
     tp_size = dist.get_world_size(tp_group) if (tp_group is not None and dist.is_initialized()) else 1
@@ -110,6 +117,23 @@ def capture_hidden_for_chunked_lm_head(
     )
     total_tokens = int(hidden_states.size(0)) * (tp_size if sp else 1)
     vocab_local = int(weight.size(0))
+
+    aux_readouts: tuple[tuple[int, float, Tensor], ...] = ()
+    primary_weight = 1.0
+    primary_visit: int | None = None
+    zero_bridge_probe_hidden: Tensor | None = None
+    try:
+        from miles_plugins.models.qwen3_8_next.loop_decoder import consume_pending_loop_readouts
+
+        pending = consume_pending_loop_readouts()
+        if pending is not None:
+            aux_readouts = pending.aux_readouts
+            primary_weight = float(pending.primary_weight)
+            primary_visit = pending.primary_visit
+            zero_bridge_probe_hidden = pending.zero_bridge_probe_hidden
+    except ImportError:
+        pass
+
     return DeferredLMHeadOutput(
         hidden_states=hidden_states,
         output_layer=output_layer,
@@ -118,6 +142,10 @@ def capture_hidden_for_chunked_lm_head(
         tp_group=tp_group,
         total_tokens=total_tokens,
         vocab_local=vocab_local,
+        aux_readouts=aux_readouts,
+        primary_weight=primary_weight,
+        primary_visit=primary_visit,
+        zero_bridge_probe_hidden=zero_bridge_probe_hidden,
     )
 
 

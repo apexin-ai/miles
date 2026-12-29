@@ -762,10 +762,26 @@ def run_forward_backward_pass(
                     forward_kwargs["output_processor"] = capture_hidden_for_chunked_lm_head
                     _main_chunked_active = True
 
-            with chunked_lm_head_runtime_scope(_main_chunked_active):
-                output_tensor = model(
-                    **forward_kwargs, fp32_output=args.loss_type not in ("policy_loss", "sft_loss", "score_centering")
+            if (
+                not forward_only
+                and getattr(args, "loop_deep_supervision_weights", None)
+                and not _main_chunked_active
+            ):
+                raise RuntimeError(
+                    "Loop Deep Supervision (--loop-deep-supervision-weights) requires MILES_CHUNKED_LM_HEAD=1 "
+                    "on the fused sft_loss path (refusing full-vocab logits materialization)."
                 )
+
+            try:
+                with chunked_lm_head_runtime_scope(_main_chunked_active):
+                    output_tensor = model(
+                        **forward_kwargs, fp32_output=args.loss_type not in ("policy_loss", "sft_loss", "score_centering")
+                    )
+            finally:
+                if getattr(args, "loop_prelude_layers", 0):
+                    from miles_plugins.models.qwen3_8_next.loop_decoder import clear_pending_loop_readouts
+
+                    clear_pending_loop_readouts()
 
         for m, old_stage in zip(all_replay_managers, old_stages, strict=True):
             m.stage = old_stage
@@ -1475,6 +1491,12 @@ def train(
 
     # Run training iterations till done.
     for step_id in range(num_steps_per_rollout):
+        if getattr(args, "loop_prelude_layers", 0):
+            from miles_plugins.models.qwen3_8_next.loop_decoder import find_loop_controllers
+
+            _step_1based = rollout_id * num_steps_per_rollout + step_id + 1
+            for _ctrl in find_loop_controllers(model):
+                _ctrl.begin_train_step(step_num=_step_1based, num_microbatches=num_microbatches[step_id])
 
         # Run training step.
         loss_dict, grad_norm, train_step_outcome = train_one_step(
@@ -1537,6 +1559,20 @@ def train(
             if not disable_optimizer:
                 for param_group_id, param_group in enumerate(optimizer.param_groups):
                     extra_metrics[f"lr-pg_{param_group_id}"] = opt_param_scheduler.get_lr(param_group)
+
+            if getattr(args, "loop_prelude_layers", 0):
+                from miles_plugins.models.qwen3_8_next.loop_decoder import (
+                    find_loop_controllers,
+                    should_log_loop_diag,
+                )
+
+                step_1based = accumulated_step_id + 1
+                if should_log_loop_diag(step_1based):
+                    for _ctrl in find_loop_controllers(model):
+                        loop_diag = _ctrl.collect_step_diag_metrics()
+                        if loop_diag:
+                            extra_metrics.update(loop_diag)
+                            logger.info(f"[LOOP-DIAG] step={step_1based} {loop_diag}")
 
             log_dict = log_train_step(
                 args=args,

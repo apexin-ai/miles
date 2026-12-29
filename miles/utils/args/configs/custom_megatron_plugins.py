@@ -277,6 +277,60 @@ class Qwen38LoopMegatronPluginsConfig(BaseConfig):
             )
         ),
     ] = False
+    loop_deep_supervision_weights: A[
+        str | None,
+        Arg(
+            help=(
+                "Comma-separated per-visit Deep Supervision CE weights summing to 1.0 (e.g. '0.25,0.75' for T=2). "
+                "Empty/None (default) disables Deep Supervision and preserves V23 single-exit behavior."
+            )
+        ),
+    ] = None
+    loop_entry_bias_init: A[
+        float,
+        Arg(
+            help=(
+                "Initial fill value for LoopAdapter entry_bias.{v} (default -2.0 = V23 ~0.119 gate; "
+                "V24 OpenGate uses 0.0 = 0.50 initial gate)."
+            )
+        ),
+    ] = -2.0
+    loop_exit_gamma_init: A[
+        float,
+        Arg(
+            help=(
+                "Initial fill value for LoopAdapter exit_gamma.{v} (default 0.0 = V23 exact zero bridge; "
+                "V24 OpenGate supports small non-zero init e.g. 0.02 or 0.05 to break Step-0 saddle)."
+            )
+        ),
+    ] = 0.0
+    loop_shared_grad_scale: A[
+        float,
+        Arg(
+            help=(
+                "Gradient scale applied to shared LoopAdapter parameters (anchor_norm, delta_norm, "
+                "proj_down, proj_up) on each extra visit; default 1.0 (Wave-2 T=3 can set 0.5 = 1/(T-1))."
+            )
+        ),
+    ] = 1.0
+    loop_router_delta_rank: A[
+        int,
+        Arg(
+            help=(
+                "Low-rank bottleneck r for input-conditioned Per-Loop MoE Router Delta on Core layers "
+                "(default 0 = disabled, q38_loop_v1; Arm C sets 16 -> q38_loop_v2, zero-init B & bias)."
+            )
+        ),
+    ] = 0
+    loop_diag_zero_bridge_probe: A[
+        bool,
+        Arg(
+            help=(
+                "On diagnostic steps (2/8/24/50/100 and every 32 steps) when Deep Supervision is OFF, "
+                "run one lightweight no_grad Coda + chunked LM-head zero-bridge probe on the last microbatch."
+            )
+        ),
+    ] = False
 
 
 class DsaMegatronPluginsConfig(BaseConfig):

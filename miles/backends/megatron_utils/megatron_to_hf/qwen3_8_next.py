@@ -93,7 +93,23 @@ def qwen38_mtp_hf_name(decoder_name: str) -> str:
 def convert_qwen3_8_next_to_hf(args: TrainerConfig, name: str, param: torch.Tensor) -> list[tuple[str, torch.Tensor]]:
     if "loop_adapter" in name.split("."):
         max_iters = int(getattr(args, "loop_max_iters", 0) or 0) or None
-        return [(map_loop_adapter_mcore_to_hf(name, max_trained_loop_steps=max_iters), param)]
+        prelude = int(getattr(args, "loop_prelude_layers", 0) or 0)
+        core = int(getattr(args, "loop_core_layers", 0) or 0)
+        core_range = (prelude, prelude + core) if (prelude > 0 and core > 0) else None
+        allow_rd = True
+        if hasattr(args, "loop_router_delta_rank"):
+            allow_rd = int(getattr(args, "loop_router_delta_rank", 0) or 0) > 0
+        return [
+            (
+                map_loop_adapter_mcore_to_hf(
+                    name,
+                    max_trained_loop_steps=max_iters,
+                    core_range=core_range,
+                    allow_router_delta=allow_rd,
+                ),
+                param,
+            )
+        ]
     if name.startswith("module.module.mtp."):
         target = qwen38_mtp_weight(name.removeprefix("module.module."))
         if target.startswith("mtp."):
@@ -147,12 +163,19 @@ def _hf_export_extra_specs(args: TrainerConfig) -> dict[str, tuple[str, tuple[in
             stream_width = int(loop_cfg["stream_width"])
             rank = int(loop_cfg["rank"])
             dtype = str(loop_cfg.get("param_dtype", "bf16"))
+            router_delta_rank = int(loop_cfg.get("router_delta_rank", 0) or 0)
+            core_layers = loop_cfg.get("core_layers", [8, 40])
+            core_range = (int(core_layers[0]), int(core_layers[1]))
+            num_experts = int(loop_cfg.get("router_delta_num_experts", 512) or 512)
         else:
             max_iters = int(getattr(loop_cfg, "max_iters", getattr(loop_cfg, "max_trained_loop_steps", 1)))
             streams = int(getattr(loop_cfg, "streams", 4))
             stream_width = int(getattr(loop_cfg, "stream_width", 2560))
             rank = int(getattr(loop_cfg, "rank", 320))
             dtype = str(getattr(loop_cfg, "param_dtype", "bf16"))
+            router_delta_rank = int(getattr(loop_cfg, "router_delta_rank", 0) or 0)
+            core_range = getattr(loop_cfg, "core_range", (8, 40))
+            num_experts = int(getattr(loop_cfg, "num_experts", 512) or 512)
         if max_iters < 2:
             return {}
         return expected_loop_key_specs(
@@ -161,22 +184,38 @@ def _hf_export_extra_specs(args: TrainerConfig) -> dict[str, tuple[str, tuple[in
             wide_dim=streams * stream_width,
             rank=rank,
             dtype=dtype,
+            router_delta_rank=router_delta_rank,
+            core_range=core_range,
+            num_experts=num_experts,
+            stream_width=stream_width,
         )
 
     prelude = int(getattr(args, "loop_prelude_layers", 0) or 0)
     max_iters = int(getattr(args, "loop_max_iters", 1) or 1)
     if prelude <= 0 or max_iters < 2:
         return {}
+    core = int(getattr(args, "loop_core_layers", 32) or 32)
     backend = getattr(args, "backend", None)
     hidden = int(getattr(backend, "hidden_size", 0) or getattr(args, "hidden_size", 2560) or 2560)
     streams = int(getattr(backend, "num_residual_streams", 0) or getattr(args, "num_residual_streams", 4) or 4)
     rank = int(getattr(args, "loop_adapter_rank", 320) or 320)
+    router_delta_rank = int(getattr(args, "loop_router_delta_rank", 0) or 0)
+    num_experts = int(
+        getattr(backend, "num_moe_experts", 0)
+        or getattr(backend, "num_experts", 0)
+        or getattr(args, "num_experts", 512)
+        or 512
+    )
     return expected_loop_key_specs(
         max_iters,
         LOOP_HF_PREFIX,
         wide_dim=streams * hidden,
         rank=rank,
         dtype="BF16",
+        router_delta_rank=router_delta_rank,
+        core_range=(prelude, prelude + core),
+        num_experts=num_experts,
+        stream_width=hidden,
     )
 
 

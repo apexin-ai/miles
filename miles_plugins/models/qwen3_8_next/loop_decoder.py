@@ -45,13 +45,23 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 LOOP_SCHEMA_VERSION = "q38_loop_v1"
+LOOP_SCHEMA_VERSION_V2 = "q38_loop_v2"
 LOOP_KEY_SCHEMA = "loop_adapter_v1"
+LOOP_KEY_SCHEMA_V2 = "loop_adapter_v2"
+LOOP_ROUTER_MODE_SHARED = "shared"
+LOOP_ROUTER_MODE_DELTA = "per_loop_lowrank_delta_v1"
+LOOP_ROUTER_DELTA_COMPUTE = "fp32_lowrank_add_v1"
 LOOP_DCP_PREFIX = "decoder.loop_adapter."
 LOOP_HF_PREFIX = "model.language_model.loop_adapter."
 LOOP_MODULE_ATTR = "loop_adapter"
 
 LOOP_CANONICAL_DIGEST_T2 = "43ad4cb54de404628b493f54ff250fa3baa1b2a8e672b03c0f1f2a972870eb14"
 LOOP_CANONICAL_DIGEST_T3 = "3dead02002be9de0666262da8fdec6fe04d3b2fa080d1772e57e483096ced878"
+LOOP_CANONICAL_DIGEST_V2_T2_R16 = "d52cc2398ea4ab544ce6803941d130bd8eed3bd89c3f9819d3d853bb04c18567"
+LOOP_CANONICAL_DIGEST_V2_T3_R16 = "81f2387fb05b3e96bd5dfbaf893a323cb5b3d83920fb1ded61e995d7947dfd77"
+
+LOOP_DIAG_MILESTONE_STEPS = frozenset({1, 2, 8, 24, 50, 100})
+LOOP_DIAG_PERIODIC_INTERVAL = 32
 
 FORBIDDEN_INDEXER_CACHE_ENV = "MILES_QSA_INDEXER_RECOMPUTE_CACHE"
 RECOMPUTE_MODE_ENV = "MILES_LOOP_RECOMPUTE_MODE"
@@ -67,6 +77,11 @@ _PER_VISIT_ADAPTER_PREFIXES = (
     "entry_bias",
     "step_embed",
     "exit_gamma",
+)
+_ROUTER_DELTA_LEAVES = (
+    "proj_a",
+    "proj_b",
+    "bias",
 )
 
 _CANONICAL_REQUIRED_KEYS = frozenset(
@@ -102,6 +117,14 @@ _CANONICAL_REQUIRED_KEYS = frozenset(
         "key_schema",
     }
 )
+_CANONICAL_V2_EXTRA_KEYS = frozenset(
+    {
+        "router_delta_rank",
+        "router_delta_num_experts",
+        "router_delta_layers",
+        "router_delta_compute",
+    }
+)
 
 _DTYPE_NAME_TO_TORCH = {
     "bf16": torch.bfloat16,
@@ -126,6 +149,85 @@ _CHECKPOINT_SUPPORTS_EARLY_STOP = "early_stop" in inspect.signature(torch.utils.
 
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def should_log_loop_diag(step_num: int) -> bool:
+    """True on 1-based steps {1, 2, 8, 24, 50, 100} and every 32 steps."""
+    if not _is_strict_int(step_num) or step_num <= 0:
+        return False
+    return (step_num in LOOP_DIAG_MILESTONE_STEPS) or (step_num % LOOP_DIAG_PERIODIC_INTERVAL == 0)
+
+
+def parse_deep_supervision_weights(
+    raw: str | Sequence[float] | None,
+    num_iters: int,
+) -> tuple[float, ...] | None:
+    """Parse and validate per-visit Deep Supervision weights (must sum to 1.0, length == num_iters)."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        parts = [p.strip() for p in stripped.split(",")]
+        vals: list[float] = []
+        for p in parts:
+            if not p:
+                raise ValueError(f"Empty entry in --loop-deep-supervision-weights: {raw!r}")
+            try:
+                v = float(p)
+            except ValueError as exc:
+                raise ValueError(f"Invalid float in --loop-deep-supervision-weights: {raw!r}") from exc
+            vals.append(v)
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        if len(raw) == 0:
+            return None
+        vals = []
+        for item in raw:
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                raise ValueError(f"Deep supervision weight must be float, got {item!r}")
+            vals.append(float(item))
+    else:
+        raise ValueError(f"Unsupported deep_supervision_weights type: {type(raw).__name__}")
+
+    if num_iters < 2:
+        raise ValueError(
+            f"Deep Supervision requires loop_num_iters >= 2, got num_iters={num_iters} with weights={vals}"
+        )
+    if len(vals) != num_iters:
+        raise ValueError(
+            f"Deep Supervision weight count ({len(vals)}) must equal loop_num_iters ({num_iters}): {vals}"
+        )
+    for i, w in enumerate(vals):
+        if not math.isfinite(w) or w <= 0.0:
+            raise ValueError(f"Deep Supervision weight[{i}] must be finite > 0, got {w!r}")
+    total = sum(vals)
+    if abs(total - 1.0) > 1e-6:
+        raise ValueError(f"Deep Supervision weights must sum to 1.0 (got sum={total:.8f} for {vals})")
+    return tuple(vals)
+
+
+@dataclass(frozen=True)
+class PendingLoopReadouts:
+    """Per-microbatch handoff from LoopDecoderController to capture_hidden_for_chunked_lm_head."""
+
+    aux_readouts: tuple[tuple[int, float, Tensor], ...]
+    primary_weight: float
+    primary_visit: int
+    zero_bridge_probe_hidden: Tensor | None = None
+
+
+class _ScaleGrad(torch.autograd.Function):
+    """Identity forward; multiplies backward gradient by a constant scalar (for shared adapter grad scaling)."""
+
+    @staticmethod
+    def forward(ctx, x: Tensor, scale: float) -> Tensor:
+        ctx.scale = float(scale)
+        return x
+
+    @staticmethod
+    def backward(ctx, grad_output: Tensor):
+        return grad_output * ctx.scale, None
 
 
 # ---------------------------------------------------------------------------
@@ -176,6 +278,14 @@ class _LoopContextState(threading.local):
     def plan(self, value: "MicrobatchLoopPlan | None") -> None:
         self._plan = value
 
+    @property
+    def pending_readouts(self) -> "PendingLoopReadouts | None":
+        return getattr(self, "_pending_readouts", None)
+
+    @pending_readouts.setter
+    def pending_readouts(self, value: "PendingLoopReadouts | None") -> None:
+        self._pending_readouts = value
+
     def snapshot(self) -> tuple[bool, bool, int, str | None, "MicrobatchLoopPlan | None"]:
         return (self.active, self.in_recompute, self.visit, self.segment, self.plan)
 
@@ -184,6 +294,42 @@ class _LoopContextState(threading.local):
 
 
 _LOOP_CTX = _LoopContextState()
+
+
+def publish_pending_loop_readouts(pending: PendingLoopReadouts | None) -> None:
+    _LOOP_CTX.pending_readouts = pending
+
+
+def consume_pending_loop_readouts() -> PendingLoopReadouts | None:
+    pending = _LOOP_CTX.pending_readouts
+    _LOOP_CTX.pending_readouts = None
+    return pending
+
+
+def clear_pending_loop_readouts() -> None:
+    _LOOP_CTX.pending_readouts = None
+
+
+def record_loop_zero_bridge_probe(
+    *,
+    full_ce: float,
+    zb_ce: float,
+    ce_diff: float,
+    rescued_frac: float = 0.0,
+) -> None:
+    """Record last-microbatch zero-bridge CE probe scalars onto thread-local state for rank-0 diag logging."""
+    _LOOP_CTX._last_zb_probe = {
+        "loop/zb_probe_ce_full": float(full_ce),
+        "loop/zb_probe_ce_v0": float(zb_ce),
+        "loop/zb_probe_ce_diff": float(ce_diff),
+        "loop/zb_probe_rescued_frac": float(rescued_frac),
+    }
+
+
+def consume_loop_zero_bridge_probe() -> dict[str, float]:
+    val = getattr(_LOOP_CTX, "_last_zb_probe", None)
+    _LOOP_CTX._last_zb_probe = None
+    return dict(val) if isinstance(val, dict) else {}
 
 
 @contextlib.contextmanager
@@ -234,6 +380,14 @@ class LoopConfig:
     model_type: str = "qwen4_exp"
     param_dtype: str = "bf16"
     init_seed: int = 1337
+    # V24 opt-in controls (defaults strictly preserve V23 e1e9936 bitwise behavior).
+    entry_bias_init: float = -2.0
+    exit_gamma_init: float = 0.0
+    deep_supervision_weights: tuple[float, ...] | None = None
+    shared_grad_scale: float = 1.0
+    router_delta_rank: int = 0
+    num_experts: int = 512
+    diag_zero_bridge_probe: bool = False
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -246,6 +400,8 @@ class LoopConfig:
             "stream_width",
             "rank",
             "init_seed",
+            "router_delta_rank",
+            "num_experts",
         ):
             val = getattr(self, field_name)
             if not _is_strict_int(val):
@@ -269,6 +425,45 @@ class LoopConfig:
             raise ValueError(f"LoopConfig.epsilon must be finite > 0, got {self.epsilon!r}")
         if self.param_dtype not in _DTYPE_NAME_TO_TORCH:
             raise ValueError(f"Unsupported LoopConfig.param_dtype: {self.param_dtype!r}")
+        if (
+            isinstance(self.entry_bias_init, bool)
+            or not isinstance(self.entry_bias_init, (int, float))
+            or not math.isfinite(self.entry_bias_init)
+            or not (-10.0 <= float(self.entry_bias_init) <= 10.0)
+        ):
+            raise ValueError(f"LoopConfig.entry_bias_init must be finite in [-10, 10], got {self.entry_bias_init!r}")
+        if (
+            isinstance(self.exit_gamma_init, bool)
+            or not isinstance(self.exit_gamma_init, (int, float))
+            or not math.isfinite(self.exit_gamma_init)
+            or not (-1.0 <= float(self.exit_gamma_init) <= 1.0)
+        ):
+            raise ValueError(f"LoopConfig.exit_gamma_init must be finite in [-1, 1], got {self.exit_gamma_init!r}")
+        if (
+            isinstance(self.shared_grad_scale, bool)
+            or not isinstance(self.shared_grad_scale, (int, float))
+            or not math.isfinite(self.shared_grad_scale)
+            or not (0.0 < float(self.shared_grad_scale) <= 1.0)
+        ):
+            raise ValueError(
+                f"LoopConfig.shared_grad_scale must be finite in (0, 1], got {self.shared_grad_scale!r}"
+            )
+        if self.router_delta_rank < 0:
+            raise ValueError(f"LoopConfig.router_delta_rank must be >= 0, got {self.router_delta_rank!r}")
+        if self.router_delta_rank > 0:
+            if self.max_iters < 2:
+                raise ValueError(
+                    f"LoopConfig.router_delta_rank={self.router_delta_rank} requires max_iters >= 2"
+                )
+            if self.num_experts <= 0:
+                raise ValueError(f"LoopConfig.num_experts must be > 0, got {self.num_experts!r}")
+        if self.deep_supervision_weights is not None:
+            parsed = parse_deep_supervision_weights(self.deep_supervision_weights, self.num_iters)
+            object.__setattr__(self, "deep_supervision_weights", parsed)
+        if not isinstance(self.diag_zero_bridge_probe, bool):
+            raise ValueError(
+                f"LoopConfig.diag_zero_bridge_probe must be bool, got {self.diag_zero_bridge_probe!r}"
+            )
 
     @property
     def num_physical_layers(self) -> int:
@@ -310,6 +505,10 @@ class LoopConfig:
     def has_adapter(self) -> bool:
         return self.max_iters >= 2
 
+    @property
+    def has_router_delta(self) -> bool:
+        return self.router_delta_rank > 0 and self.max_iters >= 2
+
     def to_canonical_dict(self) -> dict[str, Any]:
         return canonical_loop_config_dict(self)
 
@@ -322,6 +521,8 @@ class LoopConfig:
         p0, p1 = payload["prelude_layers"]
         c0, c1 = payload["core_layers"]
         d0, d1 = payload["coda_layers"]
+        router_delta_rank = int(payload.get("router_delta_rank", 0))
+        num_experts = int(payload.get("router_delta_num_experts", 512))
         return cls(
             prelude_layers=p1 - p0,
             core_layers=c1 - c0,
@@ -335,6 +536,8 @@ class LoopConfig:
             epsilon_str=str(payload["epsilon"]),
             model_type=str(payload["model_type"]),
             param_dtype=str(payload["param_dtype"]),
+            router_delta_rank=router_delta_rank,
+            num_experts=num_experts,
         )
 
 
@@ -343,20 +546,36 @@ def canonical_loop_config_dict(
     *,
     default_loop_steps: int | None = None,
     max_trained_loop_steps: int | None = None,
+    router_delta_rank: int | None = None,
+    num_experts: int | None = None,
 ) -> dict[str, Any]:
-    """Return the unique canonical ``text_config.loop_config`` dictionary."""
+    """Return the unique canonical ``text_config.loop_config`` dictionary (v1 for shared router, v2 for router_delta)."""
     if config is None:
         steps = 2 if default_loop_steps is None else default_loop_steps
         max_steps = steps if max_trained_loop_steps is None else max_trained_loop_steps
-        config = LoopConfig(num_iters=steps, max_iters=max_steps)
+        rd_rank = 0 if router_delta_rank is None else router_delta_rank
+        n_exp = 512 if num_experts is None else num_experts
+        config = LoopConfig(
+            num_iters=steps,
+            max_iters=max_steps,
+            router_delta_rank=rd_rank,
+            num_experts=n_exp,
+        )
     else:
         steps = config.num_iters if default_loop_steps is None else default_loop_steps
         max_steps = config.max_iters if max_trained_loop_steps is None else max_trained_loop_steps
+        rd_rank = config.router_delta_rank if router_delta_rank is None else router_delta_rank
+        n_exp = config.num_experts if num_experts is None else num_experts
         if not (_is_strict_int(steps) and _is_strict_int(max_steps) and 1 <= steps <= max_steps):
             raise ValueError(f"Invalid loop steps: default={steps!r}, max_trained={max_steps!r}")
+        if not _is_strict_int(rd_rank) or rd_rank < 0:
+            raise ValueError(f"Invalid router_delta_rank: {rd_rank!r}")
+        if not _is_strict_int(n_exp) or n_exp <= 0:
+            raise ValueError(f"Invalid num_experts: {n_exp!r}")
 
-    payload = {
-        "schema_version": LOOP_SCHEMA_VERSION,
+    is_v2 = rd_rank > 0
+    payload: dict[str, Any] = {
+        "schema_version": LOOP_SCHEMA_VERSION_V2 if is_v2 else LOOP_SCHEMA_VERSION,
         "model_type": config.model_type,
         "num_physical_layers": config.num_physical_layers,
         "prelude_layers": list(config.prelude_range),
@@ -378,30 +597,50 @@ def canonical_loop_config_dict(
         "param_dtype": config.param_dtype,
         "compute": "fp32_gate_bf16_boundary_v1",
         "bridge": "linear_gamma_zero",
-        "router_mode": "shared",
+        "router_mode": LOOP_ROUTER_MODE_DELTA if is_v2 else LOOP_ROUTER_MODE_SHARED,
         "kv_policy": "K1",
         "indexer_policy": "I2",
         "gdn_policy": "independent",
         "readout": "final_coda",
         "mtp": "final_only",
-        "key_schema": LOOP_KEY_SCHEMA,
+        "key_schema": LOOP_KEY_SCHEMA_V2 if is_v2 else LOOP_KEY_SCHEMA,
     }
+    if is_v2:
+        payload["router_delta_rank"] = rd_rank
+        payload["router_delta_num_experts"] = n_exp
+        payload["router_delta_layers"] = list(config.core_range)
+        payload["router_delta_compute"] = LOOP_ROUTER_DELTA_COMPUTE
     validate_canonical_loop_config_dict(payload)
     return payload
 
 
 def validate_canonical_loop_config_dict(payload: Mapping[str, Any]) -> None:
-    """Strictly validate a canonical ``text_config.loop_config`` object; reject non-canonical/unknown fields."""
+    """Strictly validate a canonical ``text_config.loop_config`` object (v1 or v2); reject unknown/mixed fields."""
     if not isinstance(payload, Mapping):
         raise ValueError(f"loop_config must be a mapping, got {type(payload).__name__}")
+    schema_ver = payload.get("schema_version")
+    if schema_ver == LOOP_SCHEMA_VERSION:
+        expected_keys = _CANONICAL_REQUIRED_KEYS
+        expected_router_mode = LOOP_ROUTER_MODE_SHARED
+        expected_key_schema = LOOP_KEY_SCHEMA
+    elif schema_ver == LOOP_SCHEMA_VERSION_V2:
+        expected_keys = _CANONICAL_REQUIRED_KEYS | _CANONICAL_V2_EXTRA_KEYS
+        expected_router_mode = LOOP_ROUTER_MODE_DELTA
+        expected_key_schema = LOOP_KEY_SCHEMA_V2
+    else:
+        raise ValueError(
+            f"loop_config.schema_version must be {LOOP_SCHEMA_VERSION!r} or {LOOP_SCHEMA_VERSION_V2!r}, "
+            f"got {schema_ver!r}"
+        )
+
     keys = set(payload.keys())
-    missing = sorted(_CANONICAL_REQUIRED_KEYS - keys)
-    extra = sorted(keys - _CANONICAL_REQUIRED_KEYS)
+    missing = sorted(expected_keys - keys)
+    extra = sorted(keys - expected_keys)
     if missing or extra:
         raise ValueError(f"loop_config key mismatch: missing={missing}, extra={extra}")
 
     exact_literals = {
-        "schema_version": LOOP_SCHEMA_VERSION,
+        "schema_version": schema_ver,
         "model_type": "qwen4_exp",
         "order": "whole_core",
         "visit_base": 0,
@@ -414,13 +653,13 @@ def validate_canonical_loop_config_dict(payload: Mapping[str, Any]) -> None:
         "param_dtype": "bf16",
         "compute": "fp32_gate_bf16_boundary_v1",
         "bridge": "linear_gamma_zero",
-        "router_mode": "shared",
+        "router_mode": expected_router_mode,
         "kv_policy": "K1",
         "indexer_policy": "I2",
         "gdn_policy": "independent",
         "readout": "final_coda",
         "mtp": "final_only",
-        "key_schema": LOOP_KEY_SCHEMA,
+        "key_schema": expected_key_schema,
     }
     for k, want in exact_literals.items():
         got = payload[k]
@@ -469,6 +708,27 @@ def validate_canonical_loop_config_dict(payload: Mapping[str, Any]) -> None:
             f"prelude={[p0, p1]}, core={[c0, c1]}, coda={[d0, d1]}"
         )
 
+    if schema_ver == LOOP_SCHEMA_VERSION_V2:
+        for k in ("router_delta_rank", "router_delta_num_experts"):
+            if not _is_strict_int(payload[k]) or payload[k] <= 0:
+                raise ValueError(f"loop_config.{k} must be a positive int, got {payload[k]!r}")
+        rd_layers = payload["router_delta_layers"]
+        if (
+            not isinstance(rd_layers, (list, tuple))
+            or len(rd_layers) != 2
+            or not _is_strict_int(rd_layers[0])
+            or not _is_strict_int(rd_layers[1])
+            or list(rd_layers) != [c0, c1]
+        ):
+            raise ValueError(
+                f"loop_config.router_delta_layers ({rd_layers!r}) must equal core_layers ({[c0, c1]!r})"
+            )
+        if payload["router_delta_compute"] != LOOP_ROUTER_DELTA_COMPUTE:
+            raise ValueError(
+                f"loop_config.router_delta_compute must be {LOOP_ROUTER_DELTA_COMPUTE!r}, "
+                f"got {payload['router_delta_compute']!r}"
+            )
+
 
 def canonical_loop_config_json(
     config_or_dict: LoopConfig | Mapping[str, Any] | None = None,
@@ -511,10 +771,16 @@ def expected_loop_key_specs(
     wide_dim: int = 10240,
     rank: int = 320,
     dtype: str = "BF16",
+    router_delta_rank: int = 0,
+    core_range: tuple[int, int] = (8, 40),
+    num_experts: int = 512,
+    stream_width: int = 2560,
 ) -> dict[str, tuple[str, tuple[int, ...]]]:
     """Exact mapping ``{full_key: (safetensors_dtype, shape)}`` for all LoopAdapter parameters.
 
     Returns an empty dict when ``max_trained_loop_steps == 1`` (no adapter parameters exist).
+    When ``router_delta_rank > 0`` (Arm C, ``q38_loop_v2``), includes all per-layer per-visit
+    ``router_delta.{layer}.{visit}.{proj_a,proj_b,bias}`` keys across ``core_range``.
     """
     if not _is_strict_int(max_trained_loop_steps) or max_trained_loop_steps < 1:
         raise ValueError(f"max_trained_loop_steps must be an int >= 1, got {max_trained_loop_steps!r}")
@@ -522,6 +788,8 @@ def expected_loop_key_specs(
         raise ValueError(f"wide_dim must be a positive int, got {wide_dim!r}")
     if not _is_strict_int(rank) or rank <= 0:
         raise ValueError(f"rank must be a positive int, got {rank!r}")
+    if not _is_strict_int(router_delta_rank) or router_delta_rank < 0:
+        raise ValueError(f"router_delta_rank must be an int >= 0, got {router_delta_rank!r}")
     if dtype not in _DTYPE_NAME_TO_SAFETENSORS:
         raise ValueError(f"Unsupported loop dtype: {dtype!r}")
     st_dtype = _DTYPE_NAME_TO_SAFETENSORS[dtype]
@@ -542,14 +810,40 @@ def expected_loop_key_specs(
         specs[f"{p}entry_bias.{v}"] = (st_dtype, (wide_dim,))
         specs[f"{p}step_embed.{v}"] = (st_dtype, (wide_dim,))
         specs[f"{p}exit_gamma.{v}"] = (st_dtype, (wide_dim,))
+
+    if router_delta_rank > 0:
+        if (
+            not isinstance(core_range, (tuple, list))
+            or len(core_range) != 2
+            or not _is_strict_int(core_range[0])
+            or not _is_strict_int(core_range[1])
+            or core_range[0] < 0
+            or core_range[1] <= core_range[0]
+        ):
+            raise ValueError(f"Invalid core_range for router_delta: {core_range!r}")
+        if not _is_strict_int(num_experts) or num_experts <= 0:
+            raise ValueError(f"Invalid num_experts for router_delta: {num_experts!r}")
+        if not _is_strict_int(stream_width) or stream_width <= 0:
+            raise ValueError(f"Invalid stream_width for router_delta: {stream_width!r}")
+        for layer_idx in range(core_range[0], core_range[1]):
+            for v in range(1, max_trained_loop_steps):
+                specs[f"{p}router_delta.{layer_idx}.{v}.proj_a"] = (st_dtype, (router_delta_rank, stream_width))
+                specs[f"{p}router_delta.{layer_idx}.{v}.proj_b"] = (st_dtype, (num_experts, router_delta_rank))
+                specs[f"{p}router_delta.{layer_idx}.{v}.bias"] = (st_dtype, (num_experts,))
     return specs
 
 
-def parse_loop_adapter_suffix(name: str, *, max_trained_loop_steps: int | None = None) -> str:
+def parse_loop_adapter_suffix(
+    name: str,
+    *,
+    max_trained_loop_steps: int | None = None,
+    core_range: tuple[int, int] | None = None,
+    allow_router_delta: bool = True,
+) -> str:
     """Validate and extract the canonical LoopAdapter suffix from a DCP/mcore/HF parameter name.
 
     Rejects ``.layers.`` paths, unknown suffixes, biases, visit <= 0, leading zeros, or
-    visits >= ``max_trained_loop_steps``.
+    visits >= ``max_trained_loop_steps``. Supports Arm C ``router_delta.{layer}.{visit}.{proj_a|proj_b|bias}``.
     """
     if ".layers." in name or name.startswith("layers."):
         raise ValueError(f"Loop adapter key must not live under '.layers.': {name!r}")
@@ -583,20 +877,61 @@ def parse_loop_adapter_suffix(name: str, *, max_trained_loop_steps: int | None =
             )
         return suffix
 
+    if head == "router_delta" and sep == ".":
+        if not allow_router_delta:
+            raise ValueError(f"router_delta parameter is forbidden when router_delta_rank == 0: {name!r}")
+        parts = tail.split(".")
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit() and parts[2] in _ROUTER_DELTA_LEAVES:
+            layer_idx = int(parts[0])
+            visit = int(parts[1])
+            if str(layer_idx) != parts[0] or str(visit) != parts[1] or visit < 1:
+                raise ValueError(f"Invalid layer/visit index in router_delta parameter name: {name!r}")
+            if max_trained_loop_steps is not None and visit >= max_trained_loop_steps:
+                raise ValueError(
+                    f"router_delta visit {visit} out of range for max_trained_loop_steps={max_trained_loop_steps}: {name!r}"
+                )
+            if core_range is not None and not (core_range[0] <= layer_idx < core_range[1]):
+                raise ValueError(
+                    f"router_delta layer {layer_idx} out of Core range {core_range}: {name!r}"
+                )
+            return suffix
+
     raise ValueError(f"Unsupported loop_adapter parameter suffix: {name!r}")
 
 
-def map_loop_adapter_mcore_to_hf(name: str, *, max_trained_loop_steps: int | None = None) -> str:
+def map_loop_adapter_mcore_to_hf(
+    name: str,
+    *,
+    max_trained_loop_steps: int | None = None,
+    core_range: tuple[int, int] | None = None,
+    allow_router_delta: bool = True,
+) -> str:
     """Exact whitelist mapping ``decoder.loop_adapter.* -> model.language_model.loop_adapter.*``."""
-    suffix = parse_loop_adapter_suffix(name, max_trained_loop_steps=max_trained_loop_steps)
+    suffix = parse_loop_adapter_suffix(
+        name,
+        max_trained_loop_steps=max_trained_loop_steps,
+        core_range=core_range,
+        allow_router_delta=allow_router_delta,
+    )
     return f"{LOOP_HF_PREFIX}{suffix}"
 
 
-def map_loop_adapter_hf_to_mcore(name: str, *, max_trained_loop_steps: int | None = None) -> str:
+def map_loop_adapter_hf_to_mcore(
+    name: str,
+    *,
+    max_trained_loop_steps: int | None = None,
+    core_range: tuple[int, int] | None = None,
+    allow_router_delta: bool = True,
+) -> str:
     """Exact whitelist mapping ``model.language_model.loop_adapter.* -> decoder.loop_adapter.*``."""
     if not name.startswith(LOOP_HF_PREFIX):
         raise ValueError(f"Expected HF prefix {LOOP_HF_PREFIX!r}, got {name!r}")
-    suffix = parse_loop_adapter_suffix(name, max_trained_loop_steps=max_trained_loop_steps)
+    suffix = parse_loop_adapter_suffix(
+        name,
+        max_trained_loop_steps=max_trained_loop_steps,
+        core_range=core_range,
+        allow_router_delta=allow_router_delta,
+    )
     return f"{LOOP_DCP_PREFIX}{suffix}"
 
 
@@ -607,6 +942,8 @@ def loop_config_from_args(args, model_config=None) -> LoopConfig | None:
     coda = int(getattr(args, "loop_coda_layers", 0) or 0)
     num_iters = int(getattr(args, "loop_num_iters", 1) or 1)
     max_iters = int(getattr(args, "loop_max_iters", 1) or 1)
+    raw_ds = getattr(args, "loop_deep_supervision_weights", None)
+    router_delta_rank = int(getattr(args, "loop_router_delta_rank", 0) or 0)
 
     if prelude == 0 and core == 0 and coda == 0:
         if num_iters != 1 or max_iters != 1:
@@ -614,6 +951,10 @@ def loop_config_from_args(args, model_config=None) -> LoopConfig | None:
                 "Loop layer split (--loop-prelude-layers / --loop-core-layers / --loop-coda-layers) "
                 f"must be set when --loop-num-iters={num_iters} or --loop-max-iters={max_iters}"
             )
+        if raw_ds:
+            raise ValueError("--loop-deep-supervision-weights requires Loop Transformer layer split to be enabled")
+        if router_delta_rank != 0:
+            raise ValueError("--loop-router-delta-rank requires Loop Transformer layer split to be enabled")
         return None
 
     if prelude <= 0 or core <= 0 or coda <= 0:
@@ -637,6 +978,19 @@ def loop_config_from_args(args, model_config=None) -> LoopConfig | None:
     else:
         raise ValueError(f"Unsupported model params_dtype for loop: {params_dtype!r}")
 
+    backend_args = getattr(args, "backend", None)
+    num_experts = int(
+        getattr(model_config, "num_moe_experts", 0)
+        or getattr(backend_args, "num_experts", 0)
+        or getattr(args, "num_experts", 512)
+        or 512
+    )
+    entry_bias_init = float(getattr(args, "loop_entry_bias_init", -2.0))
+    exit_gamma_init = float(getattr(args, "loop_exit_gamma_init", 0.0))
+    shared_grad_scale = float(getattr(args, "loop_shared_grad_scale", 1.0))
+    ds_weights = parse_deep_supervision_weights(raw_ds, num_iters)
+    diag_zb_probe = bool(getattr(args, "loop_diag_zero_bridge_probe", False))
+
     cfg = LoopConfig(
         prelude_layers=prelude,
         core_layers=core,
@@ -649,6 +1003,13 @@ def loop_config_from_args(args, model_config=None) -> LoopConfig | None:
         epsilon=eps,
         epsilon_str=eps_str,
         param_dtype=dtype_str,
+        entry_bias_init=entry_bias_init,
+        exit_gamma_init=exit_gamma_init,
+        deep_supervision_weights=ds_weights,
+        shared_grad_scale=shared_grad_scale,
+        router_delta_rank=router_delta_rank,
+        num_experts=num_experts,
+        diag_zero_bridge_probe=diag_zb_probe,
     )
     if model_config is not None:
         num_layers = getattr(model_config, "num_layers", None)
@@ -690,17 +1051,44 @@ def _fp32_gate_math_scope(device: torch.device):
 # ---------------------------------------------------------------------------
 
 
+class _RouterDeltaSlot(nn.Module):
+    """Per-(Core layer, visit >= 1) low-rank MoE router logit delta parameters.
+
+    ``delta_logits = (h @ proj_a^T) @ proj_b^T + bias`` (computed in FP32 with AMP/TF32 off).
+    ``proj_a`` is Xavier-uniform initialized; ``proj_b`` and ``bias`` are exact zero-initialized
+    so Step 0 is bit-for-bit identical to the base router while immediately receiving first-order
+    gradients whenever ``exit_gamma != 0``.
+    """
+
+    def __init__(
+        self,
+        stream_width: int,
+        num_experts: int,
+        rank: int,
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        super().__init__()
+        factory_kwargs = {"device": device, "dtype": dtype}
+        self.proj_a = nn.Parameter(torch.empty((rank, stream_width), **factory_kwargs))
+        self.proj_b = nn.Parameter(torch.empty((num_experts, rank), **factory_kwargs))
+        self.bias = nn.Parameter(torch.empty((num_experts,), **factory_kwargs))
+
+
 class LoopAdapter(nn.Module):
-    """Shared low-rank 4-stream anchor-delta adaptive gate + strict zero-init exit bridge.
+    """Shared low-rank 4-stream anchor-delta adaptive gate + exit bridge + optional Per-Loop MoE Router Delta.
 
     Parameter names match the global contract exactly (no biases on ``proj_down`` / ``proj_up``):
       - ``anchor_norm_weight`` [W] (init 0)
       - ``delta_norm_weight``  [W] (init 0)
       - ``proj_down.weight``   [r, 2W] (Xavier uniform gain=1.0, deterministic independent RNG)
       - ``proj_up.weight``     [W, r]  (Xavier uniform gain=0.1, deterministic independent RNG)
-      - ``entry_bias.{v}``     [W] (init -2.0)
+      - ``entry_bias.{v}``     [W] (init ``entry_bias_init``, default -2.0; V24 OpenGate 0.0)
       - ``step_embed.{v}``     [W] (init 0)
-      - ``exit_gamma.{v}``     [W] (init exact 0)
+      - ``exit_gamma.{v}``     [W] (init ``exit_gamma_init``, default 0.0; V24 OpenGate e.g. 0.02)
+      - Optional Arm C (``router_delta_rank > 0``):
+        ``router_delta.{l}.{v}.{proj_a,proj_b,bias}`` for Core ``l in [core_start, core_end)``, ``v in 1..max_iters-1``.
     """
 
     def __init__(
@@ -721,6 +1109,12 @@ class LoopAdapter(nn.Module):
         self.epsilon = loop_config.epsilon
         self.boundary_dtype = loop_config.torch_dtype
         self.init_seed = loop_config.init_seed
+        self.entry_bias_init = float(loop_config.entry_bias_init)
+        self.exit_gamma_init = float(loop_config.exit_gamma_init)
+        self.shared_grad_scale = float(loop_config.shared_grad_scale)
+        self.router_delta_rank = int(loop_config.router_delta_rank)
+        self.num_experts = int(loop_config.num_experts)
+        self.core_range = loop_config.core_range
 
         factory_kwargs = {"device": device, "dtype": self.boundary_dtype}
         self.anchor_norm_weight = nn.Parameter(torch.empty(self.wide_dim, **factory_kwargs))
@@ -741,6 +1135,22 @@ class LoopAdapter(nn.Module):
             self.entry_bias[key] = nn.Parameter(torch.empty(self.wide_dim, **factory_kwargs))
             self.step_embed[key] = nn.Parameter(torch.empty(self.wide_dim, **factory_kwargs))
             self.exit_gamma[key] = nn.Parameter(torch.empty(self.wide_dim, **factory_kwargs))
+
+        if self.router_delta_rank > 0:
+            self.router_delta = nn.ModuleDict()
+            for layer_idx in range(self.core_range[0], self.core_range[1]):
+                per_visit = nn.ModuleDict()
+                for v in range(1, loop_config.max_iters):
+                    per_visit[str(v)] = _RouterDeltaSlot(
+                        self.stream_width,
+                        self.num_experts,
+                        self.router_delta_rank,
+                        device=device,
+                        dtype=self.boundary_dtype,
+                    )
+                self.router_delta[str(layer_idx)] = per_visit
+        else:
+            self.router_delta = None
 
         for p in self.parameters():
             p.sequence_parallel = bool(sequence_parallel)
@@ -778,9 +1188,23 @@ class LoopAdapter(nn.Module):
 
         for v in range(1, self.loop_config.max_iters):
             key = str(v)
-            self.entry_bias[key].fill_(-2.0)
+            self.entry_bias[key].fill_(self.entry_bias_init)
             self.step_embed[key].zero_()
-            self.exit_gamma[key].zero_()
+            self.exit_gamma[key].fill_(self.exit_gamma_init)
+
+        if self.router_delta is not None:
+            rd_gen = torch.Generator(device="cpu").manual_seed(self.init_seed + 10007)
+            bound_a = math.sqrt(6.0 / float(self.stream_width + self.router_delta_rank))
+            for layer_idx in range(self.core_range[0], self.core_range[1]):
+                per_visit = self.router_delta[str(layer_idx)]
+                for v in range(1, self.loop_config.max_iters):
+                    slot: _RouterDeltaSlot = per_visit[str(v)]
+                    a_fp32 = torch.empty(
+                        (self.router_delta_rank, self.stream_width), dtype=torch.float32, device="cpu"
+                    ).uniform_(-bound_a, bound_a, generator=rd_gen)
+                    slot.proj_a.copy_(a_fp32.to(dtype=slot.proj_a.dtype, device=slot.proj_a.device))
+                    slot.proj_b.zero_()
+                    slot.bias.zero_()
 
     def _flatten_streams(self, x: Tensor) -> tuple[Tensor, tuple[int, ...]]:
         """Normalize ``[..., W]`` or ``[..., S, C]`` to stream-major flat ``[..., W]``."""
@@ -831,11 +1255,20 @@ class LoopAdapter(nn.Module):
         with _fp32_gate_math_scope(a_flat.device):
             a_fp32 = a_flat.float()
             x_prev_fp32 = x_flat.float()
-            a_norm = self._per_stream_rms(a_fp32, self.anchor_norm_weight)
-            d_norm = self._per_stream_rms(x_prev_fp32 - a_fp32, self.delta_norm_weight)
+            w_anchor = self.anchor_norm_weight
+            w_delta = self.delta_norm_weight
+            w_down = self.proj_down.weight
+            w_up = self.proj_up.weight
+            if self.shared_grad_scale != 1.0:
+                w_anchor = _ScaleGrad.apply(w_anchor, self.shared_grad_scale)
+                w_delta = _ScaleGrad.apply(w_delta, self.shared_grad_scale)
+                w_down = _ScaleGrad.apply(w_down, self.shared_grad_scale)
+                w_up = _ScaleGrad.apply(w_up, self.shared_grad_scale)
+            a_norm = self._per_stream_rms(a_fp32, w_anchor)
+            d_norm = self._per_stream_rms(x_prev_fp32 - a_fp32, w_delta)
             ad = torch.cat([a_norm, d_norm], dim=-1)
-            h = F.silu(F.linear(ad, self.proj_down.weight.float()))
-            g = torch.sigmoid(F.linear(h, self.proj_up.weight.float()) + self.entry_bias[key].float())
+            h = F.silu(F.linear(ad, w_down.float()))
+            g = torch.sigmoid(F.linear(h, w_up.float()) + self.entry_bias[key].float())
             inject = g * d_norm
             z_fp32 = (a_fp32 + inject) + self.step_embed[key].float()
             z_out = z_fp32.to(dtype=self.boundary_dtype)
@@ -876,24 +1309,71 @@ class LoopAdapter(nn.Module):
             x_prev_fp32 = x_flat.float()
             y_fp32 = y_flat.float()
             gamma = self.exit_gamma[key].float()
-            xt_fp32 = x_prev_fp32 + gamma * (y_fp32 - x_prev_fp32)
+            bridge_delta = gamma * (y_fp32 - x_prev_fp32)
+            xt_fp32 = x_prev_fp32 + bridge_delta
             xt_out = xt_fp32.to(dtype=self.boundary_dtype)
 
             if record_stats and not _LOOP_CTX.in_recompute:
                 with torch.no_grad():
                     q_pts = torch.tensor([0.0, 0.1, 0.5, 0.9, 1.0], device=gamma.device, dtype=torch.float32)
                     qs = torch.quantile(gamma, q_pts).tolist()
+                    gamma_rms = float(gamma.pow(2).mean().sqrt().item()) if gamma.numel() else 0.0
+                    gamma_max_abs = float(gamma.abs().max().item()) if gamma.numel() else 0.0
+                    b_delta_rms = float(bridge_delta.pow(2).mean().sqrt().item()) if bridge_delta.numel() else 0.0
+                    x_prev_rms = float(x_prev_fp32.pow(2).mean().sqrt().item()) if x_prev_fp32.numel() else 0.0
+                    denom = (x_prev_fp32.norm() * xt_fp32.norm()).clamp(min=1e-12)
+                    b_cos = float(((x_prev_fp32 * xt_fp32).sum() / denom).item()) if x_prev_fp32.numel() else 1.0
                     self._last_diagnostics[f"exit_v{visit}"] = {
                         "gamma_min": float(qs[0]),
                         "gamma_p10": float(qs[1]),
                         "gamma_p50": float(qs[2]),
                         "gamma_p90": float(qs[3]),
                         "gamma_max": float(qs[4]),
+                        "gamma_rms": gamma_rms,
+                        "gamma_max_abs": gamma_max_abs,
                         "gamma_abs_mean": float(gamma.abs().mean().item()),
                         "gamma_l2": float(gamma.norm().item()),
+                        "bridge_delta_rms": b_delta_rms,
+                        "bridge_rel_rms": b_delta_rms / max(x_prev_rms, 1e-12),
+                        "bridge_cos": b_cos,
                     }
 
         return xt_out.reshape(orig_shape)
+
+    def compute_router_delta(
+        self,
+        hidden_states: Tensor,
+        *,
+        layer_idx: int,
+        visit: int,
+        record_stats: bool = False,
+    ) -> Tensor:
+        """Compute FP32 input-conditioned router logit delta ``(h @ A^T) @ B^T + b`` for Core layer & visit >= 1."""
+        if self.router_delta is None:
+            raise RuntimeError("compute_router_delta called when router_delta_rank == 0")
+        v_key = self._validate_visit(visit)
+        l_key = str(layer_idx)
+        if l_key not in self.router_delta:
+            raise ValueError(
+                f"compute_router_delta layer_idx={layer_idx} outside Core range {self.core_range}"
+            )
+        if hidden_states.shape[-1] != self.stream_width:
+            raise ValueError(
+                f"compute_router_delta expected last dim {self.stream_width}, got {tuple(hidden_states.shape)}"
+            )
+        slot: _RouterDeltaSlot = self.router_delta[l_key][v_key]
+        with _fp32_gate_math_scope(hidden_states.device):
+            h_fp32 = hidden_states.float()
+            proj = F.linear(h_fp32, slot.proj_a.float())
+            delta = F.linear(proj, slot.proj_b.float(), slot.bias.float())
+            if record_stats and not _LOOP_CTX.in_recompute:
+                with torch.no_grad():
+                    d_rms = float(delta.pow(2).mean().sqrt().item()) if delta.numel() else 0.0
+                    d_max = float(delta.abs().max().item()) if delta.numel() else 0.0
+                    bucket = self._last_diagnostics.setdefault(f"router_delta_v{visit}", {})
+                    bucket[f"L{layer_idx}_rms"] = d_rms
+                    bucket[f"L{layer_idx}_max_abs"] = d_max
+        return delta
 
 
 # ---------------------------------------------------------------------------
@@ -1400,12 +1880,186 @@ class LoopDecoderController:
         self.physical_forward_calls: dict[tuple[int, int], int] = {}
         self.recompute_forward_calls: dict[tuple[int, int], int] = {}
         self.last_plan: MicrobatchLoopPlan | None = None
+        self._step_num: int = 0
+        self._step_num_microbatches: int = 1
+        self._step_mb_idx: int = 0
+        self._is_diag_step: bool = False
+        self._record_diag_this_mb: bool = False
+        self._allow_aux_in_eval: bool = False
+        self._routing_v0_snap: dict[int, Tensor] = {}
+        self._routing_pair_stats: dict[int, dict[int, tuple[float, float]]] = {}
 
         # Bind instance methods on decoder (independent of adaptive_recompute class patch).
         decoder._loop_decoder_controller = self
         decoder.forward = self._forward
         if self._orig_checkpointed_forward is not None:
             decoder._checkpointed_forward = self._checkpointed_forward
+
+        # Install Core MoE Router hooks (Arm C router_delta gating + cross-visit routing divergence stats).
+        if loop_config.has_adapter:
+            self._install_core_router_hooks()
+
+    def _install_core_router_hooks(self) -> None:
+        """Wrap Core layers' MoE routers for Arm C per-loop logit delta and cross-visit routing overlap stats."""
+        assert self.adapter is not None
+        c0, c1 = self.loop_config.core_range
+        need_delta = self.loop_config.router_delta_rank > 0
+        for layer_idx in range(c0, c1):
+            layer = self.decoder.layers[layer_idx]
+            mlp = getattr(layer, "mlp", None)
+            router = getattr(mlp, "router", None) if mlp is not None else None
+            if need_delta:
+                if router is None or not callable(getattr(router, "gating", None)):
+                    raise ValueError(
+                        f"Arm C router_delta_rank={self.loop_config.router_delta_rank} requires Core layer "
+                        f"{layer_idx} to expose mlp.router.gating"
+                    )
+                r_experts = getattr(router, "num_experts", None)
+                if r_experts is None and getattr(router, "weight", None) is not None:
+                    r_experts = int(router.weight.shape[0])
+                if r_experts is not None and int(r_experts) != self.loop_config.num_experts:
+                    raise ValueError(
+                        f"Core layer {layer_idx} router num_experts={r_experts} != "
+                        f"LoopConfig.num_experts={self.loop_config.num_experts}"
+                    )
+                if not getattr(router, "_loop_router_delta_wrapped", False):
+                    orig_gating = router.gating
+
+                    def _wrapped_gating(inp: Tensor, _orig=orig_gating, _l: int = layer_idx) -> Tensor:
+                        logits = _orig(inp)
+                        if _LOOP_CTX.active and _LOOP_CTX.visit >= 1:
+                            delta = self.adapter.compute_router_delta(
+                                inp,
+                                layer_idx=_l,
+                                visit=_LOOP_CTX.visit,
+                                record_stats=(self._record_diag_this_mb and not _LOOP_CTX.in_recompute),
+                            )
+                            logits = logits + delta.to(dtype=logits.dtype)
+                        return logits
+
+                    router._loop_orig_gating = orig_gating
+                    router.gating = _wrapped_gating
+                    router._loop_router_delta_wrapped = True
+
+            if router is not None and callable(getattr(router, "routing", None)):
+                if not getattr(router, "_loop_routing_diag_wrapped", False):
+                    orig_routing = router.routing
+
+                    def _wrapped_routing(*r_args, _orig=orig_routing, _l: int = layer_idx, **r_kwargs):
+                        probs, routing_map = _orig(*r_args, **r_kwargs)
+                        if _LOOP_CTX.active and not _LOOP_CTX.in_recompute and self._record_diag_this_mb:
+                            self._record_router_visit(_l, _LOOP_CTX.visit, routing_map)
+                        return probs, routing_map
+
+                    router._loop_orig_routing = orig_routing
+                    router.routing = _wrapped_routing
+                    router._loop_routing_diag_wrapped = True
+
+    def _record_router_visit(self, layer_idx: int, visit: int, routing_map: Tensor) -> None:
+        """Record subsampled (<=1024 tokens) Top-K routing mask on visit 0 and compute overlap/Jaccard on visit >= 1."""
+        if not isinstance(routing_map, torch.Tensor) or routing_map.ndim < 2 or routing_map.shape[0] == 0:
+            return
+        with torch.no_grad():
+            rm_2d = routing_map.detach().reshape(-1, routing_map.shape[-1])
+            n_tok = int(rm_2d.shape[0])
+            stride = max(1, n_tok // 1024)
+            rm_sub = (rm_2d[::stride][:1024] > 0)
+            if visit == 0:
+                self._routing_v0_snap[layer_idx] = rm_sub
+            elif visit >= 1 and layer_idx in self._routing_v0_snap:
+                rm0 = self._routing_v0_snap[layer_idx]
+                if rm0.shape == rm_sub.shape:
+                    inter = (rm0 & rm_sub).sum(dim=-1).float()
+                    union = (rm0 | rm_sub).sum(dim=-1).float().clamp(min=1.0)
+                    denom_k = rm0.sum(dim=-1).float().clamp(min=1.0)
+                    jaccard = float((inter / union).mean().item())
+                    overlap = float((inter / denom_k).mean().item())
+                    self._routing_pair_stats.setdefault(visit, {})[layer_idx] = (overlap, jaccard)
+
+    def begin_train_step(self, step_num: int, num_microbatches: int) -> None:
+        """Synchronized across all ranks at the start of each optimizer step."""
+        self._step_num = int(step_num)
+        self._step_num_microbatches = max(1, int(num_microbatches))
+        self._step_mb_idx = 0
+        self._is_diag_step = should_log_loop_diag(self._step_num)
+        self._record_diag_this_mb = False
+        self._routing_v0_snap.clear()
+        self._routing_pair_stats.clear()
+        consume_loop_zero_bridge_probe()
+
+    def collect_step_diag_metrics(self) -> dict[str, float]:
+        """Collect flat scalar diagnostic metrics for rank-0 logging & early-stopping gates."""
+        metrics: dict[str, float] = {}
+        if self.adapter is None:
+            return metrics
+        with torch.no_grad():
+            for v in range(1, self.loop_config.max_iters):
+                g = self.adapter.exit_gamma[str(v)].float()
+                q_pts = torch.tensor([0.0, 0.1, 0.5, 0.9, 1.0], device=g.device, dtype=torch.float32)
+                qs = torch.quantile(g, q_pts).tolist()
+                metrics[f"loop/exit_gamma_v{v}_rms"] = float(g.pow(2).mean().sqrt().item())
+                metrics[f"loop/exit_gamma_v{v}_max_abs"] = float(g.abs().max().item())
+                metrics[f"loop/exit_gamma_v{v}_p10"] = float(qs[1])
+                metrics[f"loop/exit_gamma_v{v}_p50"] = float(qs[2])
+                metrics[f"loop/exit_gamma_v{v}_p90"] = float(qs[3])
+
+                entry_d = self.adapter._last_diagnostics.get(f"entry_v{v}")
+                if isinstance(entry_d, dict):
+                    metrics[f"loop/entry_gate_v{v}_mean"] = float(entry_d.get("gate_mean", 0.0))
+                    metrics[f"loop/entry_gate_v{v}_std"] = float(entry_d.get("gate_std", 0.0))
+                    metrics[f"loop/entry_gate_v{v}_inject_to_main_rms"] = float(
+                        entry_d.get("inject_to_main_rms", 0.0)
+                    )
+
+                exit_d = self.adapter._last_diagnostics.get(f"exit_v{v}")
+                if isinstance(exit_d, dict):
+                    metrics[f"loop/bridge_v{v}_delta_rms"] = float(exit_d.get("bridge_delta_rms", 0.0))
+                    metrics[f"loop/bridge_v{v}_rel_rms"] = float(exit_d.get("bridge_rel_rms", 0.0))
+                    metrics[f"loop/bridge_v{v}_cos"] = float(exit_d.get("bridge_cos", 1.0))
+
+                pair_stats = self._routing_pair_stats.get(v)
+                if pair_stats:
+                    overlaps = [ov for ov, _ in pair_stats.values()]
+                    jaccards = [jc for _, jc in pair_stats.values()]
+                    ov_mean = sum(overlaps) / len(overlaps)
+                    jc_mean = sum(jaccards) / len(jaccards)
+                    metrics[f"loop/router_v0_v{v}_overlap_mean"] = ov_mean
+                    metrics[f"loop/router_v0_v{v}_divergence_mean"] = 1.0 - ov_mean
+                    metrics[f"loop/router_v0_v{v}_jaccard_mean"] = jc_mean
+                    metrics[f"loop/router_v0_v{v}_jaccard_min"] = min(jaccards)
+                    metrics[f"loop/router_v0_v{v}_jaccard_max"] = max(jaccards)
+
+                if self.adapter.router_delta is not None:
+                    c0, c1 = self.loop_config.core_range
+                    b_sq = 0.0
+                    b_cnt = 0
+                    bias_sq = 0.0
+                    bias_cnt = 0
+                    a_sq = 0.0
+                    a_cnt = 0
+                    for l_idx in range(c0, c1):
+                        slot: _RouterDeltaSlot = self.adapter.router_delta[str(l_idx)][str(v)]
+                        b_f = slot.proj_b.float()
+                        bias_f = slot.bias.float()
+                        a_f = slot.proj_a.float()
+                        b_sq += float(b_f.pow(2).sum().item())
+                        b_cnt += b_f.numel()
+                        bias_sq += float(bias_f.pow(2).sum().item())
+                        bias_cnt += bias_f.numel()
+                        a_sq += float(a_f.pow(2).sum().item())
+                        a_cnt += a_f.numel()
+                    metrics[f"loop/router_delta_v{v}_proj_b_rms"] = math.sqrt(b_sq / max(b_cnt, 1))
+                    metrics[f"loop/router_delta_v{v}_bias_rms"] = math.sqrt(bias_sq / max(bias_cnt, 1))
+                    metrics[f"loop/router_delta_v{v}_proj_a_rms"] = math.sqrt(a_sq / max(a_cnt, 1))
+                    rd_out = self.adapter._last_diagnostics.get(f"router_delta_v{v}")
+                    if isinstance(rd_out, dict):
+                        rms_vals = [val for k, val in rd_out.items() if k.endswith("_rms")]
+                        if rms_vals:
+                            metrics[f"loop/router_delta_v{v}_out_rms"] = sum(rms_vals) / len(rms_vals)
+        zb_probe = consume_loop_zero_bridge_probe()
+        if zb_probe:
+            metrics.update(zb_probe)
+        return metrics
 
     @staticmethod
     def _detect_megatron_transformer_block(decoder: nn.Module) -> bool:
@@ -1448,9 +2102,15 @@ class LoopDecoderController:
                         "p50": float(qs[2]),
                         "p90": float(qs[3]),
                         "max": float(qs[4]),
+                        "rms": float(g.pow(2).mean().sqrt().item()),
+                        "max_abs": float(g.abs().max().item()),
                         "abs_mean": float(g.abs().mean().item()),
                     }
                 out["exit_gamma_quantiles"] = gammas
+        if self._routing_pair_stats:
+            out["routing_pair_stats"] = {
+                f"v0_v{v}": dict(layer_map) for v, layer_map in self._routing_pair_stats.items()
+            }
         return out
 
     def _record_layer_call(self, layer_idx: int, visit: int) -> None:
@@ -1586,6 +2246,83 @@ class LoopDecoderController:
                 )
         return hidden_states, context
 
+    def _apply_post_coda_readout(self, hidden_states: Tensor) -> Tensor:
+        """Apply post-Coda HC contraction + final layernorm matching Megatron TransformerBlock post-process."""
+        if getattr(self.decoder, "post_process", True):
+            hc_contraction = getattr(self.decoder, "hc_head_contraction", None)
+            if hc_contraction is not None and hidden_states.shape[-1] == self.loop_config.wide_dim:
+                hidden_states = hc_contraction(hidden_states)
+            final_ln = getattr(self.decoder, "final_layernorm", None)
+            if final_ln is not None:
+                hidden_states = final_ln(hidden_states)
+        return hidden_states
+
+    def _run_aux_coda_readout(
+        self,
+        x_state: Tensor,
+        context: Tensor | None,
+        layer_kwargs: dict[str, Any],
+        *,
+        visit: int,
+        plan: MicrobatchLoopPlan,
+        recompute_active: bool,
+    ) -> Tensor:
+        """Run shared physical Coda (L40..47) + contraction + norm for Deep Supervision / zero-bridge probe."""
+        d0, d1 = self.loop_config.coda_range
+        aux_seg = LoopSegmentSpec(
+            name=f"coda_aux_v{visit}",
+            kind="coda_aux",
+            visit=visit,
+            layer_start=d0,
+            layer_end=d1,
+            apply_adapter=False,
+        )
+        if recompute_active:
+            if context is None:
+                def _aux_coda_fn(hs: Tensor, _seg: LoopSegmentSpec = aux_seg) -> Tensor:
+                    # Clone inside checkpointed fn: 0 extra saved HBM across Core visits, while physically
+                    # isolating X_v from any hypothetical in-place mutation inside Coda (P1-DS-01).
+                    out_hs, _ = self._run_layer_range(
+                        _seg, plan, hs.clone(), None, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
+                    )
+                    return self._apply_post_coda_readout(out_hs)
+
+                return _reentrant_checkpoint_call(
+                    _aux_coda_fn,
+                    x_state,
+                    seg=aux_seg,
+                    plan=plan,
+                    tp_size=self._tp_size,
+                    is_inner=False,
+                )
+            else:
+                def _aux_coda_fn_ctx(hs: Tensor, ctx_t: Tensor, _seg: LoopSegmentSpec = aux_seg) -> Tensor:
+                    out_hs, _ = self._run_layer_range(
+                        _seg, plan, hs.clone(), ctx_t.clone(), layer_kwargs, inner_checkpoint=plan.inner_checkpoint
+                    )
+                    return self._apply_post_coda_readout(out_hs)
+
+                return _reentrant_checkpoint_call(
+                    _aux_coda_fn_ctx,
+                    x_state,
+                    context,
+                    seg=aux_seg,
+                    plan=plan,
+                    tp_size=self._tp_size,
+                    is_inner=False,
+                )
+
+        with loop_ctx_scope(visit=visit, segment=aux_seg.name, in_recompute=False):
+            out_hs, _ = self._run_layer_range(
+                aux_seg,
+                plan,
+                x_state.clone(),
+                context.clone() if context is not None else None,
+                layer_kwargs,
+                inner_checkpoint=False,
+            )
+            return self._apply_post_coda_readout(out_hs)
+
     def _run_loop_layers(
         self,
         hidden_states: Tensor,
@@ -1595,6 +2332,7 @@ class LoopDecoderController:
         use_recompute: bool,
     ) -> Tensor:
         assert_loop_env_invariants()
+        clear_pending_loop_readouts()
 
         # Re-check NO-F8 dynamically if model was wrapped in DDP after install.
         for ddp_cfg in _extract_ddp_configs(self.model):
@@ -1610,189 +2348,264 @@ class LoopDecoderController:
         )
         self.last_plan = plan
 
-        with loop_ctx_scope(active=True, in_recompute=False, visit=0, segment="prelude", plan=plan):
-            # 1. Prelude (layers 0..P-1, visit=0, executed once; A is read-only).
-            prelude_seg = plan.segments[0]
-            if recompute_active:
-                if context is None:
-                    def _prelude_fn(hs: Tensor) -> Tensor:
-                        out_hs, _ = self._run_layer_range(
-                            prelude_seg, plan, hs, None, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
-                        )
-                        return out_hs
-
-                    anchor = _reentrant_checkpoint_call(
-                        _prelude_fn,
-                        hidden_states,
-                        seg=prelude_seg,
-                        plan=plan,
-                        tp_size=self._tp_size,
-                        is_inner=False,
-                    )
-                else:
-                    def _prelude_fn_ctx(hs: Tensor, ctx_t: Tensor) -> tuple[Tensor, Tensor]:
-                        return self._run_layer_range(
-                            prelude_seg, plan, hs, ctx_t, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
-                        )
-
-                    anchor, context = _reentrant_checkpoint_call(
-                        _prelude_fn_ctx,
-                        hidden_states,
-                        context,
-                        seg=prelude_seg,
-                        plan=plan,
-                        tp_size=self._tp_size,
-                        is_inner=False,
-                    )
-            else:
-                with loop_ctx_scope(visit=0, segment=prelude_seg.name, in_recompute=False):
-                    anchor, context = self._run_layer_range(
-                        prelude_seg, plan, hidden_states, context, layer_kwargs, inner_checkpoint=False
-                    )
-
-            # Snapshot Prelude anchor tensor version to catch any illegal in-place mutation of A
-            # (inference_mode tensors do not track version counters; skip safely in inference_mode, P2-2).
-            track_anchor_version = not torch.is_inference_mode_enabled()
-            anchor_version = anchor._version if track_anchor_version else None
+        if self._step_num > 0:
+            record_diag = self._is_diag_step and (self._step_mb_idx == self._step_num_microbatches - 1)
+            self._step_mb_idx += 1
+        else:
             record_diag = (self._forward_step_counter % self._diag_interval) == 0
-            self._forward_step_counter += 1
+        self._forward_step_counter += 1
+        self._record_diag_this_mb = bool(record_diag)
+        self._routing_v0_snap.clear()
 
-            # 2. Core visit=0 (first visit completely bypasses LoopAdapter).
-            core0_seg = plan.segments[1]
-            if recompute_active:
-                if context is None:
-                    def _core0_fn(hs: Tensor) -> Tensor:
-                        out_hs, _ = self._run_layer_range(
-                            core0_seg, plan, hs, None, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
-                        )
-                        return out_hs
+        ds_weights = self.loop_config.deep_supervision_weights
+        ds_active = bool(
+            ds_weights is not None
+            and self.loop_config.num_iters >= 2
+            and (self.decoder.training or self._allow_aux_in_eval)
+        )
+        aux_readouts: list[tuple[int, float, Tensor]] = []
+        zb_probe_hidden: Tensor | None = None
 
-                    x_cur = _reentrant_checkpoint_call(
-                        _core0_fn,
-                        anchor,
-                        seg=core0_seg,
-                        plan=plan,
-                        tp_size=self._tp_size,
-                        is_inner=False,
-                    )
-                else:
-                    def _core0_fn_ctx(hs: Tensor, ctx_t: Tensor) -> tuple[Tensor, Tensor]:
-                        return self._run_layer_range(
-                            core0_seg, plan, hs, ctx_t, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
-                        )
-
-                    x_cur, context = _reentrant_checkpoint_call(
-                        _core0_fn_ctx,
-                        anchor,
-                        context,
-                        seg=core0_seg,
-                        plan=plan,
-                        tp_size=self._tp_size,
-                        is_inner=False,
-                    )
-            else:
-                with loop_ctx_scope(visit=0, segment=core0_seg.name, in_recompute=False):
-                    x_cur, context = self._run_layer_range(
-                        core0_seg, plan, anchor, context, layer_kwargs, inner_checkpoint=False
-                    )
-
-            # 3. Core visits v = 1 .. T-1.
-            # Keep LoopAdapter entry gate and exit_gamma bridge OUTSIDE outer Core reentrant checkpoint so:
-            # (a) Z_t.requires_grad is guaranteed True,
-            # (b) Step 0 zero-bridge dL/dgamma is exact analytically without extra saved tensors, and
-            # (c) Core 32 layers recompute via reentrant tensor_parallel.checkpoint immune to MoE routing jitter.
-            for seg in plan.segments[2:-1]:
-                assert self.adapter is not None, "LoopAdapter missing for T >= 2"
-                if track_anchor_version and anchor._version != anchor_version:
-                    raise RuntimeError(
-                        "Loop invariant violated: Prelude anchor A was modified in-place during Core execution"
-                    )
-                visit = seg.visit
-                with loop_ctx_scope(visit=visit, segment=seg.name, in_recompute=False):
-                    z_in = self.adapter.compute_entry(anchor, x_cur, visit=visit, record_stats=record_diag)
+        try:
+            with loop_ctx_scope(active=True, in_recompute=False, visit=0, segment="prelude", plan=plan):
+                # 1. Prelude (layers 0..P-1, visit=0, executed once; A is read-only).
+                prelude_seg = plan.segments[0]
                 if recompute_active:
-                    if not z_in.requires_grad:
-                        raise RuntimeError(
-                            f"Loop invariant violated: Core visit {visit} entry tensor Z_t must have requires_grad=True"
-                        )
                     if context is None:
-                        def _core_v_fn(hs: Tensor, _seg: LoopSegmentSpec = seg) -> Tensor:
+                        def _prelude_fn(hs: Tensor) -> Tensor:
                             out_hs, _ = self._run_layer_range(
-                                _seg, plan, hs, None, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
+                                prelude_seg, plan, hs, None, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
                             )
                             return out_hs
 
-                        y_out = _reentrant_checkpoint_call(
-                            _core_v_fn,
-                            z_in,
-                            seg=seg,
+                        anchor = _reentrant_checkpoint_call(
+                            _prelude_fn,
+                            hidden_states,
+                            seg=prelude_seg,
                             plan=plan,
                             tp_size=self._tp_size,
                             is_inner=False,
                         )
                     else:
-                        def _core_v_fn_ctx(
-                            hs: Tensor, ctx_t: Tensor, _seg: LoopSegmentSpec = seg
-                        ) -> tuple[Tensor, Tensor]:
+                        def _prelude_fn_ctx(hs: Tensor, ctx_t: Tensor) -> tuple[Tensor, Tensor]:
                             return self._run_layer_range(
-                                _seg, plan, hs, ctx_t, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
+                                prelude_seg, plan, hs, ctx_t, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
                             )
 
-                        y_out, context = _reentrant_checkpoint_call(
-                            _core_v_fn_ctx,
-                            z_in,
+                        anchor, context = _reentrant_checkpoint_call(
+                            _prelude_fn_ctx,
+                            hidden_states,
                             context,
-                            seg=seg,
+                            seg=prelude_seg,
                             plan=plan,
                             tp_size=self._tp_size,
                             is_inner=False,
                         )
                 else:
-                    with loop_ctx_scope(visit=visit, segment=seg.name, in_recompute=False):
-                        y_out, context = self._run_layer_range(
-                            seg, plan, z_in, context, layer_kwargs, inner_checkpoint=False
+                    with loop_ctx_scope(visit=0, segment=prelude_seg.name, in_recompute=False):
+                        anchor, context = self._run_layer_range(
+                            prelude_seg, plan, hidden_states, context, layer_kwargs, inner_checkpoint=False
                         )
-                with loop_ctx_scope(visit=visit, segment=seg.name, in_recompute=False):
-                    x_cur = self.adapter.compute_exit(x_cur, y_out, visit=visit, record_stats=record_diag)
 
-            # 4. Coda (layers P+C..L-1, single final exit).
-            coda_seg = plan.segments[-1]
-            if recompute_active:
-                if context is None:
-                    def _coda_fn(hs: Tensor) -> Tensor:
-                        out_hs, _ = self._run_layer_range(
-                            coda_seg, plan, hs, None, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
+                # Snapshot Prelude anchor tensor version to catch any illegal in-place mutation of A
+                # (inference_mode tensors do not track version counters; skip safely in inference_mode, P2-2).
+                track_anchor_version = not torch.is_inference_mode_enabled()
+                anchor_version = anchor._version if track_anchor_version else None
+
+                # 2. Core visit=0 (first visit completely bypasses LoopAdapter).
+                core0_seg = plan.segments[1]
+                if recompute_active:
+                    if context is None:
+                        def _core0_fn(hs: Tensor) -> Tensor:
+                            out_hs, _ = self._run_layer_range(
+                                core0_seg, plan, hs, None, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
+                            )
+                            return out_hs
+
+                        x_cur = _reentrant_checkpoint_call(
+                            _core0_fn,
+                            anchor,
+                            seg=core0_seg,
+                            plan=plan,
+                            tp_size=self._tp_size,
+                            is_inner=False,
                         )
-                        return out_hs
+                    else:
+                        def _core0_fn_ctx(hs: Tensor, ctx_t: Tensor) -> tuple[Tensor, Tensor]:
+                            return self._run_layer_range(
+                                core0_seg, plan, hs, ctx_t, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
+                            )
 
-                    hidden_states = _reentrant_checkpoint_call(
-                        _coda_fn,
-                        x_cur,
-                        seg=coda_seg,
-                        plan=plan,
-                        tp_size=self._tp_size,
-                        is_inner=False,
-                    )
+                        x_cur, context = _reentrant_checkpoint_call(
+                            _core0_fn_ctx,
+                            anchor,
+                            context,
+                            seg=core0_seg,
+                            plan=plan,
+                            tp_size=self._tp_size,
+                            is_inner=False,
+                        )
                 else:
-                    def _coda_fn_ctx(hs: Tensor, ctx_t: Tensor) -> tuple[Tensor, Tensor]:
-                        return self._run_layer_range(
-                            coda_seg, plan, hs, ctx_t, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
+                    with loop_ctx_scope(visit=0, segment=core0_seg.name, in_recompute=False):
+                        x_cur, context = self._run_layer_range(
+                            core0_seg, plan, anchor, context, layer_kwargs, inner_checkpoint=False
                         )
 
-                    hidden_states, context = _reentrant_checkpoint_call(
-                        _coda_fn_ctx,
+                # Deep Supervision visit=0 readout (reuses physical Coda L40..47 + contraction + norm under fixed_segment).
+                if ds_active:
+                    assert ds_weights is not None
+                    x0_ver_before = x_cur._version if track_anchor_version else None
+                    h_aux_0 = self._run_aux_coda_readout(
                         x_cur,
                         context,
-                        seg=coda_seg,
+                        layer_kwargs,
+                        visit=0,
                         plan=plan,
-                        tp_size=self._tp_size,
-                        is_inner=False,
+                        recompute_active=recompute_active,
                     )
-            else:
-                with loop_ctx_scope(visit=coda_seg.visit, segment=coda_seg.name, in_recompute=False):
-                    hidden_states, context = self._run_layer_range(
-                        coda_seg, plan, x_cur, context, layer_kwargs, inner_checkpoint=False
+                    if track_anchor_version and x_cur._version != x0_ver_before:
+                        raise RuntimeError(
+                            "Loop Deep Supervision invariant violated: X_0 was mutated in-place during aux Coda readout"
+                        )
+                    aux_readouts.append((0, float(ds_weights[0]), h_aux_0))
+                elif (
+                    self.loop_config.diag_zero_bridge_probe
+                    and record_diag
+                    and self.loop_config.num_iters >= 2
+                ):
+                    with torch.no_grad():
+                        zb_probe_hidden = self._run_aux_coda_readout(
+                            x_cur.detach(),
+                            context.detach() if context is not None else None,
+                            layer_kwargs,
+                            visit=0,
+                            plan=plan,
+                            recompute_active=False,
+                        )
+
+                # 3. Core visits v = 1 .. T-1.
+                # Keep LoopAdapter entry gate and exit_gamma bridge OUTSIDE outer Core reentrant checkpoint so:
+                # (a) Z_t.requires_grad is guaranteed True,
+                # (b) Step 0 zero-bridge dL/dgamma is exact analytically without extra saved tensors, and
+                # (c) Core 32 layers recompute via reentrant tensor_parallel.checkpoint immune to MoE routing jitter.
+                for seg in plan.segments[2:-1]:
+                    assert self.adapter is not None, "LoopAdapter missing for T >= 2"
+                    if track_anchor_version and anchor._version != anchor_version:
+                        raise RuntimeError(
+                            "Loop invariant violated: Prelude anchor A was modified in-place during Core execution"
+                        )
+                    visit = seg.visit
+                    with loop_ctx_scope(visit=visit, segment=seg.name, in_recompute=False):
+                        z_in = self.adapter.compute_entry(anchor, x_cur, visit=visit, record_stats=record_diag)
+                    if recompute_active:
+                        if not z_in.requires_grad:
+                            raise RuntimeError(
+                                f"Loop invariant violated: Core visit {visit} entry tensor Z_t must have requires_grad=True"
+                            )
+                        if context is None:
+                            def _core_v_fn(hs: Tensor, _seg: LoopSegmentSpec = seg) -> Tensor:
+                                out_hs, _ = self._run_layer_range(
+                                    _seg, plan, hs, None, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
+                                )
+                                return out_hs
+
+                            y_out = _reentrant_checkpoint_call(
+                                _core_v_fn,
+                                z_in,
+                                seg=seg,
+                                plan=plan,
+                                tp_size=self._tp_size,
+                                is_inner=False,
+                            )
+                        else:
+                            def _core_v_fn_ctx(
+                                hs: Tensor, ctx_t: Tensor, _seg: LoopSegmentSpec = seg
+                            ) -> tuple[Tensor, Tensor]:
+                                return self._run_layer_range(
+                                    _seg, plan, hs, ctx_t, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
+                                )
+
+                            y_out, context = _reentrant_checkpoint_call(
+                                _core_v_fn_ctx,
+                                z_in,
+                                context,
+                                seg=seg,
+                                plan=plan,
+                                tp_size=self._tp_size,
+                                is_inner=False,
+                            )
+                    else:
+                        with loop_ctx_scope(visit=visit, segment=seg.name, in_recompute=False):
+                            y_out, context = self._run_layer_range(
+                                seg, plan, z_in, context, layer_kwargs, inner_checkpoint=False
+                            )
+                    with loop_ctx_scope(visit=visit, segment=seg.name, in_recompute=False):
+                        x_cur = self.adapter.compute_exit(x_cur, y_out, visit=visit, record_stats=record_diag)
+
+                    if ds_active and visit < self.loop_config.num_iters - 1:
+                        assert ds_weights is not None
+                        h_aux_v = self._run_aux_coda_readout(
+                            x_cur,
+                            context,
+                            layer_kwargs,
+                            visit=visit,
+                            plan=plan,
+                            recompute_active=recompute_active,
+                        )
+                        aux_readouts.append((visit, float(ds_weights[visit]), h_aux_v))
+
+                # 4. Coda (layers P+C..L-1, final exit; MTP attaches ONLY to this final output).
+                coda_seg = plan.segments[-1]
+                if recompute_active:
+                    if context is None:
+                        def _coda_fn(hs: Tensor) -> Tensor:
+                            out_hs, _ = self._run_layer_range(
+                                coda_seg, plan, hs, None, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
+                            )
+                            return out_hs
+
+                        hidden_states = _reentrant_checkpoint_call(
+                            _coda_fn,
+                            x_cur,
+                            seg=coda_seg,
+                            plan=plan,
+                            tp_size=self._tp_size,
+                            is_inner=False,
+                        )
+                    else:
+                        def _coda_fn_ctx(hs: Tensor, ctx_t: Tensor) -> tuple[Tensor, Tensor]:
+                            return self._run_layer_range(
+                                coda_seg, plan, hs, ctx_t, layer_kwargs, inner_checkpoint=plan.inner_checkpoint
+                            )
+
+                        hidden_states, context = _reentrant_checkpoint_call(
+                            _coda_fn_ctx,
+                            x_cur,
+                            context,
+                            seg=coda_seg,
+                            plan=plan,
+                            tp_size=self._tp_size,
+                            is_inner=False,
+                        )
+                else:
+                    with loop_ctx_scope(visit=coda_seg.visit, segment=coda_seg.name, in_recompute=False):
+                        hidden_states, context = self._run_layer_range(
+                            coda_seg, plan, x_cur, context, layer_kwargs, inner_checkpoint=False
+                        )
+
+            if aux_readouts or zb_probe_hidden is not None:
+                primary_w = float(ds_weights[-1]) if (ds_active and ds_weights is not None) else 1.0
+                publish_pending_loop_readouts(
+                    PendingLoopReadouts(
+                        aux_readouts=tuple(aux_readouts),
+                        primary_weight=primary_w,
+                        primary_visit=self.loop_config.num_iters - 1,
+                        zero_bridge_probe_hidden=zb_probe_hidden,
                     )
+                )
+        finally:
+            self._routing_v0_snap.clear()
+            self._record_diag_this_mb = False
 
         return hidden_states
 
