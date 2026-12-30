@@ -77,7 +77,9 @@ def test_compute_trainer_env_vars_namespaces_tms_disk_backup_dir(tmp_path: Path,
     }
 
 
-@pytest.mark.parametrize("bad_id", [None, "", "   ", "../critic", "a/b", "a\\b", ".hidden", "bad id"])
+@pytest.mark.parametrize(
+    "bad_id", [None, "", "   ", "actor\n", "actor\r", "../critic", "a/b", "a\\b", ".hidden", "bad id"]
+)
 def test_invalid_trainer_id_rejected_in_both_nvme_entrypoints(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_id
 ):
@@ -113,6 +115,8 @@ def test_critic_cannot_fallback_to_actor_when_trainer_id_omitted(tmp_path: Path,
         dbt.optimizer_state_dir_root(SimpleNamespace(offload_train_disk_dir=str(tmp_path), use_critic=True))
     with pytest.raises(ValueError):
         dbt.optimizer_state_dir_root(SimpleNamespace(offload_train_disk_dir=str(tmp_path), role="critic"))
+    with pytest.raises(ValueError):
+        dbt.optimizer_state_dir_root(SimpleNamespace(offload_train_disk_dir=str(tmp_path), trainer_role="critic"))
 
     fake_so = tmp_path / "libtms.so"
     fake_so.write_bytes(b"TMS_INIT_ENABLE_DISK_BACKUP")
@@ -137,24 +141,37 @@ def test_critic_cannot_fallback_to_actor_when_trainer_id_omitted(tmp_path: Path,
 
 
 def test_megatron_config_id_validation_raises_value_error_even_under_dash_o():
+    import ast
     import os
     import subprocess
 
-    repo_root = str(Path(__file__).resolve().parents[3])
+    repo_root = Path(__file__).resolve().parents[3]
+    mc_path = repo_root / "miles" / "backends" / "megatron_utils" / "megatron_config.py"
+    tree = ast.parse(mc_path.read_text(encoding="utf-8"))
+    bare_asserts = [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Assert)]
+    assert bare_asserts == [], f"megatron_config.py still has bare asserts on lines {bare_asserts}"
+
     script = (
-        "import sys; sys.path.insert(0, " + repr(repo_root) + ")\n"
+        "import sys; from types import SimpleNamespace\n"
+        "sys.path.insert(0, " + repr(str(repo_root)) + ")\n"
         "from miles.backends.megatron_utils.megatron_config import (\n"
-        "    _assert_valid_trainer_ids, _assert_valid_ids, _assert_no_reserved_model_id\n"
+        "    _assert_valid_trainer_ids, _assert_no_declared_critic, CRITIC_ROLE\n"
         ")\n"
-        "for bad in (['actor', 'actor'], [''], ['../critic'], ['a/b'], ['a' * 100]):\n"
+        "for bad in (['actor', 'actor'], [''], ['actor\\n'], ['../critic'], ['a/b'], ['a' * 100]):\n"
         "    try:\n"
         "        _assert_valid_trainer_ids(bad)\n"
         "    except ValueError:\n"
         "        pass\n"
         "    else:\n"
         "        raise RuntimeError(f'failed to reject {bad!r} under -O')\n"
+        "try:\n"
+        "    _assert_no_declared_critic(SimpleNamespace(trainers=[SimpleNamespace(model_id='m1', role=CRITIC_ROLE)]))\n"
+        "except ValueError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise RuntimeError('failed to reject declared critic under -O')\n"
         "print('DASH_O_VALIDATION_OK')\n"
     )
-    env = {**os.environ, "PYTHONPATH": repo_root}
+    env = {**os.environ, "PYTHONPATH": str(repo_root)}
     proc = subprocess.run([sys.executable, "-O", "-c", script], env=env, capture_output=True, text=True, check=True)
     assert "DASH_O_VALIDATION_OK" in proc.stdout

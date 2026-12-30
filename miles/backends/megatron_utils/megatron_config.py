@@ -209,7 +209,8 @@ class MegatronArgsNamespace(EnhancedArgparseNamespace):
     )
 
     def __init__(self, *, backend_name: Literal["megatron"] = "megatron", **values: Any) -> None:
-        assert backend_name == "megatron", f"Invalid Megatron backend name: {backend_name!r}"
+        if backend_name != "megatron":
+            raise ValueError(f"Invalid Megatron backend name: {backend_name!r}")
         super().__init__(backend_name=backend_name, **values)
 
 
@@ -289,12 +290,12 @@ def _compute_trainers(args: Namespace) -> list[MegatronTrainerConfig]:
     else:
         _assert_no_declared_critic(raw)
         trainers = [MegatronTrainerConfig.resolve(raw=t, actor_index=i) for i, t in enumerate(raw.trainers)]
-        assert trainers, "--megatron-config must declare at least one trainer"
+        if not trainers:
+            raise ValueError("--megatron-config must declare at least one trainer")
 
     if args.use_critic:
-        assert (
-            len({trainer.model_id for trainer in trainers}) == 1
-        ), "training several policy models does not support --use-critic"
+        if len({trainer.model_id for trainer in trainers}) != 1:
+            raise ValueError("training several policy models does not support --use-critic")
         trainers = [*trainers, _compute_critic_trainer(args, policy=trainers[0])]
 
     return trainers
@@ -336,11 +337,12 @@ def _resolve_raw_megatron_config(value: str | None) -> "_RawMegatronConfig | Non
 def _assert_no_declared_critic(raw: "_RawMegatronConfig") -> None:
     # TODO: accept a declared critic once the critic overrides are applied to it too, not only to a synthesized one
     declared = [t.model_id for t in raw.trainers if t.role == CRITIC_ROLE]
-    assert not declared, (
-        f"--megatron-config declares a critic for {declared}, which is not supported yet: the critic "
-        f"checkpoint, learning rate and neutralized knobs are only applied to the critic the run "
-        f"synthesizes itself from --use-critic"
-    )
+    if declared:
+        raise ValueError(
+            f"--megatron-config declares a critic for {declared}, which is not supported yet: the critic "
+            f"checkpoint, learning rate and neutralized knobs are only applied to the critic the run "
+            f"synthesizes itself from --use-critic"
+        )
 
 
 # ---------------------------- per policy args -----------------------------
@@ -353,17 +355,19 @@ _ROLLOUT_SHARED_ARGS: frozenset[str] = frozenset(
 
 def compute_trainer_args(args: Namespace, trainer: MegatronTrainerConfig) -> Namespace:
     # TODO: support policies with different global batch sizes.
-    assert "global_batch_size" not in trainer.overrides, (
-        f"--megatron-config trainer {trainer.trainer_id!r} overrides global_batch_size; every policy has to "
-        f"share the run's"
-    )
+    if "global_batch_size" in trainer.overrides:
+        raise ValueError(
+            f"--megatron-config trainer {trainer.trainer_id!r} overrides global_batch_size; every policy has to "
+            f"share the run's"
+        )
 
     # TODO: let policies differ in these once the rollout side reads per-trainer arguments.
     forbidden = _ROLLOUT_SHARED_ARGS & set(trainer.overrides)
-    assert not forbidden, (
-        f"--megatron-config trainer {trainer.trainer_id!r} overrides {sorted(forbidden)}; every policy has to "
-        f"share the run's rollout arguments"
-    )
+    if forbidden:
+        raise ValueError(
+            f"--megatron-config trainer {trainer.trainer_id!r} overrides {sorted(forbidden)}; every policy has to "
+            f"share the run's rollout arguments"
+        )
 
     ans = copy.deepcopy(args)
     ans.trainer_id = trainer.trainer_id
@@ -373,10 +377,11 @@ def compute_trainer_args(args: Namespace, trainer: MegatronTrainerConfig) -> Nam
 
     overrides = resolve_custom_function_overrides(trainer.overrides, args=args)
     for key, value in overrides.items():
-        assert hasattr(ans, key), (  # config-access-exempt: attribute selected at runtime from key
-            f"--megatron-config trainer {trainer.trainer_id!r} overrides {key!r}, which this run's argument "
-            f"parser does not know"
-        )
+        if not hasattr(ans, key):  # config-access-exempt: attribute selected at runtime from key
+            raise ValueError(
+                f"--megatron-config trainer {trainer.trainer_id!r} overrides {key!r}, which this run's argument "
+                f"parser does not know"
+            )
         setattr(ans, key, value)
 
     _apply_critical_derived_overrides(ans, base=args, trainer=trainer)
@@ -426,7 +431,8 @@ def _apply_critical_derived_overrides(ans: Namespace, *, base: Namespace, traine
 def resolve_mtp_num_layers(args: Namespace) -> None:
     """Keep the model's MTP layers only under --enable-mtp-training, since Megatron trains every MTP layer it builds."""
     if args.enable_mtp_training:
-        assert args.mtp_num_layers, "--enable-mtp-training needs --mtp-num-layers > 0 to build the MTP layers"
+        if not args.mtp_num_layers:
+            raise ValueError("--enable-mtp-training needs --mtp-num-layers > 0 to build the MTP layers")
         return
     if args.mtp_num_layers:
         logger.info(
