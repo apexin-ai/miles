@@ -240,9 +240,12 @@ def compute_trainer_env_vars(args, ctx: WorkerLaunchContext, *, fp8_scales: str)
             env_vars["TMS_INIT_ENABLE_CPU_BACKUP"] = "0"
             env_vars["TMS_INIT_ENABLE_DISK_BACKUP"] = "1"
             env_vars["TMS_DISK_BACKUP_CHUNK_MB"] = str(args.offload_train_disk_chunk_mb)
+            from miles.utils.disk_backed_tensor import validate_trainer_id
+
+            trainer_id = validate_trainer_id(args, allow_legacy_omitted_actor=False)
             env_vars["TMS_DISK_BACKUP_DIR"] = os.path.join(
                 args.offload_train_disk_dir,
-                args.trainer_id,
+                trainer_id,
                 f"cell{format_name_index(ctx.cell_index)}_rank{format_name_index(ctx.worker_in_cell_index)}",
             )
         else:

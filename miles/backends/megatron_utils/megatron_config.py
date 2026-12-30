@@ -251,10 +251,11 @@ class MegatronConfig(FrozenStrictBaseModel):
     @pydantic.model_validator(mode="after")
     def _validate_one_actor_per_model(self) -> "MegatronConfig":
         actor_model_ids = [t.model_id for t in self.trainers if t.role == ACTOR_ROLE]
-        assert len(set(actor_model_ids)) == len(actor_model_ids), (
-            f"--megatron-config declares several actors for the same model id ({actor_model_ids}); the run "
-            f"keys its trainers by model id, so all but the last one would be launched and then ignored"
-        )
+        if len(set(actor_model_ids)) != len(actor_model_ids):
+            raise ValueError(
+                f"--megatron-config declares several actors for the same model id ({actor_model_ids}); the run "
+                f"keys its trainers by model id, so all but the last one would be launched and then ignored"
+            )
         return self
 
     @property
@@ -506,31 +507,39 @@ def has_hf_checkpoint(load_dir: str | None) -> bool:
 
 
 def _assert_valid_trainer_ids(trainer_ids: list[str]) -> None:
-    assert len(set(trainer_ids)) == len(trainer_ids), (
-        f"--megatron-config trainer ids must be unique, got {trainer_ids}; a trainer id addresses one trainer "
-        f"controller and its engine pool, so two entries sharing it would land in the same pool"
-    )
+    if len(set(trainer_ids)) != len(trainer_ids):
+        raise ValueError(
+            f"--megatron-config trainer ids must be unique, got {trainer_ids}; a trainer id addresses one trainer "
+            f"controller and its engine pool, so two entries sharing it would land in the same pool"
+        )
     _assert_valid_ids(trainer_ids, kind="trainer")
 
     too_long_trainer_ids = [trainer_id for trainer_id in trainer_ids if len(trainer_id) > TRAINER_ID_MAX_LENGTH]
-    assert not too_long_trainer_ids, (
-        f"--megatron-config trainer ids {too_long_trainer_ids} are longer than {TRAINER_ID_MAX_LENGTH} "
-        f"characters; shorten them"
-    )
+    if too_long_trainer_ids:
+        raise ValueError(
+            f"--megatron-config trainer ids {too_long_trainer_ids} are longer than {TRAINER_ID_MAX_LENGTH} "
+            f"characters; shorten them"
+        )
 
 
 def _assert_no_reserved_model_id(model_ids: list[str]) -> None:
-    assert (
-        RESERVED_MODEL_ID not in model_ids
-    ), f"--megatron-config declares the model id {RESERVED_MODEL_ID!r}, which names the shared eval rollouts"
+    if RESERVED_MODEL_ID in model_ids:
+        raise ValueError(
+            f"--megatron-config declares the model id {RESERVED_MODEL_ID!r}, which names the shared eval rollouts"
+        )
 
 
 def _assert_valid_ids(ids: list[str], *, kind: str) -> None:
-    bad_ids = [identifier for identifier in ids if MODEL_ID_PATTERN.match(identifier) is None]
-    assert not bad_ids, (
-        f"--megatron-config {kind} ids {bad_ids} are not usable as Kubernetes pool names or path components: "
-        f"each must match {MODEL_ID_PATTERN.pattern}"
-    )
+    bad_ids = [
+        identifier
+        for identifier in ids
+        if not isinstance(identifier, str) or MODEL_ID_PATTERN.match(identifier) is None
+    ]
+    if bad_ids:
+        raise ValueError(
+            f"--megatron-config {kind} ids {bad_ids} are not usable as Kubernetes pool names or path components: "
+            f"each must match {MODEL_ID_PATTERN.pattern}"
+        )
 
 
 # ---------------------------- override coercion -----------------------------

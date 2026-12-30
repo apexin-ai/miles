@@ -7,10 +7,37 @@ hitting its memory limit, and an unlinked file leaves nothing behind when the ru
 import ctypes
 import errno
 import os
+import re
 import shutil
 import tempfile
 
 import torch
+
+_TRAINER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+
+
+def validate_trainer_id(args, *, allow_legacy_omitted_actor: bool = False) -> str:
+    """Return a validated single-component trainer_id safe for NVMe directory namespacing.
+
+    Never uses bare `assert` (so `python3 -O` cannot bypass it), never silently falls back to
+    `"actor"` for critic or malformed inputs, and rejects path separators or traversal components.
+    """
+    if not hasattr(args, "trainer_id"):
+        if (
+            allow_legacy_omitted_actor
+            and not getattr(args, "use_critic", False)  # config-access-exempt: standalone test stubs
+            and getattr(args, "role", None) != "critic"  # config-access-exempt: standalone test stubs
+        ):
+            return "actor"
+        raise ValueError("Missing args.trainer_id for disk offload directory isolation")
+
+    trainer_id = getattr(args, "trainer_id")  # config-access-exempt: validated explicitly below
+    if not isinstance(trainer_id, str) or not trainer_id or ".." in trainer_id or _TRAINER_ID_RE.match(trainer_id) is None:
+        raise ValueError(
+            f"Invalid trainer_id {trainer_id!r} for disk offload directory isolation; "
+            f"must match {_TRAINER_ID_RE.pattern} without '..'"
+        )
+    return trainer_id
 
 
 def reserve_file(fd: int, nbytes: int) -> None:
@@ -67,9 +94,7 @@ def flush_mapping(tensor: torch.Tensor) -> int:
 
 
 def optimizer_state_dir_root(args) -> str:
-    trainer_id = (
-        getattr(args, "trainer_id", None) or "actor"
-    )  # config-access-exempt: standalone test stubs may omit trainer_id
+    trainer_id = validate_trainer_id(args, allow_legacy_omitted_actor=True)
     return os.path.join(args.offload_train_disk_dir, "optimizer_state", trainer_id)
 
 
