@@ -4,7 +4,7 @@ import re
 import shutil
 import sys
 from collections.abc import Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -161,7 +161,19 @@ def load_checkpoint(
             assert_linear_attn_checkpoint_is_current(checkpoint_path)
         elif not has_local_checkpoint_manager and _has_replicated_gdn(ddp_model):
             assert_checkpoint_has_replicated_gdn_layout(checkpoint_path)
-        with safe_globals([MegatronArgsNamespace]), args.backend.mutable():
+        use_v41_base_dcp_init = bool(args.dsv41_init_from_base_dcp)
+        if use_v41_base_dcp_init:
+            if has_local_checkpoint_manager or not is_release_checkpoint(load_path, ckpt_step):
+                raise ValueError(
+                    "--dsv41-init-from-base-dcp is strictly forbidden on trained resume checkpoints "
+                    f"(load={load_path!r}, ckpt_step={ckpt_step!r}); trained resume requires 0 missing keys."
+                )
+            if not args.backend.finetune:
+                raise ValueError("--dsv41-init-from-base-dcp requires --finetune (base release init only)")
+            load_guard = _hide_v41_base_dcp_whitelist(ddp_model)
+        else:
+            load_guard = nullcontext()
+        with safe_globals([MegatronArgsNamespace]), args.backend.mutable(), load_guard:
             result_iteration, _ = _load_checkpoint_megatron(
                 ddp_model=ddp_model,
                 optimizer=optimizer,
@@ -169,6 +181,10 @@ def load_checkpoint(
                 checkpointing_context=checkpointing_context,
                 skip_load_to_model_and_opt=skip_load_to_model_and_opt,
             )
+        if use_v41_base_dcp_init:
+            from miles_plugins.models.deepseek_v4_1.multimodal import load_missing_v41_buffers_from_hf
+
+            load_missing_v41_buffers_from_hf(ddp_model, args.hf_checkpoint)
         if ckpt_step is not None and not args.backend.finetune and result_iteration != ckpt_step:
             raise ValueError(f"Requested checkpoint step {ckpt_step}, but Megatron loaded step {result_iteration}")
         restored_trained_iteration = not args.backend.finetune
@@ -301,6 +317,27 @@ def _is_megatron_checkpoint(path: str | Path) -> bool:
     return (Path(path) / "latest_checkpointed_iteration.txt").is_file() or bool(
         re.fullmatch(r"iter_\d{7}", Path(path).name)
     )
+
+
+@contextmanager
+def _hide_v41_base_dcp_whitelist(ddp_model):
+    """Hide ONLY the Step-0-verified 306 Base-DCP-missing V4.1 keys (266 visual.* + 40 expert_bias_vl)
+    during strict Megatron DCP load so language weights stay 100% strict=True."""
+    hidden_visual = []
+    hidden_bias_vl = []
+    for chunk in unwrap_model(ddp_model):
+        if "visual" in chunk._modules:
+            hidden_visual.append((chunk, chunk._modules.pop("visual")))
+        for module in chunk.modules():
+            if "expert_bias_vl" in module._buffers:
+                hidden_bias_vl.append((module, module._buffers.pop("expert_bias_vl")))
+    try:
+        yield
+    finally:
+        for chunk, visual in hidden_visual:
+            chunk.add_module("visual", visual)
+        for module, buf in hidden_bias_vl:
+            module._buffers["expert_bias_vl"] = buf
 
 
 @contextmanager

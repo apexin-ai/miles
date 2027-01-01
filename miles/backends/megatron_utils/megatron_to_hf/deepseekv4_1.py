@@ -1,5 +1,6 @@
 import re
 
+from miles.backends.training_utils.weight_update.hf_passthrough import PassthroughGroup, register_hf_export_passthrough
 
 from .deepseekv4 import _packed_alphas
 
@@ -93,3 +94,32 @@ def convert_deepseekv4_1_to_hf(args, name, param):
     if rest in direct_names:
         return [(f"{prefix}.{direct_names[rest]}", param)]
     raise ValueError(f"Unknown parameter name: {name}")
+
+
+def _dsv41_hf_export_passthrough(args) -> dict[str, PassthroughGroup]:
+    """DeepSeek-V4.1-Flash-1214 Base HF passthrough groups (verified by Step 0 96,085-key inventory)."""
+    return {
+        "engram_embed": PassthroughGroup(
+            r"layers\.\d+\.engram\.embed\.(?:weight|scale)",
+            only_if_absent=False,
+        ),
+        "mtp": PassthroughGroup(
+            r"mtp\..+",
+            only_if_absent=False,
+        ),
+        "dsa_indexer": PassthroughGroup(
+            r"layers\.\d+\.attn\.indexer\..+",
+            only_if_absent=True,
+        ),
+        "router_bias": PassthroughGroup(
+            r"layers\.\d+\.ffn\.gate\.bias(?:_vl)?",
+            only_if_absent=True,
+        ),
+        "visual": PassthroughGroup(
+            r"(?:vision|aligner)\..+|image_(?:start|end|newline)",
+            only_if_absent=True,
+        ),
+    }
+
+
+register_hf_export_passthrough("deepseek_v41", _dsv41_hf_export_passthrough)

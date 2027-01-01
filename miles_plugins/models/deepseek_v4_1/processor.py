@@ -21,10 +21,14 @@ class DeepSeekV41Processor:
         self.image_token = self.tokenizer.convert_ids_to_tokens(self.image_token_id)
 
     def extract_media(self, messages):
+        if isinstance(messages, str) or messages is None:
+            return {"images": []}
         images = []
         for message in messages:
-            content = message.get("content", "")
-            if isinstance(content, str):
+            if not isinstance(message, dict):
+                continue
+            content = message.get("content")
+            if content is None or isinstance(content, str):
                 continue
             for part in content:
                 if part["type"] == "text":
@@ -38,7 +42,10 @@ class DeepSeekV41Processor:
         normalized = deepcopy(messages)
         image_iter = iter(images or [])
         for message in normalized:
-            content = message.get("content", "")
+            content = message.get("content")
+            if content is None:
+                message["content"] = ""
+                continue
             if isinstance(content, str):
                 if "<image>" not in content:
                     continue

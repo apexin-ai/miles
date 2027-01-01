@@ -187,11 +187,13 @@ def _build_messages(data: dict, prompt_key: str, as_conversation: bool, multimod
         for type_name, data_key in multimodal_keys.items():
             mt = MultimodalTypes.get(type_name)
             if mt:
-                multimodals[mt.placeholder] = (mt, list(data.get(data_key)))
+                multimodals[mt.placeholder] = (mt, list(data.get(data_key) or []))
 
         pattern = "(" + "|".join(re.escape(p) for p in multimodals.keys()) + ")"
 
         for message in prompt:
+            if message.get("content") is None:
+                message["content"] = ""
             if isinstance(message["content"], str):
                 content_list = []
                 for segment in re.split(pattern, message["content"]):

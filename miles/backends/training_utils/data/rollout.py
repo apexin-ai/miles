@@ -1,5 +1,6 @@
-import os
 import logging
+import math
+import os
 from argparse import Namespace
 from collections.abc import Callable, Sequence
 
@@ -85,18 +86,27 @@ def get_rollout_data(
         ]
 
     if args.qkv_format == "bshd":
-        # TODO: micro-batch wise dynamic, possibly move to @data.py:get_data_iterator
-        max_seq_len = max(rollout_data["total_lengths"])
-
-        # pad to reduce memory fragmentation and maybe make the computation faster
-        pad_size = parallel_state.tp.size * args.data_pad_size_multiplier
+        tp_pad = parallel_state.tp.size * args.data_pad_size_multiplier
         max_compress_ratio = max(args.backend.compress_ratios) if args.backend.compress_ratios else 0
-        if max_compress_ratio:
-            local_seqlen_multiple = max_compress_ratio * (2 if parallel_state.cp.size > 1 else 1)
-            pad_size = max(pad_size, local_seqlen_multiple * parallel_state.cp.size)
-        max_seq_len = (max_seq_len + pad_size - 1) // pad_size * pad_size
-
-        rollout_data["max_seq_lens"] = [max_seq_len] * len(rollout_data["tokens"])
+        if args.bshd_per_microbatch_pad:
+            # Opt-in micro-batch-wise alignment (required by DeepSeek-V4.1 BSHD/MBS=1):
+            # pad_unit = lcm(TP * pad_mult, 2 * CP * max_compress_ratio) when compressed KV is present.
+            if max_compress_ratio:
+                cp_compress_mult = 2 * parallel_state.cp.size * max_compress_ratio
+                pad_unit = math.lcm(tp_pad, cp_compress_mult)
+            else:
+                pad_unit = math.lcm(tp_pad, parallel_state.cp.size)
+            rollout_data["max_seq_lens"] = [
+                (length + pad_unit - 1) // pad_unit * pad_unit for length in rollout_data["total_lengths"]
+            ]
+        else:
+            max_seq_len = max(rollout_data["total_lengths"])
+            pad_size = tp_pad
+            if max_compress_ratio:
+                local_seqlen_multiple = max_compress_ratio * (2 if parallel_state.cp.size > 1 else 1)
+                pad_size = max(pad_size, local_seqlen_multiple * parallel_state.cp.size)
+            max_seq_len = (max_seq_len + pad_size - 1) // pad_size * pad_size
+            rollout_data["max_seq_lens"] = [max_seq_len] * len(rollout_data["tokens"])
 
     # Full-response SGLang OPD fields share rollout CP slicing but retain float32 precision.
     for key in ("rollout_log_probs", "teacher_log_probs", "opd_reverse_kl"):
@@ -247,7 +257,7 @@ def get_batch(
     cp_size = parallel_state.cp.size
 
     if qkv_format == "bshd":
-        max_seqlen = batch["max_seq_lens"][0]
+        max_seqlen = max(batch["max_seq_lens"])
         assert max([t.size(0) for t in tokens]) <= max_seqlen
 
         if allgather_cp:

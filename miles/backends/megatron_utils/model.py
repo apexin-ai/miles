@@ -150,11 +150,17 @@ def _is_muon_optimizer(optimizer: str | None) -> bool:
 
 
 _QWEN38_VISION_PROVIDER = "miles_plugins.models.qwen3_8_next.vision.get_qwen38_vision_model_provider"
+_DSV41_VISION_PROVIDER = "miles_plugins.models.deepseek_v4_1.multimodal.deepseek_v41_vlm_model_provider"
 
 
 def _uses_qwen38_vision(args: TrainerConfig) -> bool:
     provider = args.custom_model_provider_path
     return getattr(provider, "path", provider) == _QWEN38_VISION_PROVIDER
+
+
+def _uses_dsv41_vision(args: TrainerConfig) -> bool:
+    provider = args.custom_model_provider_path
+    return getattr(provider, "path", provider) == _DSV41_VISION_PROVIDER  # config-access-exempt: ImportedValue or str
 
 
 def _qwen38_vision_config_overrides(args: TrainerConfig, config: OptimizerConfig, model) -> dict | None:
@@ -239,6 +245,10 @@ def setup_model_and_optimizer(
         from miles_plugins.models.qwen3_8_next.vision_grad_sync import defer_vision_bucket_groups
 
         defer_vision_bucket_groups(model)  # with --overlap-grad-reduce: vision bucket groups at finish_grad_sync
+    elif _uses_dsv41_vision(args):
+        from miles_plugins.models.deepseek_v4_1.vision_grad_sync import defer_vision_bucket_groups
+
+        defer_vision_bucket_groups(model)  # with --overlap-grad-reduce: DSV41 vision bucket groups at finish_grad_sync
     grad_ready_check.install(model)  # with --overlap-grad-reduce: fail closed on reports after issue / count drift
     f8_guard.install(model)  # with --overlap-grad-reduce: per-bucket norms, written-after-issue check, alerts
     ddp_trace.install(model)  # Q38_DDP_TRACE=<dir> only; after the bucket groups' final wrapping

@@ -44,10 +44,49 @@ class Dsv4MegatronPluginsConfig(BaseConfig):
         str,
         Arg(
             choices=["none", "projector", "full"],
-            help="V4.1 visual scope; requires the multimodal model provider and an image SFT dataset.",
+            help="V4.1 visual scope; requires the multimodal model provider.",
         ),
     ] = "none"
+    dsv41_vision_data: A[
+        str,
+        Arg(
+            choices=["image", "text", "mixed"],
+            help=(
+                "What the V4.1 SFT dataset holds. image: every sample has images. text: no sample has images "
+                "(requires --dsv41-vision-trainable none). mixed: each micro-batch may hold images or pure text."
+            ),
+        ),
+    ] = "image"
     dsv41_vision_recompute: A[bool, Arg(help="Recompute trainable ViT blocks.")] = False
+    dsv41_vision_outer_checkpoint: A[
+        bool,
+        Arg(
+            help=(
+                "Wrap each image's full ViT + Aligner tower forward in an outer non-reentrant "
+                "torch.utils.checkpoint.checkpoint (0 detach), bounding multi-image activation retention "
+                "to O(images * (raw_patches + output)) while preserving full visual gradients."
+            )
+        ),
+    ] = False
+    dsv41_init_from_base_dcp: A[
+        bool,
+        Arg(
+            help=(
+                "Strict base-DCP initialization mode for DeepSeek-V4.1-Flash-1214_torch_dist release checkpoints: "
+                "hides ONLY the Step-0-verified 306 missing keys (266 visual.* + 40 expert_bias_vl) during "
+                "strict Megatron DCP load and populates them from read-only --hf-checkpoint. Refused on trained resume."
+            )
+        ),
+    ] = False
+    bshd_per_microbatch_pad: A[
+        bool,
+        Arg(
+            help=(
+                "Opt-in micro-batch-wise padding under --qkv-format bshd (micro_batch_size=1), rounding each "
+                "micro-batch to lcm(TP * pad_mult, 2 * CP * max_compress_ratio) instead of rollout-batch max."
+            )
+        ),
+    ] = False
     dsv41_freeze_language: A[
         bool,
         Arg(help="Freeze language parameters before DDP/optimizer construction for a vision-only control."),

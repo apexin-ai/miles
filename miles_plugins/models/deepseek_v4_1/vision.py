@@ -152,13 +152,14 @@ class Aligner(nn.Module):
 
 
 class DeepSeekV41Visual(nn.Module):
-    def __init__(self, config, language_size, *, recompute=False):
+    def __init__(self, config, language_size, *, recompute=False, outer_checkpoint=False):
         super().__init__()
         self.vision = VisionTower(config, recompute=recompute)
         self.aligner = Aligner(config, language_size)
         self.image_start = nn.Parameter(torch.zeros(language_size))
         self.image_end = nn.Parameter(torch.zeros(language_size))
         self.image_newline = nn.Parameter(torch.zeros(language_size))
+        self.outer_checkpoint = bool(outer_checkpoint)
 
     def set_trainable_scope(self, scope, *, sequence_parallel=False):
         if scope not in ("none", "projector", "full"):
@@ -168,26 +169,40 @@ class DeepSeekV41Visual(nn.Module):
             # Megatron sums the partial gradients from TP-local sequence slices.
             param.sequence_parallel = sequence_parallel
         self.vision.recompute = self.vision.recompute and scope == "full"
+        self.outer_checkpoint = self.outer_checkpoint and scope != "none"
+
+    def _forward_single_image_tower(self, img_patches, height, width):
+        features = self.aligner(self.vision(img_patches, height, width), height, width)
+        rows = (height + self.aligner.ratio - 1) // self.aligner.ratio
+        cols = (width + self.aligner.ratio - 1) // self.aligner.ratio
+        features = features.reshape(rows, cols, -1)
+        newline = self.image_newline.expand(rows, 1, -1)
+        return torch.cat(
+            (
+                self.image_start[None],
+                torch.cat((features, newline), dim=1).flatten(0, 1),
+                self.image_end[None],
+            ),
+            dim=0,
+        )
 
     def forward(self, patches, grids):
         outputs, offset = [], 0
+        use_outer = self.outer_checkpoint and self.training and torch.is_grad_enabled()
         for height, width in grids.tolist():
             count = height * width
-            features = self.aligner(self.vision(patches[offset : offset + count], height, width), height, width)
-            rows = (height + self.aligner.ratio - 1) // self.aligner.ratio
-            cols = (width + self.aligner.ratio - 1) // self.aligner.ratio
-            features = features.reshape(rows, cols, -1)
-            newline = self.image_newline.expand(rows, 1, -1)
-            outputs.append(
-                torch.cat(
-                    (
-                        self.image_start[None],
-                        torch.cat((features, newline), dim=1).flatten(0, 1),
-                        self.image_end[None],
-                    ),
-                    dim=0,
+            img_patches = patches[offset : offset + count]
+            if use_outer:
+                out = checkpoint(
+                    self._forward_single_image_tower,
+                    img_patches,
+                    height,
+                    width,
+                    use_reentrant=False,
                 )
-            )
+            else:
+                out = self._forward_single_image_tower(img_patches, height, width)
+            outputs.append(out)
             offset += count
         if offset != len(patches) or not outputs:
             raise ValueError("V4.1 images require one nonempty grid per complete patch sequence")

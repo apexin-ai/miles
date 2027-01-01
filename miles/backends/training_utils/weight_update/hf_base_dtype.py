@@ -31,6 +31,12 @@ def native_export_dtype(model_type: str | None, name: str, base_dtype: str) -> s
         and re.fullmatch(r"model\.language_model\.layers\.\d+\.linear_attn\.A_log", name)
     ):
         return "F32"
+    if (
+        model_type == "deepseek_v41"
+        and base_dtype in {"BF16", "F16", "F32"}
+        and re.fullmatch(r"vision\.(?:blocks\.\d+\.norm[12]|norm)\.weight", name)
+    ):
+        return "F32"
     return None
 
 
