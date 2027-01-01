@@ -6,6 +6,7 @@ Thin layer: converts each HTTP request to primitive inputs, calls
 
 import json
 import logging
+import time
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
@@ -44,7 +45,8 @@ from miles.rollout.session.config import SessionServerConfig
 from miles.rollout.session.core import JSON_MEDIA_TYPE, SessionCore, _render_json
 from miles.rollout.session.errors import SessionError
 from miles.rollout.session.linear_trajectory import SessionRegistry
-from miles.rollout.session.types import CreateSessionRequest
+from miles.rollout.session.priority import SessionPriorityState
+from miles.rollout.session.types import CreateSessionRequest, UpdateSessionPriorityRequest
 from miles.utils.chat_template_utils import get_tito_tokenizer
 from miles.utils.chat_template_utils.message_matcher_hub import (
     SessionMessageMatcherError,
@@ -123,16 +125,62 @@ def setup_session_routes(app, backend, config: SessionServerConfig, *, use_addit
         body["anthropic_intermediate_system_supported"] = not merge_inline_system
         return Response(content=_render_json(body), status_code=response.status_code, media_type=JSON_MEDIA_TYPE)
 
+    @app.get("/kv_cache_stats")
+    async def kv_cache_stats():
+        return await core.kv_cache_stats()
+
+    @app.get("/metrics")
+    async def metrics():
+        return await core.metrics()
+
+    _CREATE_SESSION_NON_SAMPLING_FIELDS = {
+        "evaluation",
+        "extra_key",
+        "priority",
+        "priority_group_size",
+        "priority_is_long",
+        "priority_group_started_at",
+        "priority_completed",
+        "prefill_group_key",
+    }
+
     @app.post("/sessions")
     async def create_session(request: Request):
         try:
             params = CreateSessionRequest.model_validate_json(await request.body() or b"{}")
         except ValidationError as exc:
             return JSONResponse(status_code=400, content={"error": str(exc)})
+        priority_state = SessionPriorityState(
+            group_size=params.priority_group_size if params.priority_group_size is not None else 8,
+            is_long=bool(params.priority_is_long) if params.priority_is_long is not None else False,
+            group_started_at=(
+                params.priority_group_started_at if params.priority_group_started_at is not None else time.time()
+            ),
+            completed=params.priority_completed if params.priority_completed is not None else 0,
+            explicit_priority=params.priority,
+        )
         return await core.create_session(
             evaluation=params.evaluation,
-            sampling_defaults=params.model_dump(exclude={"evaluation", "extra_key"}, exclude_none=True),
+            sampling_defaults=params.model_dump(exclude=_CREATE_SESSION_NON_SAMPLING_FIELDS, exclude_none=True),
             extra_key=params.extra_key,
+            priority_state=priority_state,
+            prefill_group_key=params.prefill_group_key,
+        )
+
+    @app.post("/sessions/{session_id}/priority")
+    async def update_session_priority(request: Request, session_id: str):
+        try:
+            params = UpdateSessionPriorityRequest.model_validate_json(await request.body() or b"{}")
+        except ValidationError as exc:
+            return JSONResponse(status_code=400, content={"error": str(exc)})
+        return await core.update_session_priority(
+            session_id,
+            completed=params.completed,
+            is_long=params.is_long,
+            group_size=params.group_size,
+            group_started_at=params.group_started_at,
+            priority=params.priority,
+            clear_explicit_priority=params.clear_explicit_priority,
         )
 
     @app.get("/sessions/{session_id}")

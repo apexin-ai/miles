@@ -988,6 +988,35 @@ class DeepSeekV41TITOTokenizer(DeepSeekV4TITOTokenizer):
             "thinking": deepseek.V41.render_thinking_enabled(self.chat_template_kwargs),
         }
 
+    def resolve_template_kwargs(
+        self,
+        request_args: dict[str, Any],
+        *,
+        request_source: dict[str, Any],
+        turn_args: dict[str, Any] | None,
+    ) -> None:
+        super().resolve_template_kwargs(request_args, request_source=request_source, turn_args=turn_args)
+        # Honor OpenAI top-level ``reasoning_effort`` (e.g. from agent-eval / Claude Code)
+        # when not explicitly overridden in ``chat_template_kwargs``. Continued turns keep
+        # the root turn's value via ``FIXED_TEMPLATE.consistant_kwargs``.
+        req_ctk = request_source.get("chat_template_kwargs") or {}
+        top_effort = request_source.get("reasoning_effort")
+        if top_effort is not None and "reasoning_effort" not in req_ctk:
+            request_args["chat_template_kwargs"]["reasoning_effort"] = deepcopy(top_effort)
+
+    def resolve_thinking(
+        self,
+        request_args: dict[str, Any],
+        *,
+        request_source: dict[str, Any],
+        turn_args: dict[str, Any] | None,
+    ) -> None:
+        kwargs = request_args["chat_template_kwargs"]
+        thinking = deepseek.V41.render_thinking_enabled(kwargs)
+        for alias in _DEEPSEEK_MODE_KWARG_ALIASES:
+            kwargs.pop(alias, None)
+        kwargs["thinking"] = thinking
+
 
 class InklingTITOTokenizer(TITOTokenizer):
     """Inkling family (Inkling / Inkling-Small).

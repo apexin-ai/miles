@@ -22,6 +22,12 @@ from miles.rollout.generate_hub.single_turn import generate
 from miles.rollout.generate_utils.generate_endpoint_utils import router_routes_by_key
 from miles.rollout.inference_rollout.compatibility import load_generate_function
 from miles.rollout.rm_hub import async_rm, batched_async_rm
+from miles.rollout.session.priority import (
+    DynamicPriorityConfig,
+    lookup_sample_priority_tracker,
+    register_group_priority,
+    unregister_group_priority,
+)
 from miles.utils.async_utils import DynamicLimitSemaphore
 from miles.utils.lifecycle import TrajectoryLifecycle
 from miles.utils.output_store.dropped import record_dropped_samples
@@ -152,6 +158,7 @@ async def generate_and_rm_group(
     sampling_params: dict[str, Any],
     evaluation: bool = False,
     sample_done_callback: Callable[[], None] | None = None,
+    on_sample_complete: Callable[[int, Sample | list[Sample]], Any] | None = None,
 ) -> list[Sample]:
     args = state.args
 
@@ -165,15 +172,34 @@ async def generate_and_rm_group(
 
     log_prefix = f"[group indices={[s.index for s in group]}]"
     logger.debug(f"{log_prefix} Starting group with {len(group)} samples")
+    owned_priority_tracker = None
+    if not evaluation and DynamicPriorityConfig.from_env().enabled and group:
+        if lookup_sample_priority_tracker(group[0]) is None:
+            owned_priority_tracker = register_group_priority(group, is_long=False)
+
+    async def _run_one(sample_idx: int, sample: Sample, params: dict[str, Any]) -> Sample | list[Sample]:
+        res = await generate_and_rm(state, sample, params, evaluation=evaluation)
+        if on_sample_complete is not None and not state.aborted and not args.group_rm:
+            maybe_coro = on_sample_complete(sample_idx, res)
+            if asyncio.iscoroutine(maybe_coro):
+                await maybe_coro
+        return res
+
     tasks = []
     for idx, sample in enumerate(group):
         current_sampling_params = sampling_params.copy()
         if args.sglang.common_value("enable_deterministic_inference"):
             current_sampling_params["sampling_seed"] = args.rollout_seed + idx
-        task = asyncio.create_task(generate_and_rm(state, sample, current_sampling_params, evaluation=evaluation))
-        if sample_done_callback is not None:
+        task = asyncio.create_task(_run_one(idx, sample, current_sampling_params))
+        if sample_done_callback is not None or owned_priority_tracker is not None:
             # fires on success, exception, and cancellation, so in-flight accounting is conserved
-            task.add_done_callback(lambda _task: sample_done_callback())
+            def _done_cb(_task, _cb=sample_done_callback, _tracker=owned_priority_tracker):
+                if _cb is not None:
+                    _cb()
+                if _tracker is not None:
+                    _tracker.on_sample_done()
+
+            task.add_done_callback(_done_cb)
         tasks.append(task)
 
     try:
@@ -194,6 +220,9 @@ async def generate_and_rm_group(
         # A failed group reaches no drop site: hand over the refs its samples hold, filled in place or returned.
         record_dropped_samples([group, finished])
         raise
+    finally:
+        if owned_priority_tracker is not None:
+            unregister_group_priority(group)
 
     return group
 

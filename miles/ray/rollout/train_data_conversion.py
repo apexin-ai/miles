@@ -386,11 +386,28 @@ def _normalize_rewards_by_rollout(
             shared_rewards.append(sibling_rewards[0])
 
         rollout_rewards = torch.tensor(shared_rewards, dtype=torch.float)
-        normalized_rollout_rewards = rollout_rewards - rollout_rewards.mean()
-        if args.advantage_estimator in ["grpo", "gspo"] and args.grpo_std_normalization and len(rollout_rewards) > 1:
-            rollout_std = rollout_rewards.std()
-            if rollout_std > 0:
-                normalized_rollout_rewards = normalized_rollout_rewards / (rollout_std + 1e-6)
+        # Zero-FLOP-waste Partial-Group Async (RLOO baseline): late straggler trajectories
+        # carry the scalar mean cached in CPU memory when the first k/N chunk departed,
+        # so the first k trajectories never re-enter GPU training.
+        partial_baselines = [
+            samples[segment_index].metadata.get("partial_group_baseline")
+            for segment_index in prompt_segments
+            if isinstance(samples[segment_index].metadata, dict)
+            and samples[segment_index].metadata.get("partial_group_baseline") is not None
+        ]
+        if partial_baselines:
+            baseline = float(partial_baselines[0])
+            normalized_rollout_rewards = rollout_rewards - baseline
+        else:
+            normalized_rollout_rewards = rollout_rewards - rollout_rewards.mean()
+            if (
+                args.advantage_estimator in ["grpo", "gspo"]
+                and args.grpo_std_normalization
+                and len(rollout_rewards) > 1
+            ):
+                rollout_std = rollout_rewards.std()
+                if rollout_std > 0:
+                    normalized_rollout_rewards = normalized_rollout_rewards / (rollout_std + 1e-6)
 
         for (_, rollout_segments), normalized_reward in zip(
             rollout_segment_groups, normalized_rollout_rewards.tolist(), strict=True
@@ -505,7 +522,33 @@ def split_train_data_by_dp_raw(args, data: dict[str, Any], *, dp_size: int) -> l
     if args.balance_data and args.balance_data_lockstep_group > 1:
         partitions = get_lockstep_balanced_partitions(total_lengths, dp_size, args.balance_data_lockstep_group)
     elif args.balance_data:
-        partitions = get_seqlen_balanced_partitions(total_lengths, dp_size, equal_size=True)
+        from miles.backends.training_utils.data.cross_dp_balance import (
+            cross_dp_flop_balance_enabled,
+            get_cross_dp_flop_balanced_partitions,
+        )
+
+        if dp_size > 1 and cross_dp_flop_balance_enabled():
+            base_cp = int(getattr(args, "context_parallel_size", 1) or 1)
+            seq_len_cfg = int(getattr(args, "seq_length", 131072 * max(base_cp, 1)) or 131072 * max(base_cp, 1))
+            max_tok_gpu = int(getattr(args, "max_tokens_per_gpu", None) or max(1, seq_len_cfg // max(base_cp, 1)))
+            partitions, dp_stats = get_cross_dp_flop_balanced_partitions(
+                total_lengths,
+                dp_size,
+                equal_size=True,
+                base_cp_size=base_cp,
+                max_tokens_per_gpu=max_tok_gpu,
+            )
+            logger.info(
+                "[CROSS-DP-FLOP-BALANCE] dp=%d | cost_imbal=%.4f tok_imbal=%.4f | "
+                "tier_spread=%s | per_dp_counts=%s",
+                dp_stats.dp_size,
+                dp_stats.cost_imbalance_ratio,
+                dp_stats.token_imbalance_ratio,
+                dp_stats.per_tier_count_spread,
+                dp_stats.per_dp_counts,
+            )
+        else:
+            partitions = get_seqlen_balanced_partitions(total_lengths, dp_size, equal_size=True)
     else:
         partitions = [range(i, len(total_lengths), dp_size) for i in range(dp_size)]
 

@@ -374,13 +374,16 @@ def all_gather_with_cp(
             [len] + list(tensor.shape[1:]),
             dtype=tensor.dtype,
             device=tensor.device,
-            requires_grad=True,
+            requires_grad=tensor.requires_grad,
         )
 
     # logprob should be within the range of [prompt_length - 1, total_length - 1]
     if chunk_0.shape[0] == 0 and chunk_1.shape[0] == 0:
-        # all empty
+        # all empty — preserve autograd dependency on `tensor` so backward executes
+        # identical CP collectives on every rank (matches `allgather_cp_redistribute`).
         full_tensor = zero(response_length)
+        if tensor.requires_grad:
+            full_tensor = full_tensor + tensor.sum() * 0
     elif chunk_0.shape[0] != 0 and chunk_1.shape[0] == 0:
         # only first chunk
         left = zero(logits_offset[0][0] - (prompt_length - 1))
@@ -505,6 +508,8 @@ def allgather_cp_redistribute(
         max_seq_lens: Optional padded max sequence lengths per sample.
     """
     parallel_state = get_parallel_state()
+    if parallel_state.cp.size <= 1:
+        return
     cp_group = parallel_state.cp.group
     cp_rank = parallel_state.cp.rank
 

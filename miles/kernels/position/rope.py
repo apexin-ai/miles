@@ -7,11 +7,11 @@ import triton.language as tl
 def _rope_kernel(
     x_ptr, f_ptr, n_rows, seqlen, inner, row_stride, HALF: tl.constexpr, INVERSE: tl.constexpr, ROWS: tl.constexpr
 ):
-    pid = tl.program_id(0)
-    rows = pid * ROWS + tl.arange(0, ROWS)
+    pid = tl.program_id(0).to(tl.int64)
+    rows = pid * ROWS + tl.arange(0, ROWS).to(tl.int64)
     rmask = rows < n_rows
     pos = (rows // inner) % seqlen
-    k = tl.arange(0, HALF)
+    k = tl.arange(0, HALF).to(tl.int64)
     x_offs = rows[:, None] * row_stride + 2 * k[None, :]
     mask = rmask[:, None] & (k[None, :] < HALF)
     xr = tl.load(x_ptr + x_offs, mask=mask, other=0.0).to(tl.float32)
@@ -78,3 +78,37 @@ class _RotaryEmb(torch.autograd.Function):
 def apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor, inverse: bool = False) -> torch.Tensor:
     """In-place RoPE on the last dim of x ([b, s, d] or [b, s, h, d]); `freqs_cis` is complex [s, d/2]."""
     return _RotaryEmb.apply(x, freqs_cis, inverse)
+
+
+class _RotaryEmbTailInplace(torch.autograd.Function):
+    """Apply RoPE in-place to only the trailing `rd` dims of a freshly produced tensor `x`.
+
+    Avoids cloning the full `[B, S, H, 512]` tensor (1–2 GB/layer at 1M context) when `x` is not
+    saved for backward by its producer (e.g. `linear_q_up_proj`).
+    """
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, freqs_cis: torch.Tensor, rd: int, inverse: bool):
+        ctx.save_for_backward(freqs_cis)
+        ctx.rd = rd
+        ctx.inverse = inverse
+        _rotate_(x[..., -rd:], freqs_cis, inverse)
+        return x
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        (freqs_cis,) = ctx.saved_tensors
+        rd = ctx.rd
+        if grad.is_contiguous():
+            _rotate_(grad[..., -rd:], freqs_cis, not ctx.inverse)
+            return grad, None, None, None
+        g = grad.contiguous()
+        _rotate_(g[..., -rd:], freqs_cis, not ctx.inverse)
+        return g, None, None, None
+
+
+def apply_rotary_emb_tail_inplace(
+    x: torch.Tensor, freqs_cis: torch.Tensor, rd: int, inverse: bool = False
+) -> torch.Tensor:
+    """Zero-copy RoPE on `x[..., -rd:]` when `x` is a fresh unshared tensor."""
+    return _RotaryEmbTailInplace.apply(x, freqs_cis, rd, inverse)

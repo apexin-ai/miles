@@ -149,20 +149,34 @@ def policy_loss_function(
     full_old_log_probs = None
     if need_full_log_probs:
         full_log_probs = [
-            all_gather_with_cp(log_prob, total_length, response_length)
-            for log_prob, total_length, response_length in zip(
-                log_probs, total_lengths, response_lengths, strict=False
+            all_gather_with_cp(
+                log_prob,
+                total_length,
+                response_length,
+                qkv_format=args.qkv_format,
+                max_seq_len=max_seq_lens[i] if max_seq_lens is not None else None,
+            )
+            for i, (log_prob, total_length, response_length) in enumerate(
+                zip(log_probs, total_lengths, response_lengths, strict=False)
             )
         ]
         if args.skip_actor_forward_only and not args.use_rollout_logprobs:
             full_old_log_probs = [full_log_prob.detach() for full_log_prob in full_log_probs]
         else:
             full_old_log_probs = [
-                all_gather_with_cp(old_log_prob, total_length, response_length)
-                for old_log_prob, total_length, response_length in zip(
-                    old_log_probs, total_lengths, response_lengths, strict=False
+                all_gather_with_cp(
+                    old_log_prob,
+                    total_length,
+                    response_length,
+                    qkv_format=args.qkv_format,
+                    max_seq_len=max_seq_lens[i] if max_seq_lens is not None else None,
+                )
+                for i, (old_log_prob, total_length, response_length) in enumerate(
+                    zip(old_log_probs, total_lengths, response_lengths, strict=False)
                 )
             ]
+
+    packed_doc_cu_seqlens = batch.get("packed_doc_cu_seqlens", None)
 
     # Compute OPSM mask if enabled
     if args.use_opsm:
@@ -172,6 +186,11 @@ def policy_loss_function(
             full_old_log_probs=full_old_log_probs,
             advantages=advantages_list,
             loss_masks=batch["loss_masks"],
+            packed_doc_cu_seqlens=packed_doc_cu_seqlens,
+            total_lengths=total_lengths,
+            response_lengths=response_lengths,
+            qkv_format=args.qkv_format,
+            max_seq_lens=max_seq_lens,
         )
 
     # Compute KL divergence (GSPO uses sequence-level KL, others use per-token KL)
@@ -181,6 +200,11 @@ def policy_loss_function(
             full_old_log_probs=full_old_log_probs,
             local_log_probs=log_probs,
             loss_masks=batch["loss_masks"],
+            packed_doc_cu_seqlens=packed_doc_cu_seqlens,
+            total_lengths=total_lengths,
+            response_lengths=response_lengths,
+            qkv_format=args.qkv_format,
+            max_seq_lens=max_seq_lens,
         )
         old_log_probs = torch.cat(old_log_probs, dim=0)
         log_probs = torch.cat(log_probs, dim=0)
@@ -266,15 +290,27 @@ def policy_loss_function(
         pg_loss, modified_response_masks, tis_metrics = tis_func(**tis_kwargs)
 
         # [decouple IS and rejection] modified masks correct the numerator only;
-        # denominators stay the precomputed rollout_mask_sums.
+        # denominators stay the precomputed rollout_mask_sums (or per-doc packed inv denominators).
+        if not args.backend.calculate_per_token_loss and batch.get("packed_doc_inv_denominators") is not None:
+            _tis_loss_masks = [
+                m.to(device=inv_d.device, dtype=torch.float32) * inv_d
+                for m, inv_d in zip(modified_response_masks, batch["packed_doc_inv_denominators"], strict=True)
+            ]
+            _tis_denominators = [
+                torch.ones((), dtype=torch.float32, device=w.device) for w in _tis_loss_masks
+            ]
+        else:
+            _tis_loss_masks = modified_response_masks
+            _tis_denominators = batch.get("rollout_mask_sums", None)
+
         sum_of_sample_mean = get_sum_of_sample_mean(
             total_lengths,
             response_lengths,
-            modified_response_masks,
+            _tis_loss_masks,
             args.backend.calculate_per_token_loss,
             args.qkv_format,
             max_seq_lens,
-            denominators=batch.get("rollout_mask_sums", None),
+            denominators=_tis_denominators,
         )
 
     # Determine pg_loss reducer: use custom if specified, otherwise default
@@ -299,6 +335,7 @@ def policy_loss_function(
         qkv_format=args.qkv_format,
         max_seq_lens=max_seq_lens,
         calculate_per_token_loss=args.backend.calculate_per_token_loss,
+        packed_doc_cu_seqlens=packed_doc_cu_seqlens,
     )
 
     pg_loss = pg_loss_reducer(pg_loss)

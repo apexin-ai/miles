@@ -93,11 +93,31 @@ def apply_missing_reward_filter(args: Namespace, samples: Group, **kwargs) -> Fi
 
 
 def apply_reward_nonzero_std_filter(args, samples: list[Sample | list[Sample]], **kwargs):
-    rewards = [sample.get_reward_value(args) for sample in iter_samples(samples)]
-    keep = torch.tensor(rewards, dtype=torch.float64).std() > 1e-8
+    flat = list(iter_samples(samples))
+    rewards = [sample.get_reward_value(args) for sample in flat]
+    if not rewards:
+        return FilterOutput(keep=False, reason="zero_std_empty")
+    # Partial-group tail samples (trajectories k+1..N dispatched after early k/N group)
+    # carry their group's cached CPU scalar baseline in metadata["partial_group_baseline"].
+    # They arrive as single-episode groups (len==1), where torch.std() is NaN; check |r - b|.
+    baselines = [
+        (sample.metadata or {}).get("partial_group_baseline")
+        if isinstance(sample.metadata, dict)
+        else None
+        for sample in flat
+    ]
+    if all(b is not None for b in baselines):
+        keep = any(abs(float(r) - float(b)) > 1e-8 for r, b in zip(rewards, baselines))
+        return FilterOutput(
+            keep=keep,
+            reason=None if keep else f"zero_adv_partial_{round(float(rewards[0]), 1)}",
+        )
+    if len(rewards) < 2:
+        return FilterOutput(keep=False, reason=f"zero_std_single_{round(float(rewards[0]), 1)}")
+    keep = bool(torch.tensor(rewards, dtype=torch.float64).std() > 1e-8)
     return FilterOutput(
         keep=keep,
-        reason=None if keep else f"zero_std_{round(rewards[0], 1)}",
+        reason=None if keep else f"zero_std_{round(float(rewards[0]), 1)}",
     )
 
 

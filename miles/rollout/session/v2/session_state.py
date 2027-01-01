@@ -23,11 +23,13 @@ import asyncio
 import logging
 import uuid
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 from miles.rollout.session.config import SessionServerConfig
 from miles.rollout.session.errors import MessageValidationError, TokenizationError, TruncatedGenerationError
 from miles.rollout.session.linear_trajectory import SessionRegistry, assert_pretokenized_prefix
+from miles.rollout.session.priority import SessionPriorityState
 from miles.rollout.session.request_args import PreparedChatRequest, prepare_chat_request
 from miles.rollout.session.store_refs import SessionStoreRefs
 from miles.rollout.session.types import SessionRecord
@@ -55,6 +57,9 @@ class SessionStateV2:
     sampling_defaults: dict[str, Any] = field(default_factory=dict)
     sampling_support_replay: bool = False
     extra_key: str | None = None
+    priority_state: SessionPriorityState = field(default_factory=SessionPriorityState)
+    spool_dir: Path | None = field(default=None, repr=False, compare=False)
+    active_collectors: int = field(default=0, repr=False, compare=False)
 
     def snapshot(self) -> "SessionStateV2":
         """Capture the committed tree for collection. Caller holds the lock."""
@@ -181,7 +186,10 @@ def commit_generation(
     prompt_token_ids: list[int],
     completion_token_ids: list[int],
     max_trim_tokens: int,
-    record: SessionRecord,
+    record: SessionRecord | None = None,
+    record_path: Path | None = None,
+    committed_at: float | None = None,
+    spec_meta_info: dict[str, Any] | None = None,
     response_id: str,
     finish_reason: str,
     turn_args: dict[str, Any] | None = None,
@@ -190,8 +198,9 @@ def commit_generation(
     node). Prefix validation is byte-identical to the pre-tree checkpoint check.
     ``turn_args`` is the full resolved request for this generation."""
     all_token_ids = prompt_token_ids + completion_token_ids
+    parent_token_ids = parent.token_ids if parent is not None else []
     assert_pretokenized_prefix(
-        parent.token_ids if parent is not None else [],
+        parent_token_ids,
         all_token_ids,
         max_trim_tokens=max_trim_tokens,
         request_messages=request_messages,
@@ -200,16 +209,20 @@ def commit_generation(
 
     parent_messages = parent.path_messages() if parent is not None else []
     delta = list(request_messages[len(parent_messages) :]) + [assistant_message]
+    ts = committed_at if committed_at is not None else (record.timestamp if record is not None else 0.0)
     node = state.tree.create_node(
         parent,
         delta_messages=delta,
         token_ids=all_token_ids,
         completion_span=(len(prompt_token_ids), len(all_token_ids)),
-        committed_at=record.timestamp,
+        committed_at=ts,
         response_id=response_id,
         record=record,
+        record_path=record_path,
+        spec_meta_info=spec_meta_info,
         finish_reason=finish_reason,
         turn_args=turn_args,
+        parent_token_ids=parent_token_ids,
     )
     return node
 
@@ -232,6 +245,7 @@ class SessionRegistryV2(SessionRegistry):
         sampling_defaults: dict[str, Any] | None = None,
         sampling_support_replay: bool = False,
         extra_key: str | None = None,
+        priority_state: SessionPriorityState | None = None,
     ) -> str:
         session_id = uuid.uuid4().hex
         self.sessions[session_id] = SessionStateV2(
@@ -239,6 +253,7 @@ class SessionRegistryV2(SessionRegistry):
             sampling_defaults=dict(sampling_defaults or {}),
             sampling_support_replay=sampling_support_replay,
             extra_key=extra_key,
+            priority_state=priority_state if priority_state is not None else SessionPriorityState(),
         )
         return session_id
 

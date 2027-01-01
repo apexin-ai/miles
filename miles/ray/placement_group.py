@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import socket
 from argparse import Namespace
 from typing import NamedTuple
@@ -163,12 +164,36 @@ def create_placement_groups(args) -> dict[str, PlacementGroupInfo]:
     logger.info(f"Creating placement group with {num_gpus} GPUs...")
     pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids = _create_placement_group(num_gpus)
 
-    rollout_pg_reordered_bundle_indices = actor_pg_reordered_bundle_indices[rollout_offset:]
-    rollout_pg_reordered_gpu_ids = actor_pg_reordered_gpu_ids[rollout_offset:]
-    ans = {
-        "actor": PlacementGroupInfo(pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids),
-        "rollout": PlacementGroupInfo(pg, rollout_pg_reordered_bundle_indices, rollout_pg_reordered_gpu_ids),
-    }
+    if (
+        not args.colocate
+        and rollout_offset > 0
+        and rollout_offset < num_gpus
+        and os.environ.get("MILES_ROLLOUT_FIRST_PLACEMENT", "0").strip().lower() in ("1", "true", "yes")
+    ):
+        # Put inference/rollout engines on the first nodes (including Ray head, which also
+        # hosts SessionServers & SSH tunnels) and move CPU-offloaded Megatron trainers to the
+        # remaining dedicated nodes so Ray head never colocates Trainer Host RAM + SessionServers.
+        rollout_num_gpus = num_gpus - rollout_offset
+        rollout_pg_reordered_bundle_indices = actor_pg_reordered_bundle_indices[:rollout_num_gpus]
+        rollout_pg_reordered_gpu_ids = actor_pg_reordered_gpu_ids[:rollout_num_gpus]
+        trainer_pg_reordered_bundle_indices = actor_pg_reordered_bundle_indices[rollout_num_gpus:]
+        trainer_pg_reordered_gpu_ids = actor_pg_reordered_gpu_ids[rollout_num_gpus:]
+        logger.info(
+            "[PLACEMENT] MILES_ROLLOUT_FIRST_PLACEMENT=1: rollout=%d GPUs (head-first), actor=%d GPUs (off-head)",
+            len(rollout_pg_reordered_bundle_indices),
+            len(trainer_pg_reordered_bundle_indices),
+        )
+        ans = {
+            "actor": PlacementGroupInfo(pg, trainer_pg_reordered_bundle_indices, trainer_pg_reordered_gpu_ids),
+            "rollout": PlacementGroupInfo(pg, rollout_pg_reordered_bundle_indices, rollout_pg_reordered_gpu_ids),
+        }
+    else:
+        rollout_pg_reordered_bundle_indices = actor_pg_reordered_bundle_indices[rollout_offset:]
+        rollout_pg_reordered_gpu_ids = actor_pg_reordered_gpu_ids[rollout_offset:]
+        ans = {
+            "actor": PlacementGroupInfo(pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids),
+            "rollout": PlacementGroupInfo(pg, rollout_pg_reordered_bundle_indices, rollout_pg_reordered_gpu_ids),
+        }
     if args.use_critic:
         ans["critic"] = ans["actor"]
     return ans
@@ -233,9 +258,10 @@ async def create_training_model(
 
 
 # TODO: move (when reorganizing files)
-async def create_training_models(
-    args: OrchestratorConfig, rollout_executor: BaseWorkerHandle, *, handles: dict[str, BaseWorkerHandle]
-) -> tuple[BaseWorkerHandle, BaseWorkerHandle | None]:
+async def init_training_models_core(
+    args: OrchestratorConfig, *, handles: dict[str, BaseWorkerHandle]
+) -> tuple[TrainerInfo, TrainerInfo | None]:
+    """Initialize training actors/critics independently of rollout components (enables parallel init)."""
     trainer_configs = compute_trainer_configs(args)
     resumed = await take_over_trainers(args, handles=handles)
 
@@ -269,7 +295,13 @@ async def create_training_models(
         ), f"a run without --use-critic needs no critic, but the trainer configs are {trainer_configs}"
 
     args.start_rollout_id = actor_info.start_rollout_id
+    return actor_info, critic_info
 
+
+async def bind_training_models_to_rollout(
+    args: OrchestratorConfig, actor_info: TrainerInfo, rollout_executor: BaseWorkerHandle
+) -> None:
+    """Bind initialized trainer parallel config & restored rollout cursor to `rollout_executor`."""
     await rollout_executor.set_train_parallel_config(await actor_info.handle.get_train_parallel_config())
     # The rollout state (the data cursor) is the one saved with the weights the trainer restored. --start-rollout-id
     # only renumbers the rounds that follow (e.g. a resume on another global batch size); start_rollout_id - 1 would
@@ -277,6 +309,13 @@ async def create_training_models(
     if actor_info.restored_rollout_id > 0:
         await rollout_executor.load(actor_info.restored_rollout_id - 1, load=args.load)
 
+
+# TODO: move (when reorganizing files)
+async def create_training_models(
+    args: OrchestratorConfig, rollout_executor: BaseWorkerHandle, *, handles: dict[str, BaseWorkerHandle]
+) -> tuple[BaseWorkerHandle, BaseWorkerHandle | None]:
+    actor_info, critic_info = await init_training_models_core(args, handles=handles)
+    await bind_training_models_to_rollout(args, actor_info, rollout_executor)
     return actor_info.handle, critic_info.handle if critic_info is not None else None
 
 

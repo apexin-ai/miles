@@ -32,6 +32,19 @@ def compute_sglang_router_args(
     if has_pd_disaggregation:
         router_args["pd_disaggregation"] = True
 
+    # Enforce strict routing-key rejection (HTTP 400 without X-SMG-Routing-Key) whenever
+    # manual policy is active on the main router or PD prefill pool.
+    manual_active = (
+        router_args.get("policy") == "manual"
+        or (has_pd_disaggregation and router_args.get("prefill_policy") == "manual")
+        or (has_pd_disaggregation and router_args.get("decode_policy") == "manual")
+    )
+    if manual_active:
+        if "allow_requests_without_routing_key" in router_args:
+            router_args["allow_requests_without_routing_key"] = False
+        if "require_routing_key" in router_args:
+            router_args["require_routing_key"] = True
+
     return router_args
 
 

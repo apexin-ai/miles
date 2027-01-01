@@ -189,9 +189,21 @@ def _get_scale_format(args, name, weight_block_size):
         # Non-MoE linear weights: ue8m0 when deepgemm is enabled
         return "ue8m0"
 
-    # MoE expert weights: only ue8m0 when runner is deep_gemm
-    is_deepgemm_moe_backend = args.sglang.common_value("moe_runner_backend") == "deep_gemm" or (
-        args.sglang.common_value("moe_runner_backend") == "auto"
-        and args.sglang.common_value("moe_a2a_backend") in ["deepep", "mooncake"]
+    # MoE expert weights: only pre-pack ue8m0 when ALL active server groups use
+    # deep_gemm. In heterogeneous PD (e.g. Prefill=deep_gemm, Decode=flashinfer_trtllm_routed),
+    # broadcast float32 power-of-2 block scales; deep_gemm engines restore float32
+    # scale buffers in begin_weight_update and re-pack to ue8m0 in end_weight_update.
+    from miles.backends.sglang_utils.sglang_config import WorkerType
+
+    active_groups = [
+        args.sglang.base_args | group.overrides
+        for model in args.sglang.models
+        for group in model.server_groups
+        if group.worker_type != WorkerType.PLACEHOLDER
+    ] or [args.sglang.base_args]
+    is_deepgemm_moe_backend = all(
+        g["moe_runner_backend"] == "deep_gemm"
+        or (g["moe_runner_backend"] == "auto" and g["moe_a2a_backend"] in ["deepep", "mooncake"])
+        for g in active_groups
     )
     return "ue8m0" if is_deepgemm_moe_backend else None

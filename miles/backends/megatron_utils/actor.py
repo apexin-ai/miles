@@ -89,11 +89,11 @@ from .model import (
     load_model_state,
     save,
     train,
+    warmup_forward_backward_no_step,
 )
 from .named_weights import named_params_and_buffers
 from .optimizer_utils import reset_optimizer_state
 from .parallel import verify_allgather_cp_support, verify_megatron_parallel_state
-from .pre_sleep_cleanup import install_megatron_grad_release_hooks, run_pre_sleep_cleanup
 from .replay_utils import register_replay_list_moe
 
 logging.getLogger("megatron").setLevel(logging.WARNING)
@@ -101,6 +101,88 @@ logging.getLogger("megatron").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 CRITIC_VALUES_VALUE_SPEC: dict[str, ValueSpec] = {"values": ValueSpec(codec="typed_ragged")}
+
+
+def _rl_clear_custom_weight_caches() -> int:
+    """Clear B300/SM90 step-level MXFP8 weight caches before offload or model switch.
+
+    Enabled by default (`MILES_RL_CLEAR_CUSTOM_WEIGHT_CACHES=1`). Prevents
+    torch_memory_saver from backing up/restoring ~28-29 GiB/GPU of dead
+    step-level quantized weight caches on sleep()/wake_up(), and prevents
+    stale MXFP8 weights after _switch_model() (e.g. ref/teacher/old_actor).
+    """
+    if os.environ.get("MILES_RL_CLEAR_CUSTOM_WEIGHT_CACHES", "1").strip().lower() not in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        return 0
+    cleared = 0
+    for mod_name, fn_name in (
+        ("miles.kernels.moe.grouped_mlp_b300", "clear_b300_moe_weight_cache"),
+        ("miles.kernels.linear.dense_mxfp8_b300", "clear_b300_dense_mxfp8_cache"),
+        ("miles.kernels.moe.deepgemm_grouped_mlp_sm90", "clear_sm90_moe_weight_cache"),
+    ):
+        try:
+            mod = __import__(mod_name, fromlist=[fn_name])
+            fn = getattr(mod, fn_name, None)
+            if fn is not None:
+                fn()
+                cleared += 1
+        except Exception:
+            pass
+    return cleared
+
+
+def _rl_keep_process_groups_enabled() -> bool:
+    """Opt-in (`MILES_RL_KEEP_PROCESS_GROUPS=1`): keep Megatron NCCL process groups alive across sleep/sync."""
+    return os.environ.get("MILES_RL_KEEP_PROCESS_GROUPS", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _rl_host_ram_used_fraction() -> float | None:
+    """Read Linux host RAM used fraction from /proc/meminfo without external deps."""
+    try:
+        mem_total = 0
+        mem_avail = 0
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    mem_total = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    mem_avail = int(line.split()[1])
+                if mem_total and mem_avail:
+                    break
+        if mem_total > 0:
+            return max(0.0, min(1.0, (mem_total - mem_avail) / float(mem_total)))
+    except Exception:
+        pass
+    return None
+
+
+def _rl_sleep_clear_host_memory() -> bool:
+    """Return whether sleep() should call _host_emptyCache().
+
+    When `MILES_RL_SKIP_HOST_EMPTY_CACHE=1`, keeps PyTorch's pinned host pool warm
+    across RL sleep/wake cycles as long as host RAM usage stays strictly below
+    `MILES_RL_HOST_CACHE_MAX_RSS_FRAC` (default 0.85). Fails closed to True if
+    host memory cannot be read or exceeds the watermark.
+    """
+    if os.environ.get("MILES_RL_SKIP_HOST_EMPTY_CACHE", "0").strip().lower() not in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        return True
+    try:
+        max_frac = float(os.environ.get("MILES_RL_HOST_CACHE_MAX_RSS_FRAC", "0.85"))
+    except ValueError:
+        max_frac = 0.85
+    used_frac = _rl_host_ram_used_fraction()
+    if used_frac is None or used_frac >= max_frac:
+        return True
+    return False
 
 
 def _setup_disk_offload_reclaim(disk_dir: str) -> None:
@@ -196,7 +278,6 @@ class MegatronTrainRayActor(TrainRayActor):
         dist.barrier(group=get_gloo_group())
 
         if args.offload_train:
-            install_megatron_grad_release_hooks()
             if (x := args.train_memory_margin_bytes) > 0:
                 # --train-memory-margin-bytes can tune this
                 logger.info(f"Set torch_memory_saver.memory_margin_bytes to {x}")
@@ -350,10 +431,12 @@ class MegatronTrainRayActor(TrainRayActor):
     def _clear_quantized_weight_workspaces(self) -> None:
         if not (
             self.args.clear_quantized_weight_workspaces_on_offload
-            and self.args.backend.transformer_impl == "transformer_engine"
             # A captured CUDA graph replays with the workspace address baked in.
             and self.args.backend.cuda_graph_impl == "none"
         ):
+            return
+        _rl_clear_custom_weight_caches()
+        if self.args.backend.transformer_impl != "transformer_engine":
             return
         from transformer_engine.pytorch.module.base import TransformerEngineBaseModule
 
@@ -535,15 +618,12 @@ class MegatronTrainRayActor(TrainRayActor):
 
         self._finalize_pending_async_save()
         self._clear_quantized_weight_workspaces()
-        try:
-            run_pre_sleep_cleanup(self)
-        except Exception as exc:
-            logger.warning("pre_sleep_cleanup failed (%s: %s); continuing sleep()", type(exc).__name__, exc)
-        clear_memory(clear_host_memory=True)
+        clear_memory(clear_host_memory=_rl_sleep_clear_host_memory(), force=True)
         print_memory("before offload model")
         should_log_cpu_memory = is_first_replica_megatron_main_rank() and self._last_rollout_id is not None
 
-        destroy_process_groups()
+        if not _rl_keep_process_groups_enabled():
+            destroy_process_groups()
 
         if self.args.rematerialize_param_from_master_weight and self.role == "actor":
             # Params stay resident for update_weights, which pauses them afterwards.
@@ -657,6 +737,7 @@ class MegatronTrainRayActor(TrainRayActor):
         if target_tag not in self.weights_backuper.backup_tags:
             raise ValueError(f"Cannot switch to unknown model tag: {target_tag}")
         self.weights_backuper.restore(target_tag)
+        _rl_clear_custom_weight_caches()
         self._active_model_tag = target_tag
 
     def _set_replay_stage(self, stage: str) -> None:
@@ -734,6 +815,171 @@ class MegatronTrainRayActor(TrainRayActor):
 
             self._publish_model_companion_info(rollout_id=rollout_id, attempt=attempt, result=result)
             return result
+
+    @with_logs
+    def warmup_no_step(self) -> None:
+        """Warm up DeepGEMM/Triton/DSA/DeepEP/NCCL training kernels via synthetic fwd+bwd without stepping optimizer."""
+        if self.role != "actor" or self.args.debug_rollout_only:
+            return
+        if self.args.offload_train and self._asleep:
+            return
+
+        import time as _time
+
+        from miles.backends.training_utils.data.context_parallel import slice_log_prob_with_cp
+        from miles.backends.training_utils.data.rollout import _rollout_logprob_dtype
+
+        t0 = _time.perf_counter()
+        parallel_state = get_parallel_state()
+        dev = torch.cuda.current_device()
+        cp_size = int(parallel_state.cp.size)
+        tp_size = int(parallel_state.tp.size)
+        pp_size = int(parallel_state.pp.size)
+        vpp_size = int(parallel_state.vpp_size)
+
+        pad_mult = int(getattr(self.args, "data_pad_size_multiplier", 128) or 128)
+        max_compress = max(self.args.backend.compress_ratios) if self.args.backend.compress_ratios else 0
+        seq_align = max(tp_size * pad_mult, cp_size * 2 * max(1, max_compress))
+        if cp_size > 1:
+            seq_align = max(seq_align, 2 * cp_size * tp_size * pad_mult)
+
+        default_tok_gpu = min(int(self.args.max_tokens_per_gpu or 8192), 16384)
+        warmup_tok_gpu = int(os.environ.get("MILES_ASYNC_WARMUP_TOKENS_PER_GPU", str(default_tok_gpu)))
+        raw_total = max(seq_align * 2, warmup_tok_gpu * cp_size)
+        total_len = max(seq_align, (raw_total // seq_align) * seq_align)
+        resp_len = max(seq_align // 2, total_len // 2)
+        num_mbs = int(os.environ.get("MILES_ASYNC_WARMUP_MICROBATCHES", str(max(pp_size, 2))))
+        vocab_hi = min(int(getattr(self.args.backend, "padded_vocab_size", 32000) or 32000), 32000)
+
+        if is_first_replica_megatron_main_rank():
+            logger.info(
+                f"[ASYNC-WARMUP] Starting no-step fwd+bwd warmup: num_mbs={num_mbs}, "
+                f"total_len={total_len} ({total_len // cp_size} tok/gpu), resp_len={resp_len}, "
+                f"qkv_format={self.args.qkv_format}"
+            )
+
+        try:
+            gen = torch.Generator(device="cpu").manual_seed(12345)
+            lp_dtype = _rollout_logprob_dtype(self.args)
+            dummy_lp_full = [-1.0] * resp_len
+            max_seq_arg = total_len if self.args.qkv_format == "bshd" else None
+            sliced_lp = slice_log_prob_with_cp(
+                dummy_lp_full, total_len, resp_len, self.args.qkv_format, max_seq_arg
+            )
+            local_lp = torch.as_tensor(sliced_lp, dtype=lp_dtype, device=dev)
+            local_adv = torch.full_like(local_lp, 0.1, dtype=torch.float32)
+            local_ret = torch.zeros_like(local_lp, dtype=torch.float32)
+
+            tokens_list = []
+            loss_masks_list = []
+            for _ in range(num_mbs):
+                toks = torch.randint(10, vocab_hi, (total_len,), generator=gen, dtype=torch.long).to(dev)
+                tokens_list.append(toks)
+                loss_masks_list.append(torch.ones(resp_len, dtype=torch.int, device=dev))
+
+            rollout_data: RolloutBatch = {
+                "tokens": tokens_list,
+                "loss_masks": loss_masks_list,
+                "total_lengths": [total_len] * num_mbs,
+                "response_lengths": [resp_len] * num_mbs,
+                "rollout_log_probs": [local_lp.clone() for _ in range(num_mbs)],
+                "advantages": [local_adv.clone() for _ in range(num_mbs)],
+                "returns": [local_ret.clone() for _ in range(num_mbs)],
+            }
+            if not self.args.use_rollout_logprobs and not self.args.skip_actor_forward_only:
+                rollout_data["log_probs"] = [local_lp.clone() for _ in range(num_mbs)]
+            if self.args.qkv_format == "bshd":
+                rollout_data["max_seq_lens"] = [total_len] * num_mbs
+                rollout_data["max_compress_ratio"] = max_compress
+
+            # Populate balanced synthetic MoE R3 expert indices if routing replay is enabled.
+            if self._use_rollout_replay(routing_replay_manager):
+                num_experts = int(getattr(self.args.backend, "num_experts", None) or 0)
+                topk = int(getattr(self.args.backend, "moe_router_topk", None) or 1)
+                num_layers = int(getattr(self.args.backend, "num_layers", 1) or 1)
+                max_stream = max(
+                    (r.stream_idx + 1 for r in routing_replay_manager.replays if r.stream_idx is not None),
+                    default=0,
+                )
+                num_streams = max(num_layers, len(routing_replay_manager.replays), max_stream)
+                if num_experts > 0:
+                    pos = torch.arange(total_len - 1, dtype=torch.int32).unsqueeze(1)
+                    k_off = torch.arange(topk, dtype=torch.int32).unsqueeze(0)
+                    base_ids = ((pos * topk + k_off) % num_experts).unsqueeze(1).expand(
+                        total_len - 1, num_streams, topk
+                    ).contiguous()
+                    rollout_data["rollout_routed_experts"] = [base_ids for _ in range(num_mbs)]
+
+            micro_batch_indices = [[i] for i in range(num_mbs)]
+            data_iterator = [
+                DataIterator(rollout_data, micro_batch_indices=micro_batch_indices) for _ in range(vpp_size)
+            ]
+
+            for m in all_replay_managers:
+                if self._use_rollout_replay(m) and m.data_key in rollout_data:
+                    fill_replay_data(
+                        args=self.args,
+                        models=self.model,
+                        data_iterator=data_iterator,
+                        num_microbatches=[num_mbs],
+                        rollout_data=rollout_data,
+                        data_key=m.data_key,
+                        replay_list=m.replays,
+                        register_replay_list_func=m.register_replay_list_func,
+                        if_sp_region=m.if_sp_region,
+                        indices_are_token_positions=m.replay_indices_are_token_positions,
+                        sequence_first=m is routing_replay_manager,
+                        kept_in_train_dump=False,
+                    )
+
+            self._set_replay_stage("replay_backward")
+            self._log_first_train_config()
+            torch.cuda.reset_peak_memory_stats(dev)
+            warmup_forward_backward_no_step(
+                self.args,
+                self.model,
+                self.optimizer,
+                data_iterator,
+                num_microbatches=num_mbs,
+            )
+            torch.cuda.synchronize()
+            dt = _time.perf_counter() - t0
+            peak_alloc_gb = torch.cuda.max_memory_allocated(dev) / (1024 ** 3)
+            peak_resv_gb = torch.cuda.max_memory_reserved(dev) / (1024 ** 3)
+            free_b, total_b = torch.cuda.mem_get_info(dev)
+            logger.info(
+                f"[ASYNC-WARMUP] Rank {dist.get_rank() if dist.is_initialized() else 0} completed "
+                f"no-step fwd+bwd warmup in {dt:.1f}s (total_len={total_len}, num_mbs={num_mbs}): "
+                f"peak_alloc={peak_alloc_gb:.2f}GiB peak_resv={peak_resv_gb:.2f}GiB "
+                f"post_free={free_b / (1024 ** 3):.2f}/{total_b / (1024 ** 3):.2f}GiB"
+            )
+        except Exception as exc:
+            fail_on_oom = os.environ.get("MILES_ASYNC_WARMUP_FAIL_ON_OOM", "1").strip().lower() not in (
+                "0",
+                "false",
+                "no",
+                "off",
+            )
+            if fail_on_oom and isinstance(exc, torch.OutOfMemoryError):
+                logger.error(
+                    f"[ASYNC-WARMUP] FATAL OOM at total_len={total_len}, num_mbs={num_mbs} "
+                    f"(MILES_ASYNC_WARMUP_FAIL_ON_OOM=1): {exc!r}",
+                    exc_info=True,
+                )
+                raise
+            logger.warning(f"[ASYNC-WARMUP] Skipped/aborted cleanly due to: {exc!r}", exc_info=True)
+        finally:
+            for m in all_replay_managers:
+                if m.enabled:
+                    m.clear_all()
+            if self.optimizer is not None:
+                self.optimizer.zero_grad()
+            for model_chunk in self.model:
+                if hasattr(model_chunk, "zero_grad_buffer"):
+                    model_chunk.zero_grad_buffer()
+            clear_memory()
+            if dist.is_initialized():
+                dist.barrier()
 
     @with_logs
     def _train_critic(self, rollout_id: int, rollout_data: RolloutBatch) -> TrainStepOutput:
@@ -1081,7 +1327,9 @@ class MegatronTrainRayActor(TrainRayActor):
     ) -> WeightUpdateOutput:
         rollout_engines = info.rollout_engines
 
-        process_groups_are_temporary = self.args.offload_train and self._asleep
+        process_groups_are_temporary = (
+            self.args.offload_train and self._asleep and not _rl_keep_process_groups_enabled()
+        )
         if process_groups_are_temporary:
             reload_process_groups()
 

@@ -412,6 +412,125 @@ class SGLangApiClient:
             payload,
         )
 
+    async def init_weights_send_group_for_remote_instance(
+        self,
+        master_address: str,
+        ports: str,
+        group_rank: int,
+        world_size: int,
+        group_name: str = "weight_send_group",
+        backend: str = "nccl",
+        *,
+        shared_store: bool = False,
+        timeout: float | None = 180.0,
+    ):
+        payload: dict[str, Any] = {
+            "master_address": master_address,
+            "ports": ports,
+            "group_rank": group_rank,
+            "world_size": world_size,
+            "group_name": group_name,
+            "backend": backend,
+        }
+        if shared_store:
+            payload["shared_store"] = True
+        return await self._make_request(
+            "init_weights_send_group_for_remote_instance",
+            payload,
+            timeout=timeout,
+        )
+
+    async def send_weights_to_remote_instance(
+        self,
+        master_address: str,
+        ports: str,
+        group_name: str = "weight_send_group",
+        selector: str = "target",
+        *,
+        timeout: float | None = 300.0,
+    ):
+        return await self._make_request(
+            "send_weights_to_remote_instance",
+            {
+                "master_address": master_address,
+                "ports": ports,
+                "group_name": group_name,
+                "selector": selector,
+            },
+            timeout=timeout,
+        )
+
+    async def receive_weights_from_remote_instance(
+        self,
+        master_address: str,
+        ports: str,
+        group_name: str = "weight_send_group",
+        selector: str = "target",
+        *,
+        timeout: float | None = 300.0,
+    ):
+        return await self._make_request(
+            "receive_weights_from_remote_instance",
+            {
+                "master_address": master_address,
+                "ports": ports,
+                "group_name": group_name,
+                "selector": selector,
+            },
+            timeout=timeout,
+        )
+
+    async def start_canonical_weights_export(
+        self,
+        *,
+        master_address: str = "0.0.0.0",
+        port: int = 0,
+        selector: str = "target",
+        expected_weight_version: str | None = None,
+        bucket_size_mb: int | None = None,
+        accept_timeout_s: float = 60.0,
+        timeout: float | None = 60.0,
+    ):
+        payload: dict[str, Any] = {
+            "master_address": master_address,
+            "port": port,
+            "selector": selector,
+            "accept_timeout_s": accept_timeout_s,
+        }
+        if expected_weight_version is not None:
+            payload["expected_weight_version"] = expected_weight_version
+        if bucket_size_mb is not None:
+            payload["bucket_size_mb"] = bucket_size_mb
+        return await self._make_request(
+            "start_canonical_weights_export",
+            payload,
+            timeout=timeout,
+        )
+
+    async def receive_canonical_weights_from_remote_instance(
+        self,
+        *,
+        seed_host: str,
+        seed_port: int,
+        token: str,
+        selector: str = "target",
+        expected_weight_version: str | None = None,
+        timeout: float | None = 600.0,
+    ):
+        payload: dict[str, Any] = {
+            "seed_host": seed_host,
+            "seed_port": seed_port,
+            "token": token,
+            "selector": selector,
+        }
+        if expected_weight_version is not None:
+            payload["expected_weight_version"] = expected_weight_version
+        return await self._make_request(
+            "receive_canonical_weights_from_remote_instance",
+            payload,
+            timeout=timeout,
+        )
+
     async def pause_generation(self, mode: str = "retract"):
         response = await GeneralHttpClientProvider.client().post(
             f"{self.server_url}/pause_generation",

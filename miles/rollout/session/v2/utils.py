@@ -31,7 +31,7 @@ def tree_metadata(state: SessionStateV2) -> dict:
             "truncated": node.truncated,
             "committed_at": node.committed_at,
             "completion_span": list(node.completion_span),
-            "num_tokens": len(node.token_ids),
+            "num_tokens": node.num_tokens,
             "response_id": node.response_id,
             "turn_args": filter_turn_args(node.turn_args),
         }

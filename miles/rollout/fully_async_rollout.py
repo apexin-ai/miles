@@ -19,6 +19,8 @@ rollout engines, pausing producer submissions for the duration of the
 import asyncio
 import copy
 import logging
+import os
+import time
 from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -50,6 +52,12 @@ from miles.rollout.fully_async_data_buffer import (
 from miles.rollout.generate_utils.sample_utils import reward_log_summary, sample_text_preview
 from miles.rollout.inference_rollout.inference_rollout_common import GenerateState, generate_and_rm_group
 from miles.rollout.inference_rollout.inference_rollout_eval import run_eval_datasets
+from miles.rollout.session.priority import (
+    DynamicPriorityConfig,
+    get_fast_cohort_coordinator,
+    register_group_priority,
+    unregister_group_priority,
+)
 from miles.rollout.submission_scheduler import make_submission_scheduler
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
 from miles.utils.function_registry import load_function
@@ -99,6 +107,111 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         self._retry_buffer: deque[list[Sample]] = deque()
         self._running_tasks: list[_RunningTask] = []
 
+        # Partial-Group Async (zero-FLOP-waste early dispatch with cached CPU scalar RLOO baseline).
+        self._partial_min_k = int(os.environ.get("MILES_ASYNC_PARTIAL_GROUP_MIN_K", "0") or "0")
+        self._partial_wait_degen = os.environ.get("MILES_ASYNC_PARTIAL_GROUP_WAIT_DEGEN", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+        )
+        self._partial_enabled = (
+            0 < self._partial_min_k < self.args.n_samples_per_prompt and not getattr(self.args, "group_rm", False)
+        )
+        if self._partial_enabled:
+            logger.info(
+                "[ASYNC-PARTIAL] Enabled zero-FLOP-waste partial-group async: min_k=%d/%d wait_degen=%s",
+                self._partial_min_k,
+                self.args.n_samples_per_prompt,
+                self._partial_wait_degen,
+            )
+
+        # LPT (Longest-Processing-Time-First) dual-pool stratified scheduler + in-flight task dedup.
+        self._lpt_enabled = os.environ.get("MILES_ASYNC_LPT_DUAL_POOL", "0").strip().lower() in ("1", "true", "yes")
+        self._lpt_long_frac = float(os.environ.get("MILES_ASYNC_LONG_FRAC", "0.35"))
+        self._lpt_long_slot_frac = float(os.environ.get("MILES_ASYNC_LONG_SLOT_FRAC", "0.33"))
+        self._lpt_short_order = os.environ.get("MILES_ASYNC_SHORT_ORDER", "spt").strip().lower()
+        self._lpt_dedup_inflight = os.environ.get("MILES_ASYNC_DEDUP_INFLIGHT_TASKS", "1").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        self._lpt_ema_alpha = float(os.environ.get("MILES_ASYNC_LPT_EMA_ALPHA", "0.3"))
+        self._lpt_long_queue: deque[list[Sample]] = deque()
+        self._lpt_short_queue: deque[list[Sample]] = deque()
+        self._lpt_long_task_ids: set[str] = set()
+        self._lpt_in_flight_tasks: set[str] = set()
+        self._lpt_task_meta: dict[asyncio.Task, tuple[str, str, float]] = {}
+        self._lpt_ema_sec: dict[str, float] = {}
+        self._lpt_prior_sec: dict[str, float] = {}
+        self._lpt_completed_count = 0
+        if self._lpt_enabled:
+            logger.info(
+                "[ASYNC-LPT] Enabled dual-pool LPT scheduler: long_frac=%.2f long_slot_frac=%.2f "
+                "short_order=%s dedup_inflight=%s ema_alpha=%.2f",
+                self._lpt_long_frac,
+                self._lpt_long_slot_frac,
+                self._lpt_short_order,
+                self._lpt_dedup_inflight,
+                self._lpt_ema_alpha,
+            )
+
+        # Load-Aware Rollout Admission (backpressure on P queue depth):
+        # Prevents bursts of short high-prompt-volume tasks (hle / swe_atlas_qna) from
+        # saturating Prefill and starving long tasks (tb4 / tbsci) into HTTP timeouts.
+        self._load_aware_enabled = os.environ.get("MILES_ASYNC_LOAD_AWARE", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        _dyn_ip = getattr(self.args, "sglang_router_ip", None)
+        _dyn_port = getattr(self.args, "sglang_router_port", None)
+        self._load_router_url = (
+            (f"http://{_dyn_ip}:{_dyn_port}" if (_dyn_ip and _dyn_port) else "")
+            or os.environ.get("MILES_ASYNC_LOAD_ROUTER_URL", "").strip()
+            or "http://127.0.0.1:20002"
+        ).rstrip("/")
+        self._load_p_queue_soft = float(os.environ.get("MILES_ASYNC_P_QUEUE_SOFT", "60") or "60")
+        self._load_p_queue_hard = float(os.environ.get("MILES_ASYNC_P_QUEUE_HARD", "120") or "120")
+        self._load_poll_secs = float(os.environ.get("MILES_ASYNC_LOAD_POLL_SECS", "5.0") or "5.0")
+        self._load_p_queue_per_worker: float = 0.0
+        self._load_p_workers: int = 0
+        self._load_hard_throttled: bool = False
+        self._load_soft_throttled: bool = False
+        self._load_poller_task: asyncio.Task | None = None
+
+        # Mastered All-1 Task Retirement: when a full N/N group scores all 1.0 (no abort/missing),
+        # mark the task_id in an independent JSONL file and permanently skip rolling it out again.
+        self._retire_all_one_enabled = os.environ.get("MILES_ASYNC_RETIRE_ALL_ONE", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        self._retire_all_one_threshold = float(os.environ.get("MILES_ASYNC_RETIRE_ALL_ONE_THRESHOLD", "0.999") or "0.999")
+        self._retire_all_one_path = os.environ.get("MILES_ASYNC_RETIRE_ALL_ONE_PATH", "").strip()
+        self._retire_all_one_seed_paths = [
+            p.strip()
+            for p in os.environ.get("MILES_ASYNC_RETIRE_ALL_ONE_SEED_PATH", "").split(",")
+            if p.strip()
+        ]
+        self._retired_all_one_tasks: set[str] = set()
+        if self._retire_all_one_enabled:
+            self._load_retired_all_one_tasks()
+            logger.info(
+                "[ASYNC-RETIRE-ALL1] Enabled mastered all-1 task retirement: path=%s preloaded=%d threshold=%.4f",
+                self._retire_all_one_path or "<memory-only>",
+                len(self._retired_all_one_tasks),
+                self._retire_all_one_threshold,
+            )
+        if self._load_aware_enabled:
+            logger.info(
+                "[ASYNC-LOAD] Enabled load-aware rollout admission: router=%s "
+                "p_queue_soft=%.0f p_queue_hard=%.0f poll=%.1fs",
+                self._load_router_url,
+                self._load_p_queue_soft,
+                self._load_p_queue_hard,
+                self._load_poll_secs,
+            )
+
     async def __call__(self, input: RolloutFnInput) -> RolloutFnOutput:
         if input.evaluation:
             return await self._call_eval(input)
@@ -116,9 +229,101 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         return await self._drain(input)
 
     async def dispose(self) -> None:
+        if (poller := self._load_poller_task) is not None:
+            poller.cancel()
+            await asyncio.wait({poller})
+            self._load_poller_task = None
         if (worker := self._worker) is None:
             return
         await _end_worker(worker)
+
+    def _probe_prefill_queue_sync(self) -> tuple[float, int] | None:
+        """Query Router /workers + Prefill /metrics synchronously (run in worker thread)."""
+        import json as _json
+        import re as _re
+        import urllib.request as _urlreq
+
+        try:
+            with _urlreq.urlopen(f"{self._load_router_url}/workers", timeout=2.0) as resp:
+                data = _json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception:
+            return None
+        workers = data.get("workers") or [] if isinstance(data, dict) else []
+        p_urls = [
+            str(w.get("url", "")).rstrip("/")
+            for w in workers
+            if str(w.get("worker_type", "")).lower() == "prefill" and w.get("is_healthy", True)
+        ]
+        if not p_urls:
+            return None
+        val_re = _re.compile(r"\s([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$")
+        total_q = 0.0
+        ok = 0
+        for u in p_urls:
+            try:
+                with _urlreq.urlopen(f"{u}/metrics", timeout=2.0) as r:
+                    text = r.read().decode("utf-8", errors="replace")
+                q = 0.0
+                for line in text.splitlines():
+                    if line.startswith("sglang:num_queue_reqs"):
+                        if 'priority="' in line and 'priority=""' not in line:
+                            continue
+                        m = val_re.search(line)
+                        if m:
+                            q += float(m.group(1))
+                total_q += q
+                ok += 1
+            except Exception:
+                pass
+        if ok == 0:
+            return None
+        return (total_q / ok, ok)
+
+    async def _load_poll_loop(self) -> None:
+        while True:
+            try:
+                res = await asyncio.to_thread(self._probe_prefill_queue_sync)
+                if res is not None:
+                    q_per_w, n_p = res
+                    self._load_p_queue_per_worker = q_per_w
+                    self._load_p_workers = n_p
+                    prev_hard = self._load_hard_throttled
+                    prev_soft = self._load_soft_throttled
+                    # Hysteresis: enter hard at >= hard, release below soft;
+                    # enter soft at >= soft, release below 0.75 * soft.
+                    if q_per_w >= self._load_p_queue_hard:
+                        self._load_hard_throttled = True
+                        self._load_soft_throttled = True
+                    elif q_per_w < self._load_p_queue_soft:
+                        self._load_hard_throttled = False
+                        if q_per_w < self._load_p_queue_soft * 0.75:
+                            self._load_soft_throttled = False
+                    else:
+                        self._load_soft_throttled = True
+                    if prev_hard != self._load_hard_throttled or prev_soft != self._load_soft_throttled:
+                        logger.info(
+                            "[ASYNC-LOAD] Admission state changed: p_q_per_worker=%.1f (p_workers=%d) "
+                            "soft_throttle=%s hard_throttle=%s",
+                            q_per_w,
+                            n_p,
+                            self._load_soft_throttled,
+                            self._load_hard_throttled,
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            await asyncio.sleep(self._load_poll_secs)
+
+    def _load_aware_admission_mode(self) -> str:
+        """Return 'all', 'long_only', or 'pause' based on current P queue pressure."""
+        if not self._load_aware_enabled:
+            return "all"
+        if self._load_hard_throttled:
+            return "pause"
+        if self._load_soft_throttled:
+            return "long_only" if self._lpt_enabled else "pause"
+        return "all"
 
     async def _call_eval(self, input: RolloutFnEvalInput) -> RolloutFnOutput:
         if input.generate_state is not None:
@@ -150,39 +355,519 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             return max(1, x // self.args.n_samples_per_prompt)
         return self.args.rollout_batch_size
 
-    def _submit_one_group(self) -> asyncio.Task:
-        samples = [self._retry_buffer.popleft()] if self._retry_buffer else self.data_source.get_samples(1)
+    @staticmethod
+    def _group_task_id(prompt_group: list[Sample]) -> str:
+        s = first_sample(prompt_group)
+        meta = s.metadata if isinstance(s.metadata, dict) else {}
+        tid = meta.get("instance_id") or meta.get("task_id") or s.label
+        if tid:
+            bench = meta.get("benchmark") or meta.get("bench") or ""
+            return f"{bench}:{tid}" if bench else str(tid)
+        return str(s.index)
+
+    def _load_retired_all_one_tasks(self) -> None:
+        import json as _json
+        from pathlib import Path as _Path
+
+        paths: list[str] = list(self._retire_all_one_seed_paths)
+        if self._retire_all_one_path and self._retire_all_one_path not in paths:
+            paths.append(self._retire_all_one_path)
+        for p_str in paths:
+            p = _Path(p_str)
+            if not p.is_file():
+                continue
+            try:
+                with p.open("r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        row = _json.loads(line)
+                        tid = row.get("task_id")
+                        if isinstance(tid, str) and tid:
+                            self._retired_all_one_tasks.add(tid)
+            except Exception as exc:
+                logger.warning("[ASYNC-RETIRE-ALL1] Failed to load %s: %s", p_str, exc)
+
+    def _purge_retired_from_queues(self, tid: str) -> None:
+        for q in (self._lpt_long_queue, self._lpt_short_queue, self._retry_buffer):
+            if not q:
+                continue
+            kept = deque(g for g in q if self._group_task_id(g) != tid)
+            if len(kept) != len(q):
+                q.clear()
+                q.extend(kept)
+
+    def _maybe_retire_all_one(
+        self,
+        prompt_group: list[Sample],
+        entry: DataBufferInput | None,
+        elapsed_s: float | None = None,
+    ) -> bool:
+        """Retire a task permanently if a complete N/N group scored all >= threshold."""
+        if not self._retire_all_one_enabled or entry is None:
+            return False
+        if len(entry.group) != self.args.n_samples_per_prompt:
+            return False
+        rews: list[float] = []
+        resp_lens: list[int] = []
+        weight_vers: list[int] = []
+        for unit in entry.group:
+            r = self._extract_unit_reward(unit)
+            if r is None:
+                return False
+            rews.append(r)
+            unit_samples = unit if isinstance(unit, list) else [unit]
+            resp_lens.append(sum(int(getattr(s, "response_length", 0) or 0) for s in unit_samples))
+            for s in unit_samples:
+                for span in getattr(s, "all_weight_version_spans", ()):
+                    if str(span.version).isdigit():
+                        weight_vers.append(int(span.version))
+        if not rews or not all(r >= self._retire_all_one_threshold for r in rews):
+            return False
+
+        tid = self._group_task_id(prompt_group)
+        if tid in self._retired_all_one_tasks:
+            return True
+        self._retired_all_one_tasks.add(tid)
+        self._purge_retired_from_queues(tid)
+
+        s0 = first_sample(prompt_group)
+        meta = s0.metadata if isinstance(s0.metadata, dict) else {}
+        bench = str(meta.get("benchmark") or meta.get("bench") or "")
+        raw_tid = str(meta.get("instance_id") or meta.get("task_id") or s0.label or "")
+        w_ver = max(weight_vers) if weight_vers else None
+        ckpt_prefix = os.environ.get("MILES_ASYNC_CKPT_LABEL", "").strip()
+        ckpt_ver = f"{ckpt_prefix}_w{w_ver}" if (ckpt_prefix and w_ver is not None) else (
+            f"iter_{w_ver}" if w_ver is not None else "base_iter0"
+        )
+        record = {
+            "task_id": tid,
+            "benchmark": bench,
+            "raw_task_id": raw_tid,
+            "n_samples": len(rews),
+            "rewards": [round(r, 4) for r in rews],
+            "ckpt_version": ckpt_ver,
+            "weight_version": w_ver,
+            "elapsed_s": round(elapsed_s, 1) if elapsed_s is not None else None,
+            "avg_response_len": round(sum(resp_lens) / len(resp_lens), 1) if resp_lens else 0.0,
+            "retired_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "reason": f"all_one_{len(rews)}_of_{self.args.n_samples_per_prompt}",
+        }
+        if self._retire_all_one_path:
+            import json as _json
+            from pathlib import Path as _Path
+
+            try:
+                p = _Path(self._retire_all_one_path)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                with p.open("a", encoding="utf-8") as f:
+                    f.write(_json.dumps(record, ensure_ascii=False) + "\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+            except Exception as exc:
+                logger.warning("[ASYNC-RETIRE-ALL1] Failed to persist retired record for %s: %s", tid, exc)
+        logger.info(
+            "[ASYNC-RETIRE-ALL1] Retired mastered task=%s (n=%d all>=%.3f, total_retired=%d) -> %s",
+            tid,
+            len(rews),
+            self._retire_all_one_threshold,
+            len(self._retired_all_one_tasks),
+            self._retire_all_one_path or "<memory-only>",
+        )
+        return True
+
+    @staticmethod
+    def _group_prior_seconds(prompt_group: list[Sample]) -> float:
+        s = first_sample(prompt_group)
+        meta = s.metadata if isinstance(s.metadata, dict) else {}
+        hrs = meta.get("expert_time_estimate_hours")
+        ver = meta.get("verifier_timeout_sec")
+        score = 0.0
+        if hrs is not None:
+            try:
+                score += float(hrs) * 3600.0
+            except (TypeError, ValueError):
+                pass
+        if ver is not None:
+            try:
+                score += float(ver)
+            except (TypeError, ValueError):
+                pass
+        return score if score > 0.0 else 3600.0
+
+    def _lpt_estimated_seconds(self, prompt_group: list[Sample]) -> float:
+        tid = self._group_task_id(prompt_group)
+        if tid in self._lpt_ema_sec:
+            return self._lpt_ema_sec[tid]
+        prior = self._lpt_prior_sec.get(tid)
+        if prior is None:
+            prior = self._group_prior_seconds(prompt_group)
+            self._lpt_prior_sec[tid] = prior
+        return prior
+
+    def _lpt_long_quota(self, budget: int) -> int:
+        """Strict upper bound on concurrent ultra-long groups (<= floor(budget * long_slot_frac))."""
+        if self._lpt_long_slot_frac <= 0.0 or budget <= 0:
+            return 0
+        return min(budget, int(budget * self._lpt_long_slot_frac))
+
+    def _lpt_refill_queues(self) -> None:
+        ds = getattr(self.data_source, "dataset", None)
+        ds_len = len(ds) if ds is not None else 0
+        pull_n = ds_len if ds_len > 0 else max(64, 2 * self._max_in_flight_groups())
+        pulled: list[list[Sample]] = []
+        for _ in range(pull_n):
+            batch = self.data_source.get_samples(1)
+            if not batch:
+                break
+            pulled.append(batch[0])
+        if not pulled:
+            return
+        if self._retire_all_one_enabled and self._retired_all_one_tasks:
+            active_pulled = [g for g in pulled if self._group_task_id(g) not in self._retired_all_one_tasks]
+            skipped = len(pulled) - len(active_pulled)
+            if active_pulled:
+                pulled = active_pulled
+                if skipped:
+                    logger.info(
+                        "[ASYNC-RETIRE-ALL1] Skipped %d retired all-1 tasks during epoch refill (active=%d, total_retired=%d)",
+                        skipped,
+                        len(pulled),
+                        len(self._retired_all_one_tasks),
+                    )
+            else:
+                logger.warning(
+                    "[ASYNC-RETIRE-ALL1] All %d tasks in dataset are retired! Keeping full epoch to avoid stall.",
+                    len(pulled),
+                )
+        # Sort longest-first (LPT) using online EMA duration when available, else metadata prior.
+        pulled.sort(key=self._lpt_estimated_seconds, reverse=True)
+        if len(pulled) > 1 and 0.0 < self._lpt_long_frac < 1.0:
+            n_long = max(1, min(len(pulled) - 1, round(len(pulled) * self._lpt_long_frac)))
+        elif self._lpt_long_frac <= 0.0:
+            n_long = 0
+        else:
+            n_long = len(pulled)
+
+        long_items = pulled[:n_long]
+        short_items = pulled[n_long:]
+        # CRITICAL: `pulled` is sorted descending, so leaving `short_items` in descending order
+        # puts multi-hour tasks at the head of `short_queue` and starves fast/medium tasks!
+        # Default `spt` (shortest-first) lets the 65%-70% fast/medium lane rotate rapidly and
+        # emit complete 8/8 groups while ultra-long tasks stay strictly capped in `long_queue`.
+        if self._lpt_short_order == "spt":
+            short_items.reverse()
+        elif self._lpt_short_order == "shuffle":
+            import random as _random
+
+            _random.shuffle(short_items)
+
+        for grp in long_items:
+            self._lpt_long_task_ids.add(self._group_task_id(grp))
+            self._lpt_long_queue.append(grp)
+        for grp in short_items:
+            self._lpt_long_task_ids.discard(self._group_task_id(grp))
+            self._lpt_short_queue.append(grp)
+        logger.info(
+            "[ASYNC-LPT] Refilled epoch queues: pulled=%d -> long_q=%d short_q=%d short_order=%s "
+            "(long_top3=%s short_head3=%s)",
+            len(pulled),
+            len(self._lpt_long_queue),
+            len(self._lpt_short_queue),
+            self._lpt_short_order,
+            [(self._group_task_id(g), round(self._lpt_estimated_seconds(g), 0)) for g in long_items[:3]],
+            [(self._group_task_id(g), round(self._lpt_estimated_seconds(g), 0)) for g in short_items[:3]],
+        )
+
+    def _lpt_pop_eligible(self, q: deque[list[Sample]], *, allow_long: bool = True) -> list[Sample] | None:
+        n = len(q)
+        for _ in range(n):
+            cand = q.popleft()
+            tid = self._group_task_id(cand)
+            if self._retire_all_one_enabled and tid in self._retired_all_one_tasks:
+                continue
+            if not allow_long and tid in self._lpt_long_task_ids:
+                q.append(cand)
+                continue
+            if not self._lpt_dedup_inflight or tid not in self._lpt_in_flight_tasks:
+                return cand
+            q.append(cand)
+        return None
+
+    def _lpt_pick_next_group(self, *, long_only: bool = False) -> tuple[list[Sample], str] | None:
+        budget = self._max_in_flight_groups()
+        long_quota = self._lpt_long_quota(budget)
+        long_in_flight = sum(1 for _, lane, _ in self._lpt_task_meta.values() if lane == "long")
+        allow_long = long_in_flight < long_quota
+
+        if long_only and not allow_long:
+            return None
+
+        if self._retry_buffer:
+            cand = self._lpt_pop_eligible(self._retry_buffer, allow_long=allow_long)
+            if cand is not None:
+                tid = self._group_task_id(cand)
+                lane = "long" if tid in self._lpt_long_task_ids else "short"
+                if not long_only or lane == "long":
+                    return cand, lane
+                self._retry_buffer.appendleft(cand)
+
+        if not self._lpt_long_queue and not self._lpt_short_queue:
+            self._lpt_refill_queues()
+
+        if long_only:
+            if not self._lpt_long_queue:
+                self._lpt_refill_queues()
+            order = [("long", self._lpt_long_queue)]
+        elif allow_long:
+            if not self._lpt_long_queue:
+                self._lpt_refill_queues()
+            order = [("long", self._lpt_long_queue), ("short", self._lpt_short_queue)]
+        else:
+            # Strict ultra-long cap: stay inside the fast/medium queue whenever short tasks exist.
+            if not self._lpt_short_queue:
+                self._lpt_refill_queues()
+            order = [("short", self._lpt_short_queue)]
+
+        for lane, q in order:
+            cand = self._lpt_pop_eligible(q)
+            if cand is not None:
+                return cand, lane
+
+        # Refill once and re-try eligible non-duplicate tasks without breaching the long cap.
+        self._lpt_refill_queues()
+        for lane, q in order:
+            cand = self._lpt_pop_eligible(q)
+            if cand is not None:
+                return cand, lane
+
+        # Work-conserving fallback: prefer a duplicate short task over exceeding `long_quota`.
+        for lane, q in order:
+            if q:
+                return q.popleft(), lane
+
+        if long_only:
+            return None
+
+        # Degenerate case: dataset has zero short tasks at all.
+        if self._lpt_long_queue:
+            return self._lpt_long_queue.popleft(), "long"
+        return self.data_source.get_samples(1)[0], "short"
+
+    def _submit_one_group(self, *, long_only: bool = False) -> asyncio.Task | None:
+        lane = "default"
+        if self._lpt_enabled:
+            picked = self._lpt_pick_next_group(long_only=long_only)
+            if picked is None:
+                return None
+            prompt_group, lane = picked
+            samples = [prompt_group]
+        else:
+            if long_only:
+                return None
+            prompt_group = None
+            ds = getattr(self.data_source, "dataset", None)
+            max_tries = max(64, len(ds) if ds is not None else 64)
+            fallback_group = None
+            for _ in range(max_tries):
+                cand_batch = [self._retry_buffer.popleft()] if self._retry_buffer else self.data_source.get_samples(1)
+                if not cand_batch:
+                    break
+                cand = cand_batch[0]
+                if fallback_group is None:
+                    fallback_group = cand
+                if self._retire_all_one_enabled and self._group_task_id(cand) in self._retired_all_one_tasks:
+                    continue
+                prompt_group = cand
+                break
+            if prompt_group is None:
+                prompt_group = fallback_group
+            if prompt_group is None:
+                return None
+            samples = [prompt_group]
         stamp_kv_cache_namespace(samples, namespace=self._curr_kv_cache_namespace)
         self._scheduler.on_submit(samples)
-        [prompt_group] = samples
-        task = asyncio.create_task(self._generate_group(prompt_group))
+        task = asyncio.create_task(self._generate_group(prompt_group, is_long=(lane == "long")))
         self._running_tasks.append(_RunningTask(prompt_group=prompt_group, task=task))
+        if self._lpt_enabled:
+            tid = self._group_task_id(prompt_group)
+            self._lpt_in_flight_tasks.add(tid)
+            self._lpt_task_meta[task] = (tid, lane, time.monotonic())
         return task
 
-    async def _generate_group(self, prompt_group: list[Sample]) -> DataBufferInput:
-        result = await generate_and_rm_group(
-            self.state,
-            prompt_group,
-            sampling_params=self.state.sampling_params.copy(),
-            evaluation=False,
-            sample_done_callback=self._scheduler.sample_done_callback,
-        )
-        return DataBufferInput(prompt_group=prompt_group, group=result)
+    def _extract_unit_reward(self, unit: Sample | list[Sample]) -> float | None:
+        samples = unit if isinstance(unit, list) else [unit]
+        if not samples:
+            return None
+        for s in samples:
+            if getattr(s, "status", None) == Sample.Status.ABORTED or s.reward is None:
+                return None
+            val = s.get_reward_value(self.args)
+            if val is None:
+                return None
+        return float(samples[0].get_reward_value(self.args))
+
+    @staticmethod
+    def _stamp_partial_baseline(unit: Sample | list[Sample], baseline: float) -> None:
+        samples = unit if isinstance(unit, list) else [unit]
+        for s in samples:
+            meta = dict(s.metadata) if isinstance(s.metadata, dict) else {}
+            meta["partial_group_baseline"] = float(baseline)
+            s.metadata = meta
+
+    async def _generate_group(self, prompt_group: list[Sample], *, is_long: bool = False) -> DataBufferInput | None:
+        sched_cb = self._scheduler.sample_done_callback
+        partial_lock = asyncio.Lock()
+        partial_buf: list[tuple[int, Sample | list[Sample], float]] = []
+        partial_dispatched = False
+        partial_baseline: float | None = None
+        partial_aborted = False
+        n_total = len(prompt_group)
+
+        async def _on_sample_complete(sample_idx: int, res: Sample | list[Sample]) -> None:
+            nonlocal partial_dispatched, partial_baseline, partial_aborted
+            if not self._partial_enabled:
+                return
+            async with partial_lock:
+                rew = self._extract_unit_reward(res)
+                if not partial_dispatched:
+                    if rew is None:
+                        partial_aborted = True
+                        return
+                    partial_buf.append((sample_idx, res, rew))
+                    if partial_aborted or len(partial_buf) < self._partial_min_k:
+                        return
+                    rews = [r for _, _, r in partial_buf]
+                    all_same = min(rews) == max(rews)
+                    if self._partial_wait_degen and all_same and len(partial_buf) < n_total:
+                        return
+                    partial_baseline = sum(rews) / len(rews)
+                    partial_dispatched = True
+                    chunk_prompts = [prompt_group[i] for i, _, _ in partial_buf]
+                    chunk_group = [u for _, u, _ in partial_buf]
+                    partial_buf.clear()
+                    await self._output.put(DataBufferInput(prompt_group=chunk_prompts, group=chunk_group))
+                else:
+                    if partial_baseline is not None:
+                        self._stamp_partial_baseline(res, partial_baseline)
+                    await self._output.put(DataBufferInput(prompt_group=[prompt_group[sample_idx]], group=[res]))
+
+        on_complete_cb = _on_sample_complete if self._partial_enabled else None
+
+        if not DynamicPriorityConfig.from_env().enabled:
+            result = await generate_and_rm_group(
+                self.state,
+                prompt_group,
+                sampling_params=self.state.sampling_params.copy(),
+                evaluation=False,
+                sample_done_callback=sched_cb,
+                on_sample_complete=on_complete_cb,
+            )
+            return None if partial_dispatched else DataBufferInput(prompt_group=prompt_group, group=result)
+
+        tid = self._group_task_id(prompt_group)
+        tracker = register_group_priority(prompt_group, is_long=is_long, task_id=tid)
+
+        def _on_sample_done() -> None:
+            if sched_cb is not None:
+                sched_cb()
+            tracker.on_sample_done()
+
+        t_group_start = time.time()
+        try:
+            result = await generate_and_rm_group(
+                self.state,
+                prompt_group,
+                sampling_params=self.state.sampling_params.copy(),
+                evaluation=False,
+                sample_done_callback=_on_sample_done,
+                on_sample_complete=on_complete_cb,
+            )
+            coord = get_fast_cohort_coordinator()
+            if coord is not None and coord.config.enabled:
+                valid = [s for s in result if getattr(s, "status", None) != Sample.Status.ABORTED]
+                if valid:
+                    resp_lens = [int(getattr(s, "response_length", 0) or 0) for s in valid]
+                    mean_tok = sum(resp_lens) / len(resp_lens) if any(resp_lens) else 0.0
+                    coord.record_task_completion(
+                        tid,
+                        elapsed_secs=max(1.0, time.time() - t_group_start),
+                        mean_tokens=mean_tok,
+                    )
+            return None if partial_dispatched else DataBufferInput(prompt_group=prompt_group, group=result)
+        finally:
+            unregister_group_priority(prompt_group)
 
     async def _worker_loop(self) -> None:
         active: set[asyncio.Task] = set()
+        if self._load_aware_enabled and self._load_poller_task is None:
+            self._load_poller_task = asyncio.create_task(self._load_poll_loop())
         while True:
             await self._producer_resumed.wait()
+            throttled = False
             while self._scheduler.has_capacity(pending_groups=len(active), group_budget=self._max_in_flight_groups()):
-                active.add(self._submit_one_group())
-            done, active = await self._scheduler.wait_for_progress(active)
+                admission = self._load_aware_admission_mode()
+                if admission == "pause":
+                    throttled = True
+                    break
+                task = self._submit_one_group(long_only=(admission == "long_only"))
+                if task is None:
+                    throttled = True
+                    break
+                active.add(task)
+            if not active:
+                await asyncio.sleep(min(2.0, self._load_poll_secs))
+                continue
+            if throttled:
+                # Re-check backpressure promptly when P queue drains, without stalling completions.
+                done, active = await asyncio.wait(
+                    active,
+                    timeout=min(5.0, self._load_poll_secs),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            else:
+                done, active = await self._scheduler.wait_for_progress(active)
             for task in done:
                 prompt_group = next(x.prompt_group for x in self._running_tasks if x.task is task)
                 entry = self._collect_group_result(task, prompt_group)
-                await self._output.put(entry)
+                group_elapsed: float | None = None
+                if self._lpt_enabled:
+                    meta = self._lpt_task_meta.pop(task, None)
+                    if meta is not None:
+                        tid, lane, t0 = meta
+                        # Only remove from in-flight set if no other running task shares tid.
+                        if not any(m_tid == tid for m_tid, _, _ in self._lpt_task_meta.values()):
+                            self._lpt_in_flight_tasks.discard(tid)
+                        elapsed = max(1.0, time.monotonic() - t0)
+                        group_elapsed = elapsed
+                        prev = self._lpt_ema_sec.get(tid)
+                        self._lpt_ema_sec[tid] = (
+                            elapsed if prev is None else (self._lpt_ema_alpha * elapsed + (1.0 - self._lpt_ema_alpha) * prev)
+                        )
+                        self._lpt_completed_count += 1
+                        if self._lpt_completed_count % 10 == 0:
+                            long_if = sum(1 for _, ln, _ in self._lpt_task_meta.values() if ln == "long")
+                            short_if = sum(1 for _, ln, _ in self._lpt_task_meta.values() if ln == "short")
+                            logger.info(
+                                "[ASYNC-LPT] completed=%d in_flight(long=%d,short=%d,uniq=%d) "
+                                "retired_all1=%d last=(%s,%s,%.0fs,ema=%.0fs)",
+                                self._lpt_completed_count,
+                                long_if,
+                                short_if,
+                                len(self._lpt_in_flight_tasks),
+                                len(self._retired_all_one_tasks),
+                                tid,
+                                lane,
+                                elapsed,
+                                self._lpt_ema_sec[tid],
+                            )
+                self._maybe_retire_all_one(prompt_group, entry, elapsed_s=group_elapsed)
+                if entry is not None:
+                    await self._output.put(entry)
                 self._running_tasks = [x for x in self._running_tasks if x.task is not task]
 
-    def _collect_group_result(self, task: asyncio.Task, prompt_group: list[Sample]) -> DataBufferInput:
+    def _collect_group_result(self, task: asyncio.Task, prompt_group: list[Sample]) -> DataBufferInput | None:
         if not task.cancelled():
             return task.result()
 
@@ -220,7 +905,10 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         do_print = True
 
         for entry in entries:
-            assert len(entry.group) == args.n_samples_per_prompt
+            if self._partial_enabled:
+                assert 1 <= len(entry.group) <= args.n_samples_per_prompt
+            else:
+                assert len(entry.group) == args.n_samples_per_prompt
 
             if do_print:
                 sample = first_sample(entry.group)

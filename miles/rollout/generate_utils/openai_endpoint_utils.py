@@ -3,12 +3,18 @@ Utilities for the OpenAI endpoint
 """
 
 import asyncio
+import hashlib
 import logging
 import random
 from argparse import Namespace
 
 from miles.rollout.generate_utils.sampling_mask import should_return_sampling_mask
 from miles.rollout.session.errors import OutputStoreContractError
+from miles.rollout.session.priority import (
+    DynamicPriorityConfig,
+    GroupPriorityTracker,
+    lookup_sample_priority_tracker,
+)
 from miles.rollout.session.samples.codec import (
     COMPUTED_FIELDS,
     COMPUTED_FIELDS_V2,
@@ -26,6 +32,26 @@ logger = logging.getLogger(__name__)
 _SESSION_REQUEST_TIMEOUT = 120
 
 
+def _resolve_prefill_group_key(sample: Sample | None) -> str | None:
+    """Return a deterministic task/group key shared by all N rollouts of the same prompt."""
+    if sample is None:
+        return None
+    meta = sample.metadata if isinstance(sample.metadata, dict) else {}
+    task_id = str(meta.get("instance_id") or meta.get("task_id") or "").strip()
+    if task_id:
+        bench = str(meta.get("benchmark") or meta.get("bench") or "").strip()
+        return f"{bench}:{task_id}" if bench else task_id
+    group_idx = getattr(sample, "group_index", None)
+    if group_idx is not None:
+        return f"group:{group_idx}"
+    prompt = getattr(sample, "prompt", None)
+    if prompt:
+        raw = prompt if isinstance(prompt, str) else str(prompt)
+        digest = hashlib.blake2b(raw.encode("utf-8", errors="ignore"), digest_size=8).hexdigest()
+        return f"prompt:{digest}"
+    return None
+
+
 class OpenAIEndpointTracer:
     def __init__(
         self,
@@ -34,6 +60,7 @@ class OpenAIEndpointTracer:
         session_server_instance_id: str | None = None,
         samples_wire_fields: tuple[str, ...] = COMPUTED_FIELDS,
         agent_router_url: str | None = None,
+        priority_tracker: GroupPriorityTracker | None = None,
     ):
         self.router_url = router_url
         self.session_id = session_id
@@ -45,6 +72,7 @@ class OpenAIEndpointTracer:
         # extended under --use-session-server v2 (create() selects from args;
         # direct constructions keep v1).
         self.samples_wire_fields = samples_wire_fields
+        self._priority_tracker = priority_tracker
 
     @property
     def session_server_id(self) -> str:
@@ -58,6 +86,7 @@ class OpenAIEndpointTracer:
         evaluation: bool = False,
         sampling_params: dict | None = None,
         extra_key: str | None = None,
+        sample: Sample | None = None,
     ):
         instances = args.session_server_instances
         if not instances:
@@ -72,8 +101,21 @@ class OpenAIEndpointTracer:
         session_params = {
             key: value for key, value in (sampling_params or {}).items() if key in CreateSessionRequest.model_fields
         }
+        priority_tracker = None
+        priority_fields: dict = {}
+        if not evaluation and DynamicPriorityConfig.from_env().enabled:
+            priority_tracker = lookup_sample_priority_tracker(sample)
+            if priority_tracker is not None:
+                priority_fields = priority_tracker.initial_create_fields()
+        prefill_group_key = _resolve_prefill_group_key(sample)
         body = CreateSessionRequest.model_validate(
-            {**session_params, "evaluation": evaluation, "extra_key": extra_key}
+            {
+                **session_params,
+                **priority_fields,
+                "evaluation": evaluation,
+                "extra_key": extra_key,
+                "prefill_group_key": prefill_group_key,
+            }
         )
         use_v2 = args.use_session_server == "v2"
         samples_wire_fields = COMPUTED_FIELDS_V2 if use_v2 else COMPUTED_FIELDS
@@ -81,12 +123,15 @@ class OpenAIEndpointTracer:
             samples_wire_fields += ROLLOUT_SAMPLING_MASK_FIELDS
         response = await post(f"{session_url}/sessions", body.model_dump(exclude_none=True), action="post")
         session_id = response["session_id"]
+        if priority_tracker is not None:
+            priority_tracker.register_session(session_url, session_id)
         return OpenAIEndpointTracer(
             router_url=session_url,
             session_id=session_id,
             session_server_instance_id=instance.instance_id,
             samples_wire_fields=samples_wire_fields,
             agent_router_url=instance.external_url,
+            priority_tracker=priority_tracker,
         )
 
     async def collect_samples(
@@ -116,6 +161,8 @@ class OpenAIEndpointTracer:
                 raise StorePlanError(f"session {self.session_id}: {exc.body}") from exc
             raise
         finally:
+            if self._priority_tracker is not None:
+                self._priority_tracker.unregister_session(self.session_id)
             # Without a decoded reply, the session's DELETE also deletes the objects it handed over.
             delete_url = self.base_url if reply is not None else f"{self.base_url}?samples_received=false"
             try:

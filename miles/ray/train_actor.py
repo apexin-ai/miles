@@ -289,6 +289,10 @@ class TrainRayActor(NodeProbeMixin):
         """clear_memory's step-end memory line, for a step that keeps its cache (--no-clear-memory-every-step)."""
         print_memory("after train step, cache kept")
 
+    def warmup_no_step(self) -> None:
+        """Run a synthetic forward+backward pass without stepping the optimizer to pre-compile kernels."""
+        return None
+
     @abc.abstractmethod
     def sleep(self) -> None:
         raise NotImplementedError

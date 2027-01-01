@@ -3,6 +3,11 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 from miles.backends.training_utils.data.context_parallel import get_local_response_loss_masks, get_sum_of_sample_mean
+from miles.backends.training_utils.data.selective_cp import (
+    compute_selective_cp_loss_and_normalizer,
+    count_local_supervised_tokens,
+    slice_response_mask_for_sub_cp,
+)
 from miles.backends.training_utils.loss.hub.advantages import compute_advantages, normalize_advantages
 from miles.backends.training_utils.loss.hub.logit_processors import get_log_probs_and_entropy, get_values  # noqa: F401
 from miles.backends.training_utils.loss.hub.losses import get_loss_function
@@ -172,18 +177,36 @@ def loss_function(
           "values" (1D tensor: [count, metric1, metric2, ...]).
           Tinker losses may also return "per_datum" outputs.
     """
+    if batch.get("_pending_packed_rl_repack") is not None:
+        from miles.backends.training_utils.data.dsv41_doc_packing import finalize_packed_bshd_rl_batch
+
+        finalize_packed_bshd_rl_batch(batch)
+
     parallel_state = get_parallel_state()
     num_tokens = count_loss_tokens(batch["loss_masks"])
-    num_samples = len(batch["response_lengths"])
+    num_samples = int(batch.get("sample_count", len(batch["response_lengths"])))
+
+    if not args.backend.calculate_per_token_loss and batch.get("packed_sample_weights") is not None:
+        # Multi-document packed sequence under per-sample equal weighting:
+        # each token already carries `m_{d,t} / max(N_d, 1)` computed on its full unsplit doc `d`,
+        # so denominator=1.0 reconstructs exact `sum_d (1 / max(N_d, 1)) * sum_{t in d} m_{d,t} * loss_t`
+        # across arbitrary CP partitions and document length skew.
+        _loss_masks_for_mean = batch["packed_sample_weights"]
+        _denominators_for_mean = [
+            torch.ones((), dtype=torch.float32, device=w.device) for w in _loss_masks_for_mean
+        ]
+    else:
+        _loss_masks_for_mean = batch["loss_masks"]
+        _denominators_for_mean = batch.get("rollout_mask_sums", None)
 
     sum_of_sample_mean = get_sum_of_sample_mean(
         batch["total_lengths"],
         batch["response_lengths"],
-        batch["loss_masks"],
+        _loss_masks_for_mean,
         args.backend.calculate_per_token_loss,
         args.qkv_format,
         batch.get("max_seq_lens", None),
-        denominators=batch.get("rollout_mask_sums", None),
+        denominators=_denominators_for_mean,
     )
 
     func = get_loss_function(args, batch.get("loss_fn"))
@@ -205,6 +228,84 @@ def loss_function(
         )
     else:
         loss, log = func(fn_args, batch, logits, sum_of_sample_mean)
+
+    if (sel_mb := batch.get("selective_cp_microbatch")) is not None:
+        base_cp_size = int(batch.get("selective_cp_base_cp_size", parallel_state.cp.size))
+        active_cp_size = int(batch.get("selective_cp_active_cp_size", sel_mb.cp_size))
+        active_cp_rank = int(batch.get("selective_cp_active_cp_rank", parallel_state.cp.rank))
+        max_seq_lens = batch.get("max_seq_lens", None)
+        piece_rows = int(logits.size(1)) if hasattr(logits, "size") else None
+        local_masks = []
+        seq_start = 0
+        for idx, (t_len, r_len, m) in enumerate(
+            zip(batch["total_lengths"], batch["response_lengths"], batch["loss_masks"], strict=True)
+        ):
+            local_masks.append(
+                slice_response_mask_for_sub_cp(
+                    t_len,
+                    r_len,
+                    m,
+                    cp_size=active_cp_size,
+                    cp_rank=active_cp_rank,
+                    qkv_format=args.qkv_format,
+                    allgather_cp=bool(getattr(args, "allgather_cp", False)),
+                    max_seq_len=max_seq_lens[idx] if max_seq_lens is not None else None,
+                    seq_start=seq_start,
+                    piece_rows=piece_rows,
+                )
+            )
+            seq_start += t_len
+        local_num_tokens = count_local_supervised_tokens(local_masks)
+
+        if num_rollouts is not None:
+            global_batch_size = num_rollouts
+        else:
+            assert args.use_dynamic_global_batch_size == ("dynamic_global_batch_size" in batch)
+            global_batch_size = batch.get("dynamic_global_batch_size", args.backend.global_batch_size)
+        loss_normalizer = 1 if is_multi_lora_enabled(args) else global_batch_size
+
+        res = compute_selective_cp_loss_and_normalizer(
+            loss,
+            active_cp_size=active_cp_size,
+            base_cp_size=base_cp_size,
+            dp_size=parallel_state.intra_dp.size,
+            local_num_tokens=local_num_tokens,
+            full_microbatch_num_tokens=num_tokens,
+            num_microbatches=num_microbatches,
+            global_batch_size=loss_normalizer,
+            calculate_per_token_loss=args.backend.calculate_per_token_loss,
+            apply_megatron_loss_scaling=apply_megatron_loss_scaling,
+            num_step_tokens=num_step_tokens,
+            is_padding=sel_mb.is_padding,
+            scaling_mode="local_tokens",
+            grad_anchor=logits,
+        )
+        per_datum = log.pop("per_datum", None) if batch.get("loss_fn") is not None else None
+        if sel_mb.is_padding:
+            log_count = torch.zeros((), dtype=torch.float32, device=logits.device)
+            log_vals = [torch.zeros((), dtype=torch.float32, device=logits.device) for _ in log.values()]
+        elif args.backend.calculate_per_token_loss:
+            # aggregate_train_losses() multiplies all-reduced values by base_cp_size
+            # (assuming values[0] was replicated on every base_cp rank). Since
+            # Selective CP partitions tokens disjointly across sub-CP lanes, multiply
+            # local_num_tokens by base_cp_size so value * base_cp_size / values[0]
+            # yields the exact per-token mean loss (matching non-Selective CP).
+            log_count = local_num_tokens.to(device=logits.device, dtype=torch.float32) * float(base_cp_size)
+            log_vals = list(log.values())
+        else:
+            log_count = torch.tensor(
+                float(num_samples) * float(base_cp_size) / float(active_cp_size), device=logits.device
+            )
+            log_vals = list(log.values())
+        return (
+            res.scaled_loss,
+            res.reported_num_tokens.to(device=logits.device),
+            {
+                **({"per_datum": per_datum} if per_datum is not None else {}),
+                "keys": list(log.keys()),
+                "values": stack_log_values([log_count] + log_vals, device=logits.device),
+            },
+        )
 
     # Forces autograd to traverse the full graph on every rank to avoid hang.
     # fp32 sum: an fp16 logits sum can overflow to inf, and 0 * inf is nan.

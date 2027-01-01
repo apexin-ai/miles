@@ -19,7 +19,15 @@ class DeepSeekV41VisionRouter(TopKRouter):
         self.register_buffer("expert_bias_vl", torch.zeros_like(self.expert_bias, dtype=torch.float32))
 
     def routing(self, logits, padding_mask=None, input_ids=None, packed_seq_params=None):
-        ids = self.config.v41_runtime.input_ids
+        _rts = getattr(self.config, "v41_runtimes", None)
+        if _rts:
+            from miles_plugins.models.deepseek_v4_1.deepseek_v4_1 import get_runtime
+
+            _lid = getattr(self, "layer_number", None)
+            rt = get_runtime(self.config, layer_id=(_lid - 1) if _lid is not None else None)
+        else:
+            rt = self.config.v41_runtime
+        ids = rt.input_ids
         if ids is None or ids.shape[0] != logits.shape[1]:
             raise ValueError("V4.1 image router did not receive the matching token IDs")
         length = logits.shape[0]

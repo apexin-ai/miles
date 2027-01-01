@@ -1731,9 +1731,16 @@ def miles_validate_args(args):
 
     if args.qkv_format == "bshd":
         assert args.train_backend == "megatron", "bshd format is only supported for megatron backend."
-        assert (
-            args.use_dynamic_batch_size is False
-        ), "Dynamic batch size is not supported for bshd format. Please specify --micro-batch-size instead."
+        _doc_packing_on = os.environ.get("MILES_DSV41_DOC_PACKING", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        assert args.use_dynamic_batch_size is False or _doc_packing_on, (
+            "Dynamic batch size is not supported for bshd format unless MILES_DSV41_DOC_PACKING=1. "
+            "Please specify --micro-batch-size instead."
+        )
 
     if args.skip_actor_forward_only:
         validate_skip_actor_forward_only(args)

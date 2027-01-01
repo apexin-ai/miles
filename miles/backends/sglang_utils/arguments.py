@@ -1,4 +1,5 @@
 import argparse
+import os
 
 from sglang.srt.server_args import ServerArgs
 
@@ -155,7 +156,16 @@ def validate_args(args):
         enable_dp_attention=args.sglang_enable_dp_attention,
         dp_size=args.sglang_dp_size,
     ):
-        args.router_dp_aware = True
+        # When SessionServer handles sticky routed_dp_rank directly (MILES_SESSION_DP_SIZE > 1)
+        # or MILES_ROUTER_DISABLE_DP_AWARE=1, skip sglang_router --dp-aware (sglang_router-0.3.2
+        # ignores attn_dp_size and breaks GET /model_info with HTTP 500 http://0.0.0.0/model_info).
+        disable_dp_aware = os.environ.get("MILES_ROUTER_DISABLE_DP_AWARE", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        ) or int(os.environ.get("MILES_SESSION_DP_SIZE", "1") or "1") > 1
+        if not disable_dp_aware:
+            args.router_dp_aware = True
 
     if args.sglang_router_policy is None and args.use_session_server:
         args.sglang_router_policy = "manual"

@@ -5,31 +5,90 @@ key. Everything here is synchronous pure data — serving policy,
 concurrency, and tokenization live one layer up in ``session_state``.
 """
 
+from array import array
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 from miles.rollout.session.types import SessionRecord
+from miles.rollout.session.v2.record_spool import read_spooled_record
 from miles.utils.chat_template_utils.message_matcher_hub import SessionMessageMatcher, strict_message_matches
 
 MAX_NODES = 1024
 
 
+def _common_prefix_len(a: list[int], b: list[int]) -> int:
+    """Longest common prefix length, fast-pathed for TITO append-only turns."""
+    la, lb = len(a), len(b)
+    n = la if la < lb else lb
+    if n == 0:
+        return 0
+    # Fast path 1: exact prefix match (99%+ of turns).
+    if a[:n] == b[:n]:
+        return n
+    # Fast path 2: TITO trimmed a small suffix (<= 16 stop tokens).
+    k0 = max(0, n - 16)
+    if k0 > 0 and a[:k0] == b[:k0]:
+        for i in range(k0, n):
+            if a[i] != b[i]:
+                return i
+        return n
+    # Fallback: linear scan.
+    for i in range(n):
+        if a[i] != b[i]:
+            return i
+    return n
+
+
 @dataclass
 class TrajectoryNode:
-    """End of one model generation (SessionRecord is 1:1 with the node)."""
+    """End of one model generation (SessionRecord is 1:1 with the node).
+
+    Token IDs are stored in O(T) delta form (``_parent_keep_len`` + compact
+    4-byte ``array('i')`` ``_delta_token_ids``) instead of O(T^2) Python
+    ``list[int]`` snapshots, and cold ``SessionRecord`` payloads can live on
+    local NVMe via ``_record_path`` until ``collect_samples()`` reads them.
+    """
 
     delta_messages: list[dict[str, Any]]
-    token_ids: list[int]  # full root->node snapshot
     completion_span: tuple[int, int]  # this node's sampled completion within token_ids
     seq: int  # per-session logical commit order — THE ordering key
     committed_at: float  # wall clock, decoration only (NTP-unsafe; never order by this)
     response_id: str  # upstream response id: the agent-branch <-> leaf join key
-    record: SessionRecord
     finish_reason: str
+    num_tokens: int
+    _parent_keep_len: int
+    _delta_token_ids: array = field(repr=False)
+    _record: SessionRecord | None = field(default=None, repr=False)
+    _record_path: Path | None = field(default=None, repr=False)
+    spec_meta_info: dict[str, Any] | None = field(default=None, repr=False)
     # Full resolved request for this generation, held by reference: read-only once committed.
     turn_args: dict[str, Any] = field(default_factory=dict)
     parent: "TrajectoryNode | None" = None
     children: list["TrajectoryNode"] = field(default_factory=list, repr=False)
+
+    @property
+    def token_ids(self) -> list[int]:
+        """Reconstruct full root->node token IDs on demand from O(T) delta arrays."""
+        if self.parent is None and self._parent_keep_len == 0:
+            return self._delta_token_ids.tolist()
+        buf = array("i")
+        for node in self.path_nodes():
+            if len(buf) > node._parent_keep_len:
+                del buf[node._parent_keep_len :]
+            buf.extend(node._delta_token_ids)
+        return buf.tolist()
+
+    @property
+    def record(self) -> SessionRecord:
+        """Return the in-memory ``SessionRecord`` or materialize it from NVMe spool."""
+        if self._record is not None:
+            return self._record
+        if self._record_path is not None:
+            prompt_len = self.completion_span[0]
+            prompt_ids = self.token_ids[:prompt_len]
+            return read_spooled_record(self._record_path, prompt_token_ids=prompt_ids)
+        raise RuntimeError(f"TrajectoryNode seq={self.seq} has neither in-memory record nor spooled record path")
 
     @property
     def truncated(self) -> bool:
@@ -89,9 +148,12 @@ class SessionTree:
         completion_span: tuple[int, int],
         committed_at: float,
         response_id: str,
-        record: SessionRecord,
+        record: SessionRecord | None = None,
+        record_path: Path | None = None,
+        spec_meta_info: dict[str, Any] | None = None,
         finish_reason: str,
         turn_args: dict[str, Any] | None = None,
+        parent_token_ids: list[int] | None = None,
     ) -> TrajectoryNode:
         if len(self.nodes) >= MAX_NODES:
             raise ValueError(
@@ -99,15 +161,28 @@ class SessionTree:
                 f"further — this almost always means the harness is not replaying "
                 f"history verbatim"
             )
+        if record is None and record_path is None:
+            raise ValueError("create_node requires either record or record_path")
+        if parent is None:
+            keep_len = 0
+            delta_arr = array("i", token_ids)
+        else:
+            p_ids = parent_token_ids if parent_token_ids is not None else parent.token_ids
+            keep_len = _common_prefix_len(p_ids, token_ids)
+            delta_arr = array("i", token_ids[keep_len:])
         node = TrajectoryNode(
             delta_messages=list(delta_messages),
-            token_ids=list(token_ids),
             completion_span=completion_span,
             seq=len(self.nodes),
             committed_at=committed_at,
             response_id=response_id,
-            record=record,
             finish_reason=finish_reason,
+            num_tokens=len(token_ids),
+            _parent_keep_len=keep_len,
+            _delta_token_ids=delta_arr,
+            _record=record,
+            _record_path=record_path,
+            spec_meta_info=spec_meta_info,
             turn_args=turn_args or {},
             parent=parent,
         )

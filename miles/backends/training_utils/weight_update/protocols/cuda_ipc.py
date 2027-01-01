@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 from argparse import Namespace
 from collections.abc import Sequence
 from concurrent.futures import Future
@@ -32,6 +33,11 @@ from .broadcast import (
 logger = logging.getLogger(__name__)
 
 
+def _async_weight_sync_enabled() -> bool:
+    """Opt-in (`MILES_RL_ASYNC_WEIGHT_SYNC=1`): overlap producer bucket gather/flatten with SGLang IPC load."""
+    return os.environ.get("MILES_RL_ASYNC_WEIGHT_SYNC", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 class UpdateWeightFromTensor(WeightTransferProtocol):
     """
     Colocated transfer: every training rank serializes its bucket to CUDA-IPC
@@ -49,6 +55,7 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
         """
         super().__init__(args)
         self._model_update_groups = None
+        self._pending_sync: tuple[list[Future], Any] | None = None
         # Overwritten with "miles" when connect finds a distributed engine tail.
         self.group_name = "miles-colocate"
 
@@ -159,7 +166,49 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
             self.args.check_weight_update_equal or not self.use_distribute
         )
 
+    def _flush_pending_sync(self) -> None:
+        pending = self._pending_sync
+        if pending is None:
+            return
+        self._pending_sync = None
+        futures, long_lived_tensors = pending
+        del pending
+        try:
+            check_weight_sync_results(async_utils.wait_futures(futures or []), is_lora=False)
+            # Only the gather source receives the engine RPC future, but every rank
+            # owns storage referenced by the gathered CUDA IPC handles. Keep each
+            # producer bucket alive until its consumer has completed the import.
+            if self._ipc_gather_group is not None:
+                dist.barrier(group=self._ipc_gather_group)
+        finally:
+            del long_lived_tensors
+
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
+        if _async_weight_sync_enabled() and not self.use_distribute and self._ipc_gather_group is not None:
+            # Double-buffered async colocate pipeline:
+            # 1) Flatten & IPC-serialize bucket_k while SGLang is still loading bucket_{k-1}.
+            # 2) Wait for bucket_{k-1} HTTP completion + IPC-group barrier + free its backing tensors,
+            #    guaranteeing strictly 1 in-flight HTTP request per engine (zero SGLang concurrency race)
+            #    and 100% IPC storage lifetime safety.
+            # 3) Submit bucket_k and return immediately so HfWeightIteratorDirect can overlap H2D,
+            #    convert_to_hf, and NCCL ExpertGather for bucket_{k+1} with SGLang loading bucket_k.
+            serialized_tensors, long_lived_tensors = _serialize_colocated_bucket(bucket)
+            try:
+                self._flush_pending_sync()
+                futures = _submit_serialized_to_colocated_engine(
+                    serialized_tensors=serialized_tensors,
+                    ipc_engine=self._ipc_engine,
+                    ipc_gather_src=self._ipc_gather_src,
+                    ipc_gather_group=self._ipc_gather_group,
+                    selector=self._selector,
+                )
+            except Exception:
+                del long_lived_tensors
+                raise
+            self._pending_sync = (futures, long_lived_tensors)
+            return
+
+        self._flush_pending_sync()
         futures, long_lived_tensors = _send_to_colocated_engine(
             hf_named_tensors=bucket,
             ipc_engine=self._ipc_engine,
@@ -185,26 +234,51 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
             dist.barrier(group=self._ipc_gather_group)
         del long_lived_tensors
 
+    def after_base_weights(self) -> None:
+        self._flush_pending_sync()
+
+    def finalize(self, weight_version: int) -> None:
+        self._flush_pending_sync()
+
     def after_engines_resumed(self) -> None:
+        self._flush_pending_sync()
         torch.cuda.ipc_collect()
+        if _should_skip_post_sync_empty_cache():
+            return
         torch.cuda.empty_cache()
 
 
-def _send_to_colocated_engine(
-    hf_named_tensors: list[tuple[str, torch.Tensor]],
-    *,
-    ipc_engine,
-    ipc_gather_src,
-    ipc_gather_group,
-    selector: str = "all",
-) -> tuple[list[Future], Any]:
-    # Placeholder ranks (GPU slots reserved but no engine) have no gather group.
-    # gather_object is only collective among group members, so we skip entirely.
-    if ipc_gather_group is None:
-        return [], None
+def _should_skip_post_sync_empty_cache() -> bool:
+    """Opt-in guard to avoid multi-second global CUDA allocator teardown after IPC sync.
 
-    is_gather_src = dist.get_rank() == ipc_gather_src
-    long_live_tensors = []
+    Controlled by:
+      - ``MILES_RL_SKIP_POST_SYNC_EMPTY_CACHE=1`` (default ``0``: preserve legacy behavior)
+      - ``MILES_RL_POST_SYNC_EMPTY_CACHE_MIN_FREE_GIB`` (default ``16.0`` GiB)
+
+    ``torch.cuda.ipc_collect()`` still runs unconditionally so IPC handles are
+    released; ``torch.cuda.empty_cache()`` is only skipped when physical GPU
+    free memory meets or exceeds the configured floor.
+    """
+    raw = os.environ.get("MILES_RL_SKIP_POST_SYNC_EMPTY_CACHE", "0").strip().lower()
+    if raw not in ("1", "true", "yes", "on"):
+        return False
+    try:
+        min_free_gib = float(os.environ.get("MILES_RL_POST_SYNC_EMPTY_CACHE_MIN_FREE_GIB", "16.0"))
+    except ValueError:
+        min_free_gib = 16.0
+    if min_free_gib <= 0.0:
+        return True
+    try:
+        free_bytes, _total_bytes = torch.cuda.mem_get_info()
+    except Exception:
+        return False
+    return free_bytes >= int(min_free_gib * (1024**3))
+
+
+def _serialize_colocated_bucket(
+    hf_named_tensors: list[tuple[str, torch.Tensor]],
+) -> tuple[list[Any], list[dict[str, Any]]]:
+    long_live_tensors: list[dict[str, Any]] = []
 
     if getattr(
         FlattenedTensorBucket, "supports_multi_dtypes", False
@@ -218,7 +292,7 @@ def _send_to_colocated_engine(
                 converted_named_tensors_by_dtypes[dtype] = []
             converted_named_tensors_by_dtypes[dtype].append((name, tensor))
 
-    serialized_tensors: list = []
+    serialized_tensors: list[Any] = []
     for _dtype, named_tensors in converted_named_tensors_by_dtypes.items():
         flattened_tensor_bucket = FlattenedTensorBucket(named_tensors=named_tensors)
         flattened_tensor_data = {
@@ -228,6 +302,18 @@ def _send_to_colocated_engine(
         long_live_tensors.append(flattened_tensor_data)
         serialized_tensors.append(MultiprocessingSerializer.serialize(flattened_tensor_data, output_str=True))
 
+    return serialized_tensors, long_live_tensors
+
+
+def _submit_serialized_to_colocated_engine(
+    *,
+    serialized_tensors: list[Any],
+    ipc_engine,
+    ipc_gather_src,
+    ipc_gather_group,
+    selector: str = "all",
+) -> list[Future]:
+    is_gather_src = dist.get_rank() == ipc_gather_src
     serialized_named_tensors = [None] * dist.get_world_size(ipc_gather_group) if is_gather_src else None
     dist.gather_object(
         serialized_tensors,
@@ -248,6 +334,30 @@ def _send_to_colocated_engine(
             }
             futures.append(async_utils.submit(_update_weights_from_tensor_gated(ipc_gate, ipc_engine, kwargs)))
 
+    return futures
+
+
+def _send_to_colocated_engine(
+    hf_named_tensors: list[tuple[str, torch.Tensor]],
+    *,
+    ipc_engine,
+    ipc_gather_src,
+    ipc_gather_group,
+    selector: str = "all",
+) -> tuple[list[Future], Any]:
+    # Placeholder ranks (GPU slots reserved but no engine) have no gather group.
+    # gather_object is only collective among group members, so we skip entirely.
+    if ipc_gather_group is None:
+        return [], None
+
+    serialized_tensors, long_live_tensors = _serialize_colocated_bucket(hf_named_tensors)
+    futures = _submit_serialized_to_colocated_engine(
+        serialized_tensors=serialized_tensors,
+        ipc_engine=ipc_engine,
+        ipc_gather_src=ipc_gather_src,
+        ipc_gather_group=ipc_gather_group,
+        selector=selector,
+    )
     return futures, long_live_tensors
 
 

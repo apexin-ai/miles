@@ -168,5 +168,18 @@ def get_packed_seq_params(batch: dict[str, torch.Tensor], args: Namespace) -> Pa
         )
         batch["packed_seq_params"] = packed_seq_params
         return packed_seq_params
+    elif batch.get("cu_seqlens") is not None:
+        packed_seq_params = PackedSeqParamsWithHostCuSeqlens(
+            cu_seqlens_q=batch["cu_seqlens"],
+            cu_seqlens_kv=batch["cu_seqlens"],
+            max_seqlen_q=batch.get("max_seqlen"),
+            max_seqlen_kv=batch.get("max_seqlen"),
+            qkv_format=args.qkv_format,
+            cu_seqlens_host=batch.get("cu_seqlens_host", ()),
+            total_tokens=batch["cu_seqlens_host"][-1] if batch.get("cu_seqlens_host") else None,
+            sample_count=batch.get("sample_count"),
+        )
+        batch["packed_seq_params"] = packed_seq_params
+        return packed_seq_params
     else:
         return None

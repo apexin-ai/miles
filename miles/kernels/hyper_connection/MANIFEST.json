@@ -1,0 +1,27 @@
+{
+  "arch": "sm_90a+sm_103a",
+  "archs": [
+    "sm_90a",
+    "sm_103a"
+  ],
+  "cu_tree_sha16": "448d25c4449e6b87",
+  "cu_tree_sha256": "448d25c4449e6b876f0de39630f00a02fa3b0902ecd659d77848fc72fefe3242",
+  "cuda_major": 13,
+  "cuda_version": "13.0",
+  "kernels": {
+    "lib_mhc_fused_cuda.so": {
+      "cu_relpath": "hyper_connection/mhc_fused_cuda.cu",
+      "cu_sha256": "bc8a03e96cbe09b0124db406d2bc09470b286346f5c60020b08c68d4a4a6b6b3",
+      "size_bytes": 1310632,
+      "so_sha256": "c0ac0f963044e218e1cfe8cdffe94f6e2b08419db7ad3a91b1bae6f42a420b37"
+    },
+    "lib_mhc_proj_rms_cuda.so": {
+      "cu_relpath": "hyper_connection/mhc_proj_rms_cuda.cu",
+      "cu_sha256": "4743eb9fcbf57fca243fd5c886731ff621ba0726b31a0369cca4b904542aadbb",
+      "size_bytes": 1704536,
+      "so_sha256": "a51618f59a0445db646b718139dc2433d9500c43d93f297d998c89f5d1b77331"
+    }
+  },
+  "schema_version": 1,
+  "source_commit": "5f86ec4b0dd95761685a70d7b9decd84744e3bc8"
+}

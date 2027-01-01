@@ -1,6 +1,8 @@
 import asyncio
 import logging
+import os
 import time
+import urllib.parse
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -8,6 +10,7 @@ from typing import Any
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
+from miles.backends.training_utils.weight_update.session import weight_update_selector
 from miles.dashboard import hooks as dashboard_hooks
 from miles.ray.rollout.eval_fleet import EvalFleetInfo, EvalFleetPin, InferenceControllerEvalFleet
 from miles.ray.rollout.rollout_server import RolloutServer, create_rollout_servers
@@ -26,7 +29,7 @@ from miles.utils.context_lock import (
     requires_lock,
     with_lock,
 )
-from miles.utils.ft_utils.api_server.models import CellStatus
+from miles.utils.ft_utils.api_server.models import CellStatus, TriState
 from miles.utils.init_once import InitOnce, init_once
 from miles.utils.logging_utils import configure_logger
 from miles.utils.misc import SimpleTicker, partition
@@ -42,6 +45,92 @@ TICK_INTERVAL_SECONDS = 5.0
 CELL_TICK_TIMEOUT_SECONDS = 120.0
 CELLS_READY_POLL_INTERVAL_SECONDS = 2.0
 CELLS_READY_TIMEOUT_SECONDS = 3600.0
+DEFAULT_P2P_WEIGHT_SYNC_PORT_BASE = 29700
+_P2P_WEIGHT_SYNC_PORT_WINDOW = 2000
+_P2P_FAILURE_BACKOFF_SECONDS: tuple[float, ...] = (60.0, 120.0, 300.0)
+
+
+def _extract_p2p_layout(server_info: dict[str, Any]) -> tuple[Any, ...] | None:
+    tp_size = server_info.get("tp_size")
+    if not isinstance(tp_size, int) or tp_size <= 0:
+        return None
+    pp_size = server_info.get("pp_size")
+    pp_size = 1 if pp_size is None else int(pp_size)
+    ep_size = server_info.get("ep_size")
+    ep_size = 1 if ep_size is None else int(ep_size)
+    enable_dp_attention = bool(server_info.get("enable_dp_attention", False))
+    moe_runner_backend = server_info.get("moe_runner_backend")
+    speculative_algorithm = server_info.get("speculative_algorithm")
+    return (
+        tp_size,
+        pp_size,
+        ep_size,
+        enable_dp_attention,
+        moe_runner_backend,
+        speculative_algorithm,
+    )
+
+
+def _normalize_disaggregation_mode(server_info: dict[str, Any]) -> str:
+    mode = server_info.get("disaggregation_mode")
+    if mode is None or mode == "null":
+        return "null"
+    return str(mode)
+
+
+def _is_cell_healthy_for_p2p_seed(cell: ServerCell) -> bool:
+    if not cell.is_serving:
+        return False
+    status = cell.cell_status()
+    conds = {c.type: c.status for c in status.conditions}
+    return conds.get("Healthy") != TriState.FALSE
+
+
+def _extract_canonical_snapshot_info(server_info: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(server_info, dict):
+        return None
+    direct = server_info.get("canonical_weight_snapshot")
+    if isinstance(direct, dict):
+        return direct
+    internal_states = server_info.get("internal_states")
+    if isinstance(internal_states, list) and internal_states:
+        first = internal_states[0]
+        if isinstance(first, dict) and isinstance(first.get("canonical_weight_snapshot"), dict):
+            return first["canonical_weight_snapshot"]
+    return None
+
+
+def _is_canonical_snapshot_compatible(
+    snap_info: dict[str, Any] | None,
+    *,
+    selector: str,
+    weight_version: str,
+) -> bool:
+    if not isinstance(snap_info, dict):
+        return False
+    if not snap_info.get("available"):
+        return False
+    if int(snap_info.get("num_tensors") or 0) <= 0:
+        return False
+    snap_ver = snap_info.get("weight_version")
+    if snap_ver is None or str(snap_ver) != str(weight_version):
+        return False
+    snap_selector = snap_info.get("selector")
+    if snap_selector == "all":
+        return True
+    return snap_selector == selector
+
+
+def _check_p2p_pair_results(step_name: str, results: Sequence[Any]) -> str | None:
+    errors: list[str] = []
+    for label, res in zip(("seed", "dst"), results, strict=True):
+        if isinstance(res, BaseException):
+            errors.append(f"{label} raised {res!r}")
+        elif isinstance(res, dict) and res.get("success") is False:
+            errors.append(f"{label} failed: {res.get('message')}")
+    if errors:
+        return f"{step_name}: {'; '.join(errors)}"
+    return None
 
 
 @enforce_lock_discipline
@@ -63,6 +152,8 @@ class InferenceController:
         self._eval_fleet: InferenceControllerEvalFleet | None = None
         self._watcher_disposers: list[StopWatchFn] = []
         self._ticker: SimpleTicker | None = None
+        self._p2p_sync_counter: int = 0
+        self._p2p_failure_backoff: dict[tuple[str, str], dict[str, Any]] = {}
 
     @lock_exempt
     @init_once
@@ -413,6 +504,503 @@ class InferenceController:
             skip_list=skip_list,
             cell_ids=cell_ids,
         )
+
+    # -------------------------- peer-to-peer weight sync -----------------------------
+
+    @requires_lock
+    def _allocate_p2p_ports(self, tp_size: int) -> tuple[str, int]:
+        port_base = int(
+            os.environ.get("MILES_P2P_WEIGHT_SYNC_PORT_BASE", str(DEFAULT_P2P_WEIGHT_SYNC_PORT_BASE))
+            or str(DEFAULT_P2P_WEIGHT_SYNC_PORT_BASE)
+        )
+        port_window = max(tp_size * 8, _P2P_WEIGHT_SYNC_PORT_WINDOW)
+        num_slots = max(1, port_window // max(1, tp_size))
+        slot = self._p2p_sync_counter % num_slots
+        sync_id = self._p2p_sync_counter
+        self._p2p_sync_counter += 1
+        start_port = port_base + slot * tp_size
+        ports = ",".join(str(start_port + i) for i in range(tp_size))
+        return ports, sync_id
+
+    @requires_lock
+    def _get_p2p_failure_backoff_map(self) -> dict[tuple[str, str], dict[str, Any]]:
+        backoff_map = getattr(self, "_p2p_failure_backoff", None)
+        if backoff_map is None:
+            backoff_map = {}
+            self._p2p_failure_backoff = backoff_map
+        return backoff_map
+
+    @requires_lock
+    def _p2p_pair_backoff_remaining(
+        self,
+        dst_id: str,
+        seed_id: str,
+        *,
+        dst_workers_hash: str | None,
+        seed_weight_version: str | None,
+        now: float | None = None,
+    ) -> float:
+        backoff_map = self._get_p2p_failure_backoff_map()
+        key = (dst_id, seed_id)
+        entry = backoff_map.get(key)
+        if entry is None:
+            return 0.0
+        # Reset immediately if dst restarted (new workers_hash) or seed moved to a new weight_version.
+        if (
+            entry.get("dst_workers_hash") != dst_workers_hash
+            or entry.get("seed_weight_version") != seed_weight_version
+        ):
+            backoff_map.pop(key, None)
+            return 0.0
+        ts = time.monotonic() if now is None else now
+        remaining = float(entry.get("next_retry_at", 0.0)) - ts
+        return remaining if remaining > 0.0 else 0.0
+
+    @requires_lock
+    def _record_p2p_failure(
+        self,
+        dst_id: str,
+        seed_id: str,
+        *,
+        dst_workers_hash: str | None,
+        seed_weight_version: str | None,
+        now: float | None = None,
+    ) -> tuple[int, float]:
+        backoff_map = self._get_p2p_failure_backoff_map()
+        key = (dst_id, seed_id)
+        prev = backoff_map.get(key)
+        if (
+            prev is not None
+            and prev.get("dst_workers_hash") == dst_workers_hash
+            and prev.get("seed_weight_version") == seed_weight_version
+        ):
+            failures = int(prev.get("failures", 0)) + 1
+        else:
+            failures = 1
+        delay = _P2P_FAILURE_BACKOFF_SECONDS[min(failures - 1, len(_P2P_FAILURE_BACKOFF_SECONDS) - 1)]
+        ts = time.monotonic() if now is None else now
+        backoff_map[key] = {
+            "failures": failures,
+            "next_retry_at": ts + delay,
+            "dst_workers_hash": dst_workers_hash,
+            "seed_weight_version": seed_weight_version,
+        }
+        return failures, delay
+
+    @requires_lock
+    def _clear_p2p_failures_for_dst(self, dst_id: str) -> None:
+        backoff_map = self._get_p2p_failure_backoff_map()
+        for key in [k for k in backoff_map if k[0] == dst_id]:
+            backoff_map.pop(key, None)
+
+    @with_lock
+    async def sync_pending_cells_from_peer(self, model_id: str | None = None) -> dict[str, Any]:
+        """Pull latest weights into pending inference cells directly from layout-compatible
+        healthy serving peers over NCCL P2P, flush destination KV cache, update weight_version,
+        and mark them serving."""
+        synced: dict[str, dict[str, Any]] = {}
+        skipped: dict[str, str] = {}
+        failed: dict[str, str] = {}
+
+        servers = [srv for srv in self._get_servers_of_model_id(model_id) if srv.update_weights]
+        for srv in servers:
+            pending_cells = [cell for cell in srv.normal_server_cells.values() if cell.is_pending_weights]
+            if not pending_cells:
+                continue
+
+            serving_candidates = [
+                cell for cell in srv.normal_server_cells.values() if _is_cell_healthy_for_p2p_seed(cell)
+            ]
+            if not serving_candidates:
+                for dst_cell in pending_cells:
+                    msg = "no healthy serving peer available"
+                    logger.info(
+                        "[EXTERNAL-ENGINE-P2P-RESYNC] Skipping %s: %s; leaving in StatePendingWeights",
+                        dst_cell.meta.cell_id,
+                        msg,
+                    )
+                    skipped[dst_cell.meta.cell_id] = msg
+                continue
+
+            seed_infos: dict[str, dict[str, Any]] = {}
+            for seed in serving_candidates:
+                try:
+                    info = await seed.api_client.get_server_info()
+                    if isinstance(info, dict):
+                        seed_infos[seed.meta.cell_id] = info
+                except Exception as exc:
+                    logger.warning(
+                        "[EXTERNAL-ENGINE-P2P-RESYNC] Failed to query /server_info on seed candidate %s: %r",
+                        seed.meta.cell_id,
+                        exc,
+                    )
+
+            for dst_cell in pending_cells:
+                dst_id = dst_cell.meta.cell_id
+                try:
+                    dst_info = await dst_cell.api_client.get_server_info()
+                except Exception as exc:
+                    msg = f"failed to query /server_info on dst: {exc!r}"
+                    logger.warning("[EXTERNAL-ENGINE-P2P-RESYNC] %s: %s", dst_id, msg)
+                    failed[dst_id] = msg
+                    continue
+
+                dst_layout = _extract_p2p_layout(dst_info) if isinstance(dst_info, dict) else None
+                if dst_layout is None:
+                    msg = f"invalid or missing layout in dst /server_info: {dst_info!r}"
+                    logger.warning("[EXTERNAL-ENGINE-P2P-RESYNC] Skipping %s: %s", dst_id, msg)
+                    skipped[dst_id] = msg
+                    continue
+
+                selector = weight_update_selector(
+                    speculative_algorithm=dst_info.get("speculative_algorithm"),
+                    enable_mtp_training=bool(getattr(self.args, "enable_mtp_training", False)),
+                )
+                dst_mode = _normalize_disaggregation_mode(dst_info)
+                compatible_seeds: list[tuple[int, str, ServerCell, dict[str, Any]]] = []
+                heterogeneous_seeds: list[tuple[int, str, ServerCell, dict[str, Any]]] = []
+                for seed in serving_candidates:
+                    if seed.meta.cell_id == dst_id:
+                        continue
+                    s_info = seed_infos.get(seed.meta.cell_id)
+                    if s_info is None:
+                        continue
+                    same_mode_rank = 0 if _normalize_disaggregation_mode(s_info) == dst_mode else 1
+                    if _extract_p2p_layout(s_info) == dst_layout:
+                        compatible_seeds.append((same_mode_rank, seed.meta.cell_id, seed, s_info))
+                    else:
+                        heterogeneous_seeds.append((same_mode_rank, seed.meta.cell_id, seed, s_info))
+
+                compatible_seeds.sort(key=lambda item: (item[0], item[1]))
+                heterogeneous_seeds.sort(key=lambda item: (item[0], item[1]))
+
+                dst_workers_hash = getattr(dst_cell.meta, "workers_hash", None)
+                selected_seed: ServerCell | None = None
+                selected_seed_info: dict[str, Any] | None = None
+                seed_weight_version: str | None = None
+                use_heterogeneous_canonical = False
+                backoff_skipped_remaining: list[tuple[str, float]] = []
+
+                # Plan C Step 1: Homogeneous fast-path (raw NCCL P2P).
+                for _, _, cand_seed, cand_info in compatible_seeds:
+                    try:
+                        ver = await cand_seed.api_client.get_weight_version()
+                    except Exception as exc:
+                        logger.warning(
+                            "[EXTERNAL-ENGINE-P2P-RESYNC] Failed to query weight_version on seed %s: %r",
+                            cand_seed.meta.cell_id,
+                            exc,
+                        )
+                        continue
+                    if ver is None or str(ver).strip() == "":
+                        continue
+                    ver_str = str(ver)
+                    rem = self._p2p_pair_backoff_remaining(
+                        dst_id,
+                        cand_seed.meta.cell_id,
+                        dst_workers_hash=dst_workers_hash,
+                        seed_weight_version=ver_str,
+                    )
+                    if rem > 0.0:
+                        backoff_skipped_remaining.append((cand_seed.meta.cell_id, rem))
+                        continue
+                    selected_seed = cand_seed
+                    selected_seed_info = cand_info
+                    seed_weight_version = ver_str
+                    break
+
+                # Plan C Step 2: Heterogeneous fallback via Host-RAM canonical weight snapshot.
+                if selected_seed is None:
+                    for _, _, cand_seed, cand_info in heterogeneous_seeds:
+                        snap_info = _extract_canonical_snapshot_info(cand_info)
+                        if not snap_info or not snap_info.get("available"):
+                            continue
+                        try:
+                            ver = await cand_seed.api_client.get_weight_version()
+                        except Exception as exc:
+                            logger.warning(
+                                "[EXTERNAL-ENGINE-P2P-RESYNC] Failed to query weight_version on canonical seed %s: %r",
+                                cand_seed.meta.cell_id,
+                                exc,
+                            )
+                            continue
+                        if ver is None or str(ver).strip() == "":
+                            continue
+                        ver_str = str(ver)
+                        if not _is_canonical_snapshot_compatible(
+                            snap_info, selector=selector, weight_version=ver_str
+                        ):
+                            logger.debug(
+                                "[EXTERNAL-ENGINE-P2P-RESYNC] Canonical snapshot on %s not compatible "
+                                "(snap=%r, want selector=%s weight_version=%s)",
+                                cand_seed.meta.cell_id,
+                                snap_info,
+                                selector,
+                                ver_str,
+                            )
+                            continue
+                        rem = self._p2p_pair_backoff_remaining(
+                            dst_id,
+                            cand_seed.meta.cell_id,
+                            dst_workers_hash=dst_workers_hash,
+                            seed_weight_version=ver_str,
+                        )
+                        if rem > 0.0:
+                            backoff_skipped_remaining.append((cand_seed.meta.cell_id, rem))
+                            continue
+                        selected_seed = cand_seed
+                        selected_seed_info = cand_info
+                        seed_weight_version = ver_str
+                        use_heterogeneous_canonical = True
+                        break
+
+                if selected_seed is None or selected_seed_info is None or seed_weight_version is None:
+                    if backoff_skipped_remaining:
+                        min_rem = min(r for _, r in backoff_skipped_remaining)
+                        seeds_desc = ", ".join(f"{sid} ({rem:.1f}s)" for sid, rem in backoff_skipped_remaining)
+                        msg = (
+                            f"all candidate seeds in P2P failure backoff (earliest retry in {min_rem:.1f}s: "
+                            f"{seeds_desc})"
+                        )
+                    else:
+                        msg = (
+                            f"no layout-compatible healthy serving peer and no peer with compatible "
+                            f"canonical weight snapshot (layout={dst_layout}, selector={selector})"
+                        )
+                    logger.info(
+                        "[EXTERNAL-ENGINE-P2P-RESYNC] Skipping %s: %s; leaving in StatePendingWeights",
+                        dst_id,
+                        msg,
+                    )
+                    skipped[dst_id] = msg
+                    continue
+
+                seed_id = selected_seed.meta.cell_id
+                seed_host = urllib.parse.urlparse(selected_seed.server_url).hostname
+                if not seed_host:
+                    msg = f"could not parse host IP from seed server_url={selected_seed.server_url!r}"
+                    logger.error("[EXTERNAL-ENGINE-P2P-RESYNC] %s: %s", dst_id, msg)
+                    failed[dst_id] = msg
+                    continue
+
+                t0 = time.monotonic()
+                transfer_ok = False
+                transfer_err: str | None = None
+                extra_sync_info: dict[str, Any] = {}
+
+                if use_heterogeneous_canonical:
+                    seed_layout = _extract_p2p_layout(selected_seed_info)
+                    snap_info = _extract_canonical_snapshot_info(selected_seed_info) or {}
+                    logger.info(
+                        "[EXTERNAL-ENGINE-P2P-RESYNC] Starting HETEROGENEOUS canonical P2P sync "
+                        "dst=%s <- seed=%s (dst_layout=%s != seed_layout=%s, host=%s, "
+                        "weight_version=%s, selector=%s, tensors=%s, total_bytes=%s)",
+                        dst_id,
+                        seed_id,
+                        dst_layout,
+                        seed_layout,
+                        seed_host,
+                        seed_weight_version,
+                        selector,
+                        snap_info.get("num_tensors"),
+                        snap_info.get("total_bytes"),
+                    )
+                    try:
+                        export_res = await selected_seed.api_client.start_canonical_weights_export(
+                            master_address="0.0.0.0",
+                            port=0,
+                            selector=selector,
+                            expected_weight_version=seed_weight_version,
+                        )
+                        if not isinstance(export_res, dict) or not export_res.get("success"):
+                            transfer_err = (
+                                f"start_canonical_weights_export failed on seed={seed_id}: "
+                                f"{export_res.get('message') if isinstance(export_res, dict) else export_res!r}"
+                            )
+                        else:
+                            export_port = int(export_res.get("port") or 0)
+                            export_token = str(export_res.get("token") or "")
+                            if export_port <= 0 or not export_token:
+                                transfer_err = (
+                                    f"start_canonical_weights_export returned invalid port/token: {export_res!r}"
+                                )
+                            else:
+                                recv_res = await dst_cell.api_client.receive_canonical_weights_from_remote_instance(
+                                    seed_host=seed_host,
+                                    seed_port=export_port,
+                                    token=export_token,
+                                    selector=selector,
+                                    expected_weight_version=seed_weight_version,
+                                )
+                                if not isinstance(recv_res, dict) or not recv_res.get("success"):
+                                    transfer_err = (
+                                        f"receive_canonical_weights_from_remote_instance failed on dst={dst_id}: "
+                                        f"{recv_res.get('message') if isinstance(recv_res, dict) else recv_res!r}"
+                                    )
+                                else:
+                                    transfer_ok = True
+                                    extra_sync_info = {
+                                        "mode": "heterogeneous_canonical_snapshot",
+                                        "num_tensors": int(
+                                            recv_res.get("num_tensors") or export_res.get("num_tensors") or 0
+                                        ),
+                                        "total_bytes": int(
+                                            recv_res.get("total_bytes") or export_res.get("total_bytes") or 0
+                                        ),
+                                    }
+                    except Exception as exc:
+                        transfer_err = repr(exc)
+                        logger.exception(
+                            "[EXTERNAL-ENGINE-P2P-RESYNC] Exception during HETEROGENEOUS canonical P2P transfer "
+                            "dst=%s <- seed=%s",
+                            dst_id,
+                            seed_id,
+                        )
+                else:
+                    tp_size = dst_layout[0]
+                    ports, sync_id = self._allocate_p2p_ports(tp_size)
+                    group_name = f"p2p_resync_{int(time.time() * 1000)}_{sync_id}"
+                    shared_store = int(selected_seed_info.get("nnodes") or 1) > 1 or int(dst_info.get("nnodes") or 1) > 1
+
+                    logger.info(
+                        "[EXTERNAL-ENGINE-P2P-RESYNC] Starting P2P weight sync dst=%s <- seed=%s "
+                        "(host=%s, tp_size=%d, weight_version=%s, selector=%s, group=%s, shared_store=%s)",
+                        dst_id,
+                        seed_id,
+                        seed_host,
+                        tp_size,
+                        seed_weight_version,
+                        selector,
+                        group_name,
+                        shared_store,
+                    )
+
+                    try:
+                        await selected_seed.api_client.pause_generation(mode="in_place")
+                        init_results = await asyncio.gather(
+                            selected_seed.api_client.init_weights_send_group_for_remote_instance(
+                                master_address=seed_host,
+                                ports=ports,
+                                group_rank=0,
+                                world_size=2,
+                                group_name=group_name,
+                                backend="nccl",
+                                shared_store=shared_store,
+                            ),
+                            dst_cell.api_client.init_weights_send_group_for_remote_instance(
+                                master_address=seed_host,
+                                ports=ports,
+                                group_rank=1,
+                                world_size=2,
+                                group_name=group_name,
+                                backend="nccl",
+                                shared_store=shared_store,
+                            ),
+                            return_exceptions=True,
+                        )
+                        init_err = _check_p2p_pair_results("init_weights_send_group_for_remote_instance", init_results)
+                        if init_err is not None:
+                            transfer_err = init_err
+                        else:
+                            xfer_results = await asyncio.gather(
+                                selected_seed.api_client.send_weights_to_remote_instance(
+                                    master_address=seed_host,
+                                    ports=ports,
+                                    group_name=group_name,
+                                    selector=selector,
+                                ),
+                                dst_cell.api_client.receive_weights_from_remote_instance(
+                                    master_address=seed_host,
+                                    ports=ports,
+                                    group_name=group_name,
+                                    selector=selector,
+                                ),
+                                return_exceptions=True,
+                            )
+                            xfer_err = _check_p2p_pair_results("p2p_weight_transfer", xfer_results)
+                            if xfer_err is not None:
+                                transfer_err = xfer_err
+                            else:
+                                transfer_ok = True
+                                extra_sync_info = {"mode": "homogeneous_raw_nccl"}
+                    except Exception as exc:
+                        transfer_err = repr(exc)
+                        logger.exception(
+                            "[EXTERNAL-ENGINE-P2P-RESYNC] Exception during P2P transfer dst=%s <- seed=%s",
+                            dst_id,
+                            seed_id,
+                        )
+                    finally:
+                        try:
+                            await selected_seed.api_client.continue_generation()
+                        except Exception:
+                            logger.exception(
+                                "[EXTERNAL-ENGINE-P2P-RESYNC] Failed to continue_generation on seed=%s after P2P sync",
+                                seed_id,
+                            )
+
+                if not transfer_ok:
+                    failures, delay = self._record_p2p_failure(
+                        dst_id,
+                        seed_id,
+                        dst_workers_hash=dst_workers_hash,
+                        seed_weight_version=seed_weight_version,
+                    )
+                    logger.error(
+                        "[EXTERNAL-ENGINE-P2P-RESYNC] P2P transfer failed for dst=%s from seed=%s "
+                        "(consecutive_failures=%d, backoff=%.0fs): %s; leaving in StatePendingWeights",
+                        dst_id,
+                        seed_id,
+                        failures,
+                        delay,
+                        transfer_err,
+                    )
+                    failed[dst_id] = str(transfer_err)
+                    continue
+
+                try:
+                    await dst_cell.api_client.flush_cache()
+                    await dst_cell.api_client.update_weight_version(weight_version=seed_weight_version)
+                    await dst_cell.mark_weights_ready()
+                except Exception as exc:
+                    failures, delay = self._record_p2p_failure(
+                        dst_id,
+                        seed_id,
+                        dst_workers_hash=dst_workers_hash,
+                        seed_weight_version=seed_weight_version,
+                    )
+                    logger.exception(
+                        "[EXTERNAL-ENGINE-P2P-RESYNC] Post-transfer finalization failed for dst=%s from seed=%s "
+                        "(consecutive_failures=%d, backoff=%.0fs); leaving in StatePendingWeights",
+                        dst_id,
+                        seed_id,
+                        failures,
+                        delay,
+                    )
+                    failed[dst_id] = f"post_transfer_failed: {exc!r}"
+                    continue
+
+                self._clear_p2p_failures_for_dst(dst_id)
+                elapsed = time.monotonic() - t0
+                mode_str = extra_sync_info.get("mode", "homogeneous_raw_nccl")
+                logger.info(
+                    "[EXTERNAL-ENGINE-P2P-RESYNC] Synced %s from %s (mode=%s, weight_version=%s, elapsed=%.2fs) "
+                    "and marked serving",
+                    dst_id,
+                    seed_id,
+                    mode_str,
+                    seed_weight_version,
+                    elapsed,
+                )
+                synced[dst_id] = {
+                    "seed_cell_id": seed_id,
+                    "weight_version": seed_weight_version,
+                    "selector": selector,
+                    "elapsed_seconds": round(elapsed, 3),
+                    **extra_sync_info,
+                }
+
+        return {"synced": synced, "skipped": skipped, "failed": failed}
 
     # -------------------------- tick -----------------------------
 

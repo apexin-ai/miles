@@ -259,6 +259,16 @@ def setup_model_and_optimizer(
                 args.backend, f.name
             )  # config-access-exempt: attribute selected at runtime from f.name
     config = OptimizerConfig(**kwargs)
+    _pp_opt_frac_raw = os.environ.get("MILES_DSV41_OPT_OFFLOAD_FRAC_PER_PP", "").strip()
+    if _pp_opt_frac_raw and config.optimizer_cpu_offload:
+        _pp_vals = [float(x) for x in _pp_opt_frac_raw.split(",") if x.strip() != ""]
+        if _pp_vals:
+            _pp_r = mpu.get_pipeline_model_parallel_rank()
+            config.optimizer_offload_fraction = _pp_vals[_pp_r] if _pp_r < len(_pp_vals) else _pp_vals[-1]
+            logger.info(
+                f"[MILES_DSV41_OPT_OFFLOAD_FRAC_PER_PP] pp_rank={_pp_r} -> "
+                f"optimizer_offload_fraction={config.optimizer_offload_fraction}"
+            )
     if args.stream_optimizer_state_to_disk and not _is_muon_optimizer(config.optimizer):
         config.defer_main_param_initialization = True
     config.timers = None
@@ -424,6 +434,8 @@ def forward_only(
 
     config = get_model_config(model[0])
 
+    _active_phase_num_mbs = [num_microbatches]
+
     @dumper_phase_util.wrap_forward_step
     def forward_step(
         data_iterator: DataIterator, model: GPTModel, return_schedule_plan: bool = False
@@ -482,6 +494,17 @@ def forward_only(
         )
         if use_rollout_sampling_mask:
             callback_kwargs["rollout_sampling_mask"] = rollout_sampling_mask
+
+        packed_doc_meta = batch.get("packed_doc_meta")
+        if packed_doc_meta is not None:
+            from miles.backends.training_utils.data.dsv41_doc_packing import unpack_bshd_packed_forward_outputs
+
+            base_cb = partial(f, **callback_kwargs)
+
+            def _unpacked_cb(logits_out, _base=base_cb, _meta=packed_doc_meta, _fmt=args.qkv_format):
+                return unpack_bshd_packed_forward_outputs(_base(logits_out), _meta, qkv_format=_fmt)
+
+            return output_tensor, _unpacked_cb
 
         return output_tensor, partial(f, **callback_kwargs)
 
@@ -548,6 +571,44 @@ def run_forward_backward_pass(
         else ()
     )
 
+    _active_phase_num_mbs = [num_microbatches]
+    _batch_keys = [
+        "tokens",
+        "multimodal_train_inputs",
+        "packed_seq_params",
+        "total_lengths",
+        "response_lengths",
+        "loss_masks",
+        "log_probs",
+        "ref_log_probs",
+        "values",
+        "advantages",
+        "returns",
+        "rollout_log_probs",
+        "rollout_topk_token_ids",
+        "rollout_topk_lengths",
+        "rollout_topk_log_probs",
+        "max_seq_lens",
+        "witness_ids",
+        "opd_reverse_kl",
+        "rollout_mask_sums",
+        "loss_weights",
+        "target_tokens",
+        "sample_indices",
+        *sampling_mask_keys,
+    ]
+    _prefetch_queues: dict[int, object] = {}
+    _unified_cp_ctx: dict[str, object] = {}
+
+    def _fetch_batch_for_iter(it: DataIterator):
+        return get_batch(
+            it,
+            _batch_keys,
+            args.data_pad_size_multiplier,
+            args.qkv_format,
+            allgather_cp=args.allgather_cp,
+        )
+
     @dumper_phase_util.wrap_forward_step
     def forward_step(data_iterator: DataIterator, model: GPTModel, return_schedule_plan: bool = False) -> tuple[
         torch.Tensor,
@@ -565,139 +626,145 @@ def run_forward_backward_pass(
             (loss, num_elems, {"keys": list[str], "values": torch.Tensor}).
         """
 
-        # Get the batch.
-        batch = get_batch(
-            data_iterator,
-            [
-                "tokens",
-                "multimodal_train_inputs",
-                "packed_seq_params",
-                "total_lengths",
-                "response_lengths",
-                "loss_masks",
-                "log_probs",
-                "ref_log_probs",
-                "values",
-                "advantages",
-                "returns",
-                "rollout_log_probs",
-                "rollout_topk_token_ids",
-                "rollout_topk_lengths",
-                "rollout_topk_log_probs",
-                "max_seq_lens",
-                "witness_ids",
-                "opd_reverse_kl",
-                "rollout_mask_sums",
-                "loss_weights",
-                "target_tokens",
-                "sample_indices",
-                *sampling_mask_keys,
-            ],
-            args.data_pad_size_multiplier,
-            args.qkv_format,
-            allgather_cp=args.allgather_cp,
-        )
-        ddp_trace.on_microbatch(batch)
+        # Wave 20-II: In unified mixed-CP 1F1B, peek this microbatch's SubCPHandle BEFORE get_batch
+        # so both get_batch (token/mask slicing) and model(...) execute under this wave's exact CP group.
+        _u_handle = None
+        _u_ps = None
+        _u_models = None
+        _u_ctx = nullcontext()
+        if _unified_cp_ctx:
+            _sel_mbs = getattr(data_iterator, "rollout_data", {}).get("selective_cp_microbatches")
+            if _sel_mbs is not None and data_iterator.offset < len(_sel_mbs):
+                _sel_mb = _sel_mbs[data_iterator.offset]
+                _u_handle = _unified_cp_ctx["hierarchy"].get(_sel_mb.cp_size)
+                _u_ps = _unified_cp_ctx["parallel_state"]
+                _u_models = _unified_cp_ctx["models"]
+                from miles.backends.training_utils.data.varlen_wave20 import unified_cp_microbatch_context
 
-        if "adapter_token_counts" in batch:
-            from megatron.bridge.peft.multi_lora_layers import set_tokens_per_adapter_slot
+                _u_ctx = unified_cp_microbatch_context(_u_models, _u_ps, _u_handle)
 
-            set_tokens_per_adapter_slot(model, batch["adapter_token_counts"])
+        with _u_ctx:
+            # Get the batch (from background prefetch queue when MILES_DSV41_ASYNC_BATCH_PREFETCH=1).
+            _pq = _prefetch_queues.get(id(data_iterator))
+            batch = _pq.pop_next() if _pq is not None else _fetch_batch_for_iter(data_iterator)
+            if _u_handle is not None:
+                batch["selective_cp_active_cp_size"] = _u_handle.cp_size
+                batch["selective_cp_active_cp_rank"] = _u_handle.cp_rank
+            ddp_trace.on_microbatch(batch)
 
-        from miles.utils.replay_base import all_replay_managers
+            if "adapter_token_counts" in batch:
+                from megatron.bridge.peft.multi_lora_layers import set_tokens_per_adapter_slot
 
-        old_stages = [m.stage for m in all_replay_managers]
-        for m in all_replay_managers:
-            m.stage = "replay_forward"
+                set_tokens_per_adapter_slot(model, batch["adapter_token_counts"])
 
-        if return_schedule_plan:
-            assert not args.enable_mtp_training, "MTP training should not be enabled when using combined 1f1b"
-            assert not args.enable_witness, "Witness is not supported with combined 1f1b (build_schedule_plan)"
-            output_tensor = model.build_schedule_plan(
-                input_ids=batch["tokens"],
-                position_ids=None,
-                attention_mask=None,
-                labels=None,
-                packed_seq_params=get_packed_seq_params(batch, args),
-                loss_mask=batch["input_loss_masks"],
-            )
-        else:
-            forward_kwargs = {
-                "input_ids": batch["tokens"],
-                "position_ids": None,
-                "attention_mask": None,
-                "labels": None,
-                "packed_seq_params": get_packed_seq_params(batch, args),
-                # Aligned with input_ids. With labels=None, Megatron derives the MTP labels
-                # from input_ids and shifts this mask itself; without MTP it never reads it.
-                "loss_mask": batch["input_loss_masks"],
-                **(filter_keys(batch, ["witness_ids"]) if args.enable_witness else {}),
-            }
+            from miles.utils.replay_base import all_replay_managers
 
-            if (x := batch["multimodal_train_inputs"]) is not None:
-                forward_kwargs.update(x)
+            old_stages = [m.stage for m in all_replay_managers]
+            for m in all_replay_managers:
+                m.stage = "replay_forward"
 
-            _lora_on = bool(getattr(args, "lora_rank", 0) or getattr(args.backend, "lora_rank", 0))
-            _multi_lora_on = bool(
-                getattr(args, "multi_lora", False)
-                or getattr(args.backend, "multi_lora", False)
-                or getattr(args, "enable_multi_lora", False)
-            )
-            if (
-                not forward_only
-                and args.loss_type == "sft_loss"
-                and batch.get("loss_fn") is None
-                and getattr(args, "loss_fn", None) is None
-                and args.log_probs_backend == "fused"
-                and not args.enable_mtp_training
-                and not args.enable_witness
-                and args.qkv_format == "thd"
-                and not getattr(args, "recompute_loss_function", False)
-                and not getattr(args, "allgather_cp", False)
-                and getattr(args.backend, "context_parallel_size", 1) == 1
-                and not _lora_on
-                and not _multi_lora_on
-                and not getattr(dumper_phase_util, "enabled", False)
-                and not getattr(args, "dump_dir", None)
-                and not getattr(args.backend, "fp8", None)
-                and not getattr(args.backend, "fp4", None)
-                and not getattr(args.backend, "use_mup", False)
-                and not getattr(args.backend, "use_megatron_fsdp", False)
-            ):
-                _unwrapped_m = unwrap_model(model)
-                _out_layer = getattr(_unwrapped_m, "output_layer", None)
-                _is_std_gpt_output = (
-                    _out_layer is not None
-                    and type(_out_layer).__name__ == "ColumnParallelLinear"
-                    and "forward" not in _out_layer.__dict__
-                    and not getattr(_out_layer, "_forward_hooks", None)
-                    and hasattr(_unwrapped_m, "_postprocess")
-                    and "GPTModel" in [c.__name__ for c in type(_unwrapped_m).__mro__]
-                    and not getattr(model, "lora_attached", False)
+            if return_schedule_plan:
+                assert not args.enable_mtp_training, "MTP training should not be enabled when using combined 1f1b"
+                assert not args.enable_witness, "Witness is not supported with combined 1f1b (build_schedule_plan)"
+                output_tensor = model.build_schedule_plan(
+                    input_ids=batch["tokens"],
+                    position_ids=None,
+                    attention_mask=None,
+                    labels=None,
+                    packed_seq_params=get_packed_seq_params(batch, args),
+                    loss_mask=batch["input_loss_masks"],
                 )
-                if _is_std_gpt_output:
-                    from miles.backends.training_utils.loss.hub.chunked_lm_head import (
-                        capture_hidden_for_chunked_lm_head,
-                        is_enabled as _chunked_lm_head_enabled,
+            else:
+                forward_kwargs = {
+                    "input_ids": batch["tokens"],
+                    "position_ids": None,
+                    "attention_mask": None,
+                    "labels": None,
+                    "packed_seq_params": get_packed_seq_params(batch, args),
+                    # Aligned with input_ids. With labels=None, Megatron derives the MTP labels
+                    # from input_ids and shifts this mask itself; without MTP it never reads it.
+                    "loss_mask": batch["input_loss_masks"],
+                    **(filter_keys(batch, ["witness_ids"]) if args.enable_witness else {}),
+                }
+
+                if (x := batch["multimodal_train_inputs"]) is not None:
+                    forward_kwargs.update(x)
+
+                _lora_on = bool(getattr(args, "lora_rank", 0) or getattr(args.backend, "lora_rank", 0))
+                _multi_lora_on = bool(
+                    getattr(args, "multi_lora", False)
+                    or getattr(args.backend, "multi_lora", False)
+                    or getattr(args, "enable_multi_lora", False)
+                )
+                if (
+                    not forward_only
+                    and args.loss_type in ("sft_loss", "policy_loss")
+                    and batch.get("loss_fn") is None
+                    and getattr(args, "loss_fn", None) is None
+                    and args.log_probs_backend == "fused"
+                    and not getattr(args, "true_on_policy_mode", False)
+                    and not getattr(args, "use_sampling_support_replay", False)
+                    and not args.enable_mtp_training
+                    and not args.enable_witness
+                    and (args.qkv_format == "thd" or (args.qkv_format == "bshd" and batch["tokens"].size(0) == 1))
+                    and not getattr(args, "recompute_loss_function", False)
+                    and (
+                        getattr(args.backend, "context_parallel_size", 1) == 1
+                        or bool(getattr(args, "allgather_cp", False))
                     )
-                    if _chunked_lm_head_enabled():
-                        forward_kwargs["output_processor"] = capture_hidden_for_chunked_lm_head
+                    and not _lora_on
+                    and not _multi_lora_on
+                    and not getattr(dumper_phase_util, "enabled", False)
+                    and not getattr(args, "dump_dir", None)
+                    and not getattr(args.backend, "fp4", None)
+                    and not getattr(args.backend, "use_mup", False)
+                    and not getattr(args.backend, "use_megatron_fsdp", False)
+                ):
+                    _unwrapped_m = unwrap_model(model)
+                    _out_layer = getattr(_unwrapped_m, "output_layer", None)
+                    _is_std_gpt_output = (
+                        _out_layer is not None
+                        and type(_out_layer).__name__ in ("ColumnParallelLinear", "LinearCrossEntropyModule")
+                        and "forward" not in _out_layer.__dict__
+                        and not getattr(_out_layer, "_forward_hooks", None)
+                        and hasattr(_unwrapped_m, "_postprocess")
+                        and "GPTModel" in [c.__name__ for c in type(_unwrapped_m).__mro__]
+                        and not getattr(model, "lora_attached", False)
+                    )
+                    if _is_std_gpt_output:
+                        from miles.backends.training_utils.loss.hub.chunked_lm_head import (
+                            capture_hidden_for_chunked_lm_head,
+                            is_enabled as _chunked_lm_head_enabled,
+                        )
+                        if _chunked_lm_head_enabled():
+                            forward_kwargs["output_processor"] = capture_hidden_for_chunked_lm_head
 
-            output_tensor = model(
-                **forward_kwargs, fp32_output=args.loss_type not in ("policy_loss", "sft_loss", "score_centering")
+                output_tensor = model(
+                    **forward_kwargs, fp32_output=args.loss_type not in ("policy_loss", "sft_loss", "score_centering")
+                )
+
+            if _u_handle is not None:
+                from miles.backends.training_utils.data.varlen_wave20 import attach_sub_cp_backward_guard
+
+                output_tensor = attach_sub_cp_backward_guard(output_tensor, _u_models, _u_ps, _u_handle)
+
+            for m, old_stage in zip(all_replay_managers, old_stages, strict=True):
+                m.stage = old_stage
+
+            loss_cb = partial(
+                loss_function,
+                args,
+                batch,
+                _active_phase_num_mbs[0],
+                apply_megatron_loss_scaling=True,
+                num_rollouts=num_rollouts,
             )
+            if _u_handle is not None:
+                from miles.backends.training_utils.data.varlen_wave20 import wrap_loss_func_with_sub_cp
 
-        for m, old_stage in zip(all_replay_managers, old_stages, strict=True):
-            m.stage = old_stage
+                loss_cb = wrap_loss_func_with_sub_cp(loss_cb, _u_ps, _u_handle, model_or_chunks=_u_models)
 
-        return output_tensor, partial(
-            loss_function,
-            args,
-            batch,
-            num_microbatches,
-            apply_megatron_loss_scaling=True,
-            num_rollouts=num_rollouts,
-        )
+            return output_tensor, loss_cb
 
     # Forward pass.
     forward_backward_func = get_forward_backward_func()
@@ -1009,17 +1076,253 @@ def run_forward_backward_pass(
         else:
             _ar_mod = None
     try:
-        with torch.no_grad() if forward_only else nullcontext():
-            return forward_backward_func(
-                forward_step_func=forward_step,
-                data_iterator=data_iterator,
-                model=model,
-                num_microbatches=num_microbatches,
-                seq_length=args.backend.seq_length,
-                micro_batch_size=args.backend.micro_batch_size,
-                decoder_seq_length=args.backend.decoder_seq_length,
-                forward_only=forward_only,
+        from miles.backends.training_utils.data.selective_cp import (
+            get_or_build_sub_cp_hierarchy,
+            group_schedule_into_phases,
+            is_dynamic_bshd_seqlen_enabled,
+            selective_cp_phase_context,
+        )
+
+        _ps = get_parallel_state()
+        _cfg = get_model_config(model[0])
+        if is_dynamic_bshd_seqlen_enabled() and _ps.pp.size > 1:
+            _cfg.variable_seq_lengths = True
+
+        _base_it = data_iterator[0] if isinstance(data_iterator, (list, tuple)) else data_iterator
+        _sel_scheds = getattr(_base_it, "rollout_data", {}).get("selective_cp_schedules_by_offset")
+        if not forward_only and _sel_scheds is not None and _base_it.offset in _sel_scheds:
+            _step_sched = _sel_scheds[_base_it.offset]
+            _req_sizes = _base_it.rollout_data.get("selective_cp_required_sizes")
+            _hierarchy = get_or_build_sub_cp_hierarchy(_ps.cp.group, cp_sizes=_req_sizes)
+
+            from miles.backends.training_utils.data.selective_cp import _cleanup_phase_caches
+            from miles.backends.training_utils.data.varlen_wave20 import (
+                adaptive_step_wave_window_context,
+                unified_mixed_cp_1f1b_enabled,
             )
+
+            def _extract_wave_slocals(_waves_seq) -> list[int]:
+                _pad_m = max(128, int(getattr(args.backend, "data_pad_size_multiplier", 128) or 128))
+                out_sl: list[int] = []
+                for w in _waves_seq:
+                    cp_s = max(int(w.cp_size), 1)
+                    raw = max(
+                        ((int(mb.packed_tokens) + cp_s - 1) // cp_s for mb in w.lane_microbatches if not mb.is_padding),
+                        default=0,
+                    )
+                    out_sl.append(((raw + _pad_m - 1) // _pad_m) * _pad_m if raw > 0 else 0)
+                return out_sl
+
+            # Wave 20-II: Unified Single-Pipeline 1F1B across all mixed-CP waves (eliminates 2x PP5 drains!)
+            if unified_mixed_cp_1f1b_enabled():
+                _unified_cp_ctx["hierarchy"] = _hierarchy
+                _unified_cp_ctx["parallel_state"] = _ps
+                _unified_cp_ctx["models"] = model
+                _active_phase_num_mbs[0] = _step_sched.num_microbatches
+                _orig_vpp_grp = getattr(_cfg, "microbatch_group_size_per_vp_stage", None)
+                if isinstance(model, list) and len(model) > 1 and _orig_vpp_grp is not None:
+                    _pp_sz = max(int(_ps.pp.size), 1)
+                    _m_tot = int(_step_sched.num_microbatches)
+                    if _m_tot >= _pp_sz:
+                        _best_n = _m_tot
+                        for _cand_n in range(_pp_sz, _m_tot + 1):
+                            _rem = _m_tot % _cand_n
+                            if _rem == 0 or _rem >= _pp_sz:
+                                _best_n = _cand_n
+                                break
+                        _cfg.microbatch_group_size_per_vp_stage = _best_n
+                try:
+                    with adaptive_step_wave_window_context(_extract_wave_slocals(_step_sched.waves)):
+                        return forward_backward_func(
+                            forward_step_func=forward_step,
+                            data_iterator=data_iterator,
+                            model=model,
+                            num_microbatches=_step_sched.num_microbatches,
+                            seq_length=args.backend.seq_length,
+                            micro_batch_size=args.backend.micro_batch_size,
+                            decoder_seq_length=args.backend.decoder_seq_length,
+                            forward_only=False,
+                        )
+                finally:
+                    if _orig_vpp_grp is not None:
+                        _cfg.microbatch_group_size_per_vp_stage = _orig_vpp_grp
+                    _unified_cp_ctx.clear()
+                    _cleanup_phase_caches(model)
+
+            _phases = group_schedule_into_phases(_step_sched)
+
+            _orig_finalize = _cfg.finalize_model_grads_func
+            _orig_no_sync = _cfg.no_sync_func
+            _accum_tokens: list[torch.Tensor | None] = [None]
+            _all_losses: list = []
+
+            def _collect_phase_tokens(_model_list, num_tokens=None, *f_args, **f_kwargs):
+                if num_tokens is not None:
+                    t64 = num_tokens.to(dtype=torch.int64)
+                    _accum_tokens[0] = t64 if _accum_tokens[0] is None else (_accum_tokens[0] + t64)
+                return None
+
+            def _finalize_last_phase(_model_list, num_tokens=None, *f_args, **f_kwargs):
+                if num_tokens is not None and _accum_tokens[0] is not None:
+                    total = (_accum_tokens[0].to(device=num_tokens.device) + num_tokens.to(dtype=torch.int64)).to(
+                        dtype=num_tokens.dtype
+                    )
+                elif num_tokens is None and _accum_tokens[0] is not None:
+                    total = _accum_tokens[0]
+                else:
+                    total = num_tokens
+                if _orig_finalize is not None:
+                    return _orig_finalize(_model_list, total, *f_args, **f_kwargs)
+                return None
+
+            try:
+                from contextlib import ExitStack as _ExitStack
+
+                for _p_idx, _phase in enumerate(_phases):
+                    _is_last = _p_idx == len(_phases) - 1
+                    with _ExitStack() as _pstack:
+                        if not _is_last:
+                            _cfg.finalize_model_grads_func = _collect_phase_tokens
+                            _cfg.no_sync_func = nullcontext
+                            for _mc in model:
+                                if hasattr(_mc, "no_sync"):
+                                    _pstack.enter_context(_mc.no_sync())
+                        else:
+                            _cfg.finalize_model_grads_func = _finalize_last_phase
+                            _cfg.no_sync_func = _orig_no_sync
+
+                        _pstack.enter_context(
+                            selective_cp_phase_context(
+                                model,
+                                _phase,
+                                _hierarchy,
+                                parallel_state=_ps,
+                                pp_size=_ps.pp.size,
+                            )
+                        )
+                        _pstack.enter_context(
+                            adaptive_step_wave_window_context(_extract_wave_slocals(_phase.waves))
+                        )
+                        _active_phase_num_mbs[0] = _phase.num_waves
+                        _phase_out = forward_backward_func(
+                            forward_step_func=forward_step,
+                            data_iterator=data_iterator,
+                            model=model,
+                            num_microbatches=_phase.num_waves,
+                            seq_length=args.backend.seq_length,
+                            micro_batch_size=args.backend.micro_batch_size,
+                            decoder_seq_length=args.backend.decoder_seq_length,
+                            forward_only=False,
+                        )
+                        if _phase_out:
+                            _all_losses.extend(_phase_out)
+                return _all_losses
+            finally:
+                _cfg.finalize_model_grads_func = _orig_finalize
+                _cfg.no_sync_func = _orig_no_sync
+
+        with torch.no_grad() if forward_only else nullcontext():
+            from contextlib import ExitStack as _PrefetchExitStack
+            from miles.backends.training_utils.data.async_prefetch import (
+                PrefetchingBatchQueue,
+                async_batch_prefetch_enabled,
+            )
+
+            with _PrefetchExitStack() as _pf_stack:
+                if (
+                    async_batch_prefetch_enabled()
+                    and not forward_only
+                    and num_microbatches > 1
+                    and str(getattr(args.backend, "cuda_graph_impl", "none")) != "full_iteration"
+                ):
+                    _pf_iters = data_iterator if isinstance(data_iterator, (list, tuple)) else [data_iterator]
+                    _pf_dev = (
+                        torch.device(f"cuda:{torch.cuda.current_device()}")
+                        if torch.cuda.is_available()
+                        else None
+                    )
+                    for _it in _pf_iters:
+                        if _it is not None and id(_it) not in _prefetch_queues:
+                            _pq = PrefetchingBatchQueue(
+                                _it,
+                                num_microbatches=num_microbatches,
+                                batch_fn=_fetch_batch_for_iter,
+                                device=_pf_dev,
+                            )
+                            _prefetch_queues[id(_it)] = _pq
+                            _pf_stack.enter_context(_pq)
+                try:
+                    from miles.utils.profile_utils import RLMicrobatchKinetoProfiler
+
+                    with RLMicrobatchKinetoProfiler(
+                        forward_only=forward_only,
+                        num_microbatches=num_microbatches,
+                    ) as _rl_kineto:
+                        return forward_backward_func(
+                            forward_step_func=_rl_kineto.wrap_forward_step(forward_step),
+                            data_iterator=data_iterator,
+                            model=model,
+                            num_microbatches=num_microbatches,
+                            seq_length=args.backend.seq_length,
+                            micro_batch_size=args.backend.micro_batch_size,
+                            decoder_seq_length=args.backend.decoder_seq_length,
+                            forward_only=forward_only,
+                        )
+                finally:
+                    _prefetch_queues.clear()
+    except torch.OutOfMemoryError:
+        try:
+            import gc
+            from collections import defaultdict
+
+            groups: dict[tuple, list[int]] = defaultdict(lambda: [0, 0])
+            sample_obj: dict[tuple, object] = {}
+            seen_storages: set[int] = set()
+            total_b = 0
+            for obj in gc.get_objects():
+                try:
+                    if isinstance(obj, torch.Tensor) and obj.is_cuda:
+                        st = obj.untyped_storage()
+                        ptr = st.data_ptr()
+                        nbytes = st.nbytes()
+                        if ptr not in seen_storages and nbytes > 0:
+                            seen_storages.add(ptr)
+                            total_b += nbytes
+                            k = (tuple(obj.shape), str(obj.dtype), isinstance(obj, torch.nn.Parameter))
+                            groups[k][0] += 1
+                            groups[k][1] += nbytes
+                            if k not in sample_obj:
+                                sample_obj[k] = obj
+                except Exception:
+                    pass
+            top = sorted(groups.items(), key=lambda kv: kv[1][1], reverse=True)[:25]
+            rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else -1
+            alloc = torch.cuda.memory_allocated() / 1024**3
+            resv = torch.cuda.memory_reserved() / 1024**3
+            lines = [
+                f"[OOM-LEDGER rank={rank}] alloc={alloc:.2f}GiB resv={resv:.2f}GiB unique_storage={total_b/1024**3:.2f}GiB"
+            ]
+            for (shape, dtype, is_p), (cnt, nb) in top:
+                lines.append(f"  {nb/1024**3:7.3f} GiB  cnt={cnt:4d}  param={is_p}  {dtype}  {shape}")
+            ref_shown = 0
+            for k, (cnt, nb) in top:
+                if not k[2] and ref_shown < 3:
+                    ref_shown += 1
+                    t = sample_obj.get(k)
+                    refs = [r for r in gc.get_referrers(t) if r is not sample_obj and r is not locals()]
+                    desc = []
+                    for r in refs[:5]:
+                        r_type = type(r).__name__
+                        if isinstance(r, dict):
+                            keys = [str(kk) for kk, vv in r.items() if vv is t][:3]
+                            desc.append(f"dict(keys={keys})")
+                        else:
+                            desc.append(r_type)
+                    lines.append(f"  [REFS shape={k[0]} cnt={cnt}] {desc}")
+            print("\n".join(lines), flush=True)
+        except Exception as _dump_exc:
+            print(f"[OOM-LEDGER] dump failed: {_dump_exc!r}", flush=True)
+        raise
     finally:
         if _ar_mod is not None:
             _ar_mod.clear_step_schedule()
@@ -1145,7 +1448,17 @@ def train_one_step(
         dumper_phase_util.finalize(model)
 
     if not disable_optimizer and valid_step:
-        update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+        if os.environ.get("MILES_DSV41_PP_RELEASE_POOL_BEFORE_OPT", "0") == "1":
+            from miles.kernels.moe.deepgemm_grouped_mlp_sm90 import release_pp_offload_free_pool
+
+            release_pp_offload_free_pool()
+        if int(os.environ.get("MILES_DSV41_CPU_OPT_THREADS", "0")) > 0:
+            from miles.kernels.linear.b300_wave16_fusions import cpu_opt_threads_context
+
+            with cpu_opt_threads_context():
+                update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+        else:
+            update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
         assert update_successful
         ModelCompanionWeightVersionUtils.bump_weight_version(model)
         opt_param_scheduler.step(increment=num_rollouts)
@@ -1160,6 +1473,13 @@ def train_one_step(
             )
 
     _zero_grads(model, optimizer, disable_optimizer)
+
+    if os.environ.get("MILES_MOE_EPLB", "0") == "1":
+        from miles.kernels.moe.eplb_perm import get_global_eplb_manager
+
+        eplb_mgr = get_global_eplb_manager()
+        if eplb_mgr is not None:
+            eplb_mgr.maybe_rebalance(model, optimizer=optimizer)
 
     log_structured(
         logger.info,
@@ -1282,12 +1602,31 @@ def finalize_model_grads_with_empty_cache(model, num_tokens=None, *args, finaliz
     global _step_num_tokens
     # TODO: this is an ad-hoc method and we should figure out why the oom happens in the first place.
     device = torch.cuda.current_device()
-    free, total = torch.cuda.mem_get_info(device)
-    _default_low_frac = "0.025" if total >= 200 * (1 << 30) else "0.10"
-    low_mem_frac = float(os.environ.get("MILES_LOW_MEM_CLEAR_FRAC", _default_low_frac))
-    if low_mem_frac > 0.0 and (free / total) < low_mem_frac:
-        clear_memory()
-        _log_low_memory_clear(free, total, low_mem_frac)
+    from miles.utils.memory_utils import (
+        effective_free_cuda_bytes,
+        fast_cuda_mem_snapshot,
+        mark_vmm_step0_raw_guard_done,
+        maybe_empty_cuda_cache,
+        vmm_keep_alive_enabled,
+    )
+
+    if vmm_keep_alive_enabled():
+        free, total = effective_free_cuda_bytes(device)
+        _default_low_frac = "0.025" if total >= 200 * (1 << 30) else "0.10"
+        low_mem_frac = float(os.environ.get("MILES_LOW_MEM_CLEAR_FRAC", _default_low_frac))
+        min_free_gib = (total * low_mem_frac) / (1024 ** 3) if (low_mem_frac > 0.0 and total > 0) else 0.0
+        if maybe_empty_cuda_cache(min_free_gib=min_free_gib):
+            raw_free, _, _, _, _ = fast_cuda_mem_snapshot(device, driver_refresh_free_gib=32.0)
+            _log_low_memory_clear(raw_free if raw_free < free else free, total, low_mem_frac)
+        # Wave 28-B: Retire Step-0 raw-free guard on ALL ranks synchronously after Step 0 grad finalize
+        mark_vmm_step0_raw_guard_done()
+    else:
+        free, total = torch.cuda.mem_get_info(device)
+        _default_low_frac = "0.025" if total >= 200 * (1 << 30) else "0.10"
+        low_mem_frac = float(os.environ.get("MILES_LOW_MEM_CLEAR_FRAC", _default_low_frac))
+        if low_mem_frac > 0.0 and (free / total) < low_mem_frac:
+            clear_memory()
+            _log_low_memory_clear(free, total, low_mem_frac)
     from .lora.utils import reduce_marked_lora_grads
 
     reduce_marked_lora_grads(model)
@@ -1492,6 +1831,58 @@ def train(
     return train_step_outcome
 
 
+def warmup_forward_backward_no_step(
+    args: TrainerConfig,
+    model: Sequence[DDP],
+    optimizer: MegatronOptimizer | None,
+    data_iterator: Sequence[DataIterator],
+    num_microbatches: int,
+) -> None:
+    """Run a synthetic forward+backward pass to JIT-compile kernels without modifying weights or optimizer state."""
+    for iterator in data_iterator:
+        iterator.reset()
+
+    for model_module in model:
+        model_module.train()
+
+    config = setup_train_iteration_config(args, model, optimizer=None, disable_optimizer=True)
+    _maybe_prewarm_vmm_pool(args)
+
+    # Snapshot MoE router expert bias (if any) so finalize_model_grads cannot perturb it during warmup.
+    saved_expert_biases: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for model_chunk in model:
+        for mod in model_chunk.modules():
+            eb = getattr(mod, "expert_bias", None)
+            if isinstance(eb, torch.Tensor):
+                saved_expert_biases.append((eb, eb.detach().clone()))
+
+    saved_param_sync_func = None
+    disabled_pre_hook = False
+    if should_disable_forward_pre_hook(args):
+        disable_forward_pre_hook(model, param_sync=False)
+        saved_param_sync_func = config.param_sync_func
+        config.param_sync_func = None
+        disabled_pre_hook = True
+
+    dumper_phase_util = DumperMegatronUtil(args, model, DumperPhase.FWD_BWD, rollout_id=-1)
+    try:
+        _zero_grads(model, optimizer, disable_optimizer=(optimizer is None))
+        run_forward_backward_pass(
+            args,
+            dumper_phase_util,
+            data_iterator,
+            model,
+            num_microbatches=num_microbatches,
+            num_rollouts=num_microbatches,
+        )
+    finally:
+        _zero_grads(model, optimizer, disable_optimizer=(optimizer is None))
+        for eb, orig in saved_expert_biases:
+            eb.data.copy_(orig)
+        if disabled_pre_hook:
+            config.param_sync_func = saved_param_sync_func
+
+
 def save(
     args: TrainerConfig,
     iteration: int,
@@ -1531,22 +1922,35 @@ def save(
             logger.warning(f"optimizer has not stepped before save iteration {iteration}; filled its initial state")
         # after that sync, so the check sees the values the checkpoint stores
         check_tp_replicas(model, optimizer, where=f"save iteration {iteration}")
-        if is_lora_model(model):
-            save_checkpoint_with_lora(
-                iteration, model, optimizer, opt_param_scheduler, args=args, publisher=snapshot_publisher
-            )
-        else:
-            save_checkpoint(
-                iteration,
-                model,
-                optimizer,
-                opt_param_scheduler,
-                num_floating_point_operations_so_far=0,
-                train_data_iterator=None,
-                preprocess_common_state_dict_fn=None,
-                checkpointing_context=checkpointing_context,
-                non_persistent_ckpt=non_persistent_ckpt,
-            )
+        import contextlib as _contextlib
+
+        eplb_mgr = None
+        if os.environ.get("MILES_MOE_EPLB", "0") == "1":
+            from miles.kernels.moe.eplb_perm import get_global_eplb_manager
+
+            eplb_mgr = get_global_eplb_manager()
+        eplb_ctx = (
+            eplb_mgr.logical_order_context(model, optimizer=optimizer)
+            if eplb_mgr is not None
+            else _contextlib.nullcontext()
+        )
+        with eplb_ctx:
+            if is_lora_model(model):
+                save_checkpoint_with_lora(
+                    iteration, model, optimizer, opt_param_scheduler, args=args, publisher=snapshot_publisher
+                )
+            else:
+                save_checkpoint(
+                    iteration,
+                    model,
+                    optimizer,
+                    opt_param_scheduler,
+                    num_floating_point_operations_so_far=0,
+                    train_data_iterator=None,
+                    preprocess_common_state_dict_fn=None,
+                    checkpointing_context=checkpointing_context,
+                    non_persistent_ckpt=non_persistent_ckpt,
+                )
         if hashes is not None:
             save_model_hashes(args, model, iteration, hashes)
     finally:
@@ -1679,6 +2083,34 @@ def load_model_state(
     else:
         start_rollout_id = 0
 
+    if optimizer is not None and os.environ.get("MILES_DSV41_PREALLOC_CPU_OPT_STATE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        from miles.kernels.optimizer.fused_cpu_adamw import prealloc_hdo_cpu_optimizer_state
+
+        prealloc_hdo_cpu_optimizer_state(optimizer)
+
+    if float(os.environ.get("MILES_DSV41_PREWARM_PP_SLAB_GIB", "0") or "0") > 0.0:
+        from miles.kernels.moe.deepgemm_grouped_mlp_sm90 import prewarm_pp_offload_slab_pool
+
+        prewarm_pp_offload_slab_pool(model)
+
+    _dg_prewarm_env = os.environ.get("MILES_MOE_B300_V4_PREWARM_DEEPGEMM", "").strip().lower()
+    _dg_b300_active = (
+        os.environ.get("MILES_MOE_B300_V4", "0").strip().lower() in ("1", "true", "yes", "on")
+        or os.environ.get("MILES_DSV41_B300_DENSE_MXFP8", "0").strip().lower() in ("1", "true", "yes", "on")
+    )
+    _dg_prewarm_on = (
+        _dg_prewarm_env in ("1", "true", "yes", "on") if _dg_prewarm_env else _dg_b300_active
+    )
+    if _dg_prewarm_on and torch.cuda.is_available():
+        from miles.kernels.moe.grouped_mlp_b300_v4 import prewarm_b300_deepgemm_kernels
+
+        prewarm_b300_deepgemm_kernels(model)
+
     return LoadCheckpointOutput(loaded_rollout_id=iteration, start_rollout_id=start_rollout_id)
 
 
@@ -1788,4 +2220,10 @@ def _load_weights_and_training_state(
             trained_checkpoint = True
             # a native adapter is saved to <save>/iter_NNNNNNN/adapter, next to the manifest
             trained_checkpoint_dir = Path(args.lora_adapter_path).resolve().parent
+    if os.environ.get("MILES_MOE_EPLB", "0") == "1":
+        from miles.kernels.moe.eplb_perm import get_global_eplb_manager
+
+        eplb_mgr = get_global_eplb_manager()
+        if eplb_mgr is not None:
+            eplb_mgr.apply_initial_map(model, optimizer=optimizer)
     return iteration, restored_trained_iteration, adapter_iteration, trained_checkpoint, trained_checkpoint_dir

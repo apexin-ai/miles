@@ -21,7 +21,12 @@ class Replay:
         self.top_indices_list: list[torch.Tensor] = []
 
     def record(self, top_indices: torch.Tensor):
-        buf = torch.empty_like(top_indices, device="cpu", pin_memory=True)
+        if top_indices.device.type == "cpu" and top_indices.is_contiguous() and (
+            not torch.cuda.is_available() or top_indices.is_pinned()
+        ):
+            self.top_indices_list.append(top_indices)
+            return
+        buf = torch.empty_like(top_indices, device="cpu", pin_memory=torch.cuda.is_available())
         buf.copy_(top_indices)
         self.top_indices_list.append(buf)
 
@@ -36,12 +41,12 @@ class Replay:
             )
         top_indices = self.top_indices_list[self.forward_index]
         self.forward_index += 1
-        return top_indices.to(current_platform.current_device())
+        return top_indices.to(current_platform.current_device(), non_blocking=True)
 
     def pop_backward(self) -> torch.Tensor:
         top_indices = self.top_indices_list[self.backward_index]
         self.backward_index += 1
-        return top_indices.to(current_platform.current_device())
+        return top_indices.to(current_platform.current_device(), non_blocking=True)
 
     def clear(self):
         self.forward_index = 0
@@ -104,14 +109,13 @@ class BaseReplayManager:
             if self.enable_check_replay_result:
                 self.check_replay_result(old_topk_fn, scores, topk, top_indices, *args, **kwargs)
 
-            # fill padding tokens with arange to avoid invalid reading
-            all_invalid = (top_indices == -1).all(dim=-1)
-            if all_invalid.any():
-                ar = (
-                    torch.arange(top_indices.shape[1], device=top_indices.device, dtype=top_indices.dtype)
-                    % scores.shape[1]
-                )
-                top_indices = torch.where(all_invalid.unsqueeze(-1), ar, top_indices)
+            # fill padding tokens with arange to avoid invalid reading (zero-sync branchless)
+            all_invalid = (top_indices == -1).all(dim=-1, keepdim=True)
+            ar = (
+                torch.arange(top_indices.shape[1], device=top_indices.device, dtype=top_indices.dtype)
+                % scores.shape[1]
+            )
+            top_indices = torch.where(all_invalid, ar, top_indices)
 
             if return_probs:
                 return scores.gather(1, top_indices), top_indices

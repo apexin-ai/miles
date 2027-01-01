@@ -14,9 +14,12 @@ callers may pass their own.
 """
 
 from dataclasses import dataclass, replace
+import os
 from typing import Literal
 
 import torch
+
+from miles.kernels._arch import is_h20
 
 
 try:
@@ -54,25 +57,43 @@ class SparseAttentionConfig:
 
 _TILELANG_SMALL_HEADS = SparseAttentionConfig(forward_backend="tilelang", forward_threads=128)
 
-# Measured per layer at 16k / 64k tokens on H200 (9) and B300 / GB300 (10, identical winners) for GLM-5
-# (RoPE tail 64, topk 2048) and DeepSeek-V4.1 (no tail, topk 640). FlashMLA pads heads to 64. The TileLang backward
-# tunables apply where _default_config falls back from cuDNN.
+# Measured per layer at 16k / 64k tokens on H20-3e ("sm90_h20", 78 SMs), H200 (9, 132 SMs), and
+# B300 / GB300 (10, identical winners) for GLM-5 (RoPE tail 64, topk 2048) and DeepSeek-V4.1
+# (no tail, topk 640). FlashMLA pads heads to 64. The TileLang backward tunables apply where
+# _default_config falls back from cuDNN (e.g. short topk<=128 layers 0 & 1 or when cuDNN unavailable);
+# split_store=1 gives 1.28x speedup over split_store=2/4 at H_local=8/16 (DSA-KERNEL-20261015).
 _TUNED = {
     (10, True, 8): SparseAttentionConfig(backward_backend="cudnn", backward_stages=2, backward_split_store=1),
     (10, True, 16): SparseAttentionConfig(backward_backend="cudnn", backward_stages=2, backward_split_store=1),
     (10, True, 32): SparseAttentionConfig(backward_backend="cudnn", backward_stages=2, backward_split_store=4),
     (10, True, 64): SparseAttentionConfig(backward_backend="cudnn", backward_stages=1, backward_split_store=4),
-    (10, False, 8): SparseAttentionConfig(backward_backend="cudnn", backward_stages=1),
-    (10, False, 16): SparseAttentionConfig(backward_backend="cudnn", backward_stages=1),
+    (10, False, 8): SparseAttentionConfig(backward_backend="cudnn", backward_stages=1, backward_split_store=1),
+    (10, False, 16): SparseAttentionConfig(backward_backend="cudnn", backward_stages=1, backward_split_store=1),
     (10, False, 32): SparseAttentionConfig(backward_backend="cudnn", backward_stages=2, backward_split_store=4),
     (10, False, 64): SparseAttentionConfig(backward_backend="cudnn", backward_stages=1, backward_split_store=4),
-    (9, True, 8): SparseAttentionConfig(backward_backend="cudnn", backward_stages=1),
-    (9, True, 16): SparseAttentionConfig(backward_backend="cudnn", backward_stages=1),
+    # H20-3e (SM90, 78 SMs): TileLang small-head forward (num_stages=1) avoids 4x-8x FlashMLA head-padding waste;
+    # On real 1M full-topk (valid=100%, topk=640 & 128), TileLang backward with split_store=2, stages=1 beats
+    # cuDNN by 1.46x-1.53x at H_local=8/16 (kopt H01 ABBA-verified on S_q=122880, S_kv=983040).
+    ("sm90_h20", True, 8): SparseAttentionConfig(backward_backend="cudnn", backward_stages=1, backward_split_store=2),
+    ("sm90_h20", True, 16): SparseAttentionConfig(backward_backend="cudnn", backward_stages=1, backward_split_store=2),
+    ("sm90_h20", True, 32): SparseAttentionConfig(backward_backend="cudnn", backward_stages=1, backward_split_store=2),
+    ("sm90_h20", True, 64): SparseAttentionConfig(backward_backend="cudnn", backward_split_store=4),
+    ("sm90_h20", False, 8): replace(
+        _TILELANG_SMALL_HEADS, backward_backend="tilelang", backward_stages=1, backward_split_store=2
+    ),
+    ("sm90_h20", False, 16): replace(
+        _TILELANG_SMALL_HEADS, backward_backend="tilelang", backward_stages=1, backward_split_store=2
+    ),
+    ("sm90_h20", False, 32): SparseAttentionConfig(backward_backend="cudnn", backward_stages=1, backward_split_store=2),
+    ("sm90_h20", False, 64): SparseAttentionConfig(backward_backend="cudnn", backward_split_store=4),
+    # H100 / H200 (SM90, 132 SMs)
+    (9, True, 8): SparseAttentionConfig(backward_backend="cudnn", backward_stages=1, backward_split_store=1),
+    (9, True, 16): SparseAttentionConfig(backward_backend="cudnn", backward_stages=1, backward_split_store=1),
     (9, True, 32): SparseAttentionConfig(backward_backend="cudnn", backward_stages=1),
     (9, True, 64): SparseAttentionConfig(backward_backend="cudnn", backward_split_store=4),
-    (9, False, 8): replace(_TILELANG_SMALL_HEADS, backward_backend="cudnn", backward_stages=1, backward_split_store=4),
+    (9, False, 8): replace(_TILELANG_SMALL_HEADS, backward_backend="cudnn", backward_stages=1, backward_split_store=1),
     (9, False, 16): replace(
-        _TILELANG_SMALL_HEADS, backward_backend="cudnn", backward_stages=1, backward_split_store=4
+        _TILELANG_SMALL_HEADS, backward_backend="cudnn", backward_stages=1, backward_split_store=1
     ),
     (9, False, 32): SparseAttentionConfig(backward_backend="cudnn", backward_stages=1, backward_split_store=4),
     (9, False, 64): SparseAttentionConfig(backward_backend="cudnn", backward_split_store=4),
@@ -87,8 +108,16 @@ _TUNED = {
     ("gfx950", False, 64): SparseAttentionConfig(forward_backend="tilelang", backward_stages=1),
 }
 
-# (arch major, heads bucket) where the TileLang backward beat cuDNN at topk <= _SHORT_TOPK (sliding-window layers)
-_TILELANG_BACKWARD_SHORT_TOPK = {(9, 8), (9, 16), (10, 8), (10, 16), (10, 32)}
+# (arch key, heads bucket) where the TileLang backward beat cuDNN at topk <= _SHORT_TOPK (sliding-window layers)
+_TILELANG_BACKWARD_SHORT_TOPK = {
+    ("sm90_h20", 8),
+    ("sm90_h20", 16),
+    (9, 8),
+    (9, 16),
+    (10, 8),
+    (10, 16),
+    (10, 32),
+}
 
 
 def _pad_topk_block(indices, multiple: int):
@@ -100,17 +129,29 @@ def _pad_topk_block(indices, multiple: int):
 
 
 def _default_config(q, kv, topk: int, d_v: int) -> SparseAttentionConfig:
-    arch_key = (
-        torch.cuda.get_device_properties(q.device).gcnArchName.split(":")[0]
-        if torch.version.hip is not None
-        else torch.cuda.get_device_capability(q.device)[0]
-    )
+    if torch.version.hip is not None:
+        cuda_major = None
+        arch_key = torch.cuda.get_device_properties(q.device).gcnArchName.split(":")[0]
+    else:
+        cuda_major = torch.cuda.get_device_capability(q.device)[0]
+        arch_key = "sm90_h20" if is_h20(q.device) else cuda_major
     heads_per_group = q.shape[2] // kv.shape[2]
     heads_bucket = min(max(8, 1 << (heads_per_group - 1).bit_length()), 64)
     config = _TUNED.get((arch_key, q.shape[-1] > d_v, heads_bucket), SparseAttentionConfig())
+
+    fwd_override = os.environ.get("MILES_DSA_FWD_BACKEND", "").strip().lower()
+    if fwd_override in ("flash_mla", "tilelang"):
+        config = replace(config, forward_backend=fwd_override)
+    bwd_override = os.environ.get("MILES_DSA_BWD_BACKEND", "").strip().lower()
+    if bwd_override in ("cudnn", "tilelang"):
+        config = replace(config, backward_backend=bwd_override)
+    ss_override = os.environ.get("MILES_DSA_BWD_SPLIT_STORE", "").strip()
+    if ss_override.isdigit() and int(ss_override) in (1, 2, 4):
+        config = replace(config, backward_split_store=int(ss_override))
+
     flash_mla_supported = (
         flash_mla_sparse_fwd is not None
-        and arch_key in _FLASH_MLA_ARCH_MAJORS
+        and cuda_major in _FLASH_MLA_ARCH_MAJORS
         and d_v == 512
         and q.shape[-1] in _FLASH_MLA_HEAD_DIMS
         and kv.shape[2] == 1
@@ -120,14 +161,14 @@ def _default_config(q, kv, topk: int, d_v: int) -> SparseAttentionConfig:
         config = replace(config, forward_backend="tilelang", forward_threads=128 if heads_bucket < 64 else 256)
     cudnn_supported = (
         cudnn_dsa is not None
-        and arch_key in _CUDNN_ARCH_MAJORS
+        and cuda_major in _CUDNN_ARCH_MAJORS
         and d_v == 512
         and q.shape[-1] in _CUDNN_HEAD_DIMS
         and kv.shape[2] == 1
         and q.shape[2] > 1
     )
     is_short_topk = topk <= _SHORT_TOPK and (arch_key, heads_bucket) in _TILELANG_BACKWARD_SHORT_TOPK
-    if config.backward_backend == "cudnn" and (is_short_topk or not cudnn_supported):
+    if config.backward_backend == "cudnn" and ((is_short_topk and bwd_override != "cudnn") or not cudnn_supported):
         config = replace(config, backward_backend="tilelang")
     return config
 
@@ -208,17 +249,32 @@ class _SparseAttention(torch.autograd.Function):
             out, lse = _flash_mla_forward(q, kv, indices, attn_sink, sm_scale)
         else:
             # tilelang is GPU-only; importing it lazily keeps the package importable on CPU
-            from miles.kernels.attention.dsa.tilelang.sparse_attention_fwd import sparse_attention_fwd
+            if os.environ.get("MILES_DSA_SM90_WGMMA", "0") == "1":
+                from miles.kernels.attention.dsa.tilelang.sparse_attention_sm90 import (
+                    is_supported_sm90_wgmma,
+                    sparse_attention_fwd_sm90,
+                )
 
-            out, lse = sparse_attention_fwd(
-                q,
-                kv,
-                indices,
-                attn_sink,
-                d_v,
-                sm_scale=sm_scale,
-                threads=config.forward_threads,
-            )
+                if is_supported_sm90_wgmma(q, kv, indices, d_v):
+                    out, lse = sparse_attention_fwd_sm90(q, kv, indices, attn_sink, d_v, sm_scale=sm_scale)
+                else:
+                    from miles.kernels.attention.dsa.tilelang.sparse_attention_fwd import sparse_attention_fwd
+
+                    out, lse = sparse_attention_fwd(
+                        q, kv, indices, attn_sink, d_v, sm_scale=sm_scale, threads=config.forward_threads
+                    )
+            else:
+                from miles.kernels.attention.dsa.tilelang.sparse_attention_fwd import sparse_attention_fwd
+
+                out, lse = sparse_attention_fwd(
+                    q,
+                    kv,
+                    indices,
+                    attn_sink,
+                    d_v,
+                    sm_scale=sm_scale,
+                    threads=config.forward_threads,
+                )
         ctx.save_for_backward(q, kv, indices, attn_sink, out, lse)
         ctx.sm_scale = sm_scale
         ctx.d_v = d_v
@@ -231,20 +287,46 @@ class _SparseAttention(torch.autograd.Function):
         if ctx.config.backward_backend == "cudnn":
             dq, dkv, d_sink = _cudnn_backward(q, kv, out, grad_out.contiguous(), indices, lse, attn_sink, ctx.sm_scale)
             return dq, dkv, None, d_sink, None, None, None
-        from miles.kernels.attention.dsa.tilelang.sparse_attention_bwd import sparse_attention_bwd
+        if os.environ.get("MILES_DSA_SM90_WGMMA", "0") == "1":
+            from miles.kernels.attention.dsa.tilelang.sparse_attention_sm90 import (
+                is_supported_sm90_wgmma,
+                sparse_attention_bwd_sm90,
+            )
 
-        dq, dkv, delta = sparse_attention_bwd(
-            q,
-            kv,
-            out,
-            grad_out.contiguous(),
-            indices,
-            lse,
-            ctx.d_v,
-            sm_scale=ctx.sm_scale,
-            num_stages=ctx.config.backward_stages,
-            split_store=ctx.config.backward_split_store,
-        )
+            if is_supported_sm90_wgmma(q, kv, indices, ctx.d_v):
+                dq, dkv, delta = sparse_attention_bwd_sm90(
+                    q, kv, out, grad_out.contiguous(), indices, lse, ctx.d_v, sm_scale=ctx.sm_scale
+                )
+            else:
+                from miles.kernels.attention.dsa.tilelang.sparse_attention_bwd import sparse_attention_bwd
+
+                dq, dkv, delta = sparse_attention_bwd(
+                    q,
+                    kv,
+                    out,
+                    grad_out.contiguous(),
+                    indices,
+                    lse,
+                    ctx.d_v,
+                    sm_scale=ctx.sm_scale,
+                    num_stages=ctx.config.backward_stages,
+                    split_store=ctx.config.backward_split_store,
+                )
+        else:
+            from miles.kernels.attention.dsa.tilelang.sparse_attention_bwd import sparse_attention_bwd
+
+            dq, dkv, delta = sparse_attention_bwd(
+                q,
+                kv,
+                out,
+                grad_out.contiguous(),
+                indices,
+                lse,
+                ctx.d_v,
+                sm_scale=ctx.sm_scale,
+                num_stages=ctx.config.backward_stages,
+                split_store=ctx.config.backward_split_store,
+            )
         d_sink = None
         if attn_sink is not None:
             p_sink = torch.exp2(attn_sink.float() * _LOG2_E - lse)

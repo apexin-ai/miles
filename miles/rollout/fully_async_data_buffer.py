@@ -9,6 +9,7 @@ Every group-level decision lives here — what to keep, what to hand to
 
 import asyncio
 import logging
+import os
 import time
 from abc import ABC, abstractmethod
 from argparse import ArgumentParser, Namespace
@@ -162,6 +163,9 @@ class DefaultDataBuffer(DataBuffer):
             f"buffer capacity {self._capacity} is below the rollout batch of {args.rollout_batch_size} groups that "
             f"one get asks for, so --async-data-buffer-capacity-factor must be at least 1.0"
         )
+        self._partial_group_min_k = int(os.environ.get("MILES_ASYNC_PARTIAL_GROUP_MIN_K", "0") or "0")
+        self._sample_based = 0 < self._partial_group_min_k < args.n_samples_per_prompt
+        self._capacity_samples = self._capacity * args.n_samples_per_prompt
 
         self._unused_handler_fn = input.unused_handler_fn
         self._dynamic_filter = load_function(args.dynamic_sampling_filter_path)
@@ -179,12 +183,19 @@ class DefaultDataBuffer(DataBuffer):
         self._metric_selected_samples = 0
         self._metric_selected_versioned_samples = 0
 
+    def _buffered_samples(self) -> int:
+        return sum(len(entry.group) for entry in self._buffer)
+
     async def put(self, input: DataBufferInput) -> None:
         if not self._preput_filter(input):
             return
 
         async with self._cond:
-            while len(self._buffer) >= self._capacity:
+            while (
+                self._buffered_samples() >= self._capacity_samples
+                if self._sample_based
+                else len(self._buffer) >= self._capacity
+            ):
                 await self._cond.wait()
             self._buffer.append(input)
             self._cond.notify_all()
@@ -221,12 +232,16 @@ class DefaultDataBuffer(DataBuffer):
     async def get(self, *, num_groups: int, current_version: int | None = None, **_) -> list[DataBufferInput]:
         if current_version is not None:
             self._current_version = current_version
+        target_samples = num_groups * self._args.n_samples_per_prompt
         async with self._cond:
             deadline = time.monotonic() + NO_PROGRESS_WARN_SECS
             while True:
                 # filters at retrieving sample: staleness filter
                 self._drop_stale(current_version)
-                if len(self._buffer) >= num_groups:
+                if self._sample_based:
+                    if self._buffered_samples() >= target_samples:
+                        break
+                elif len(self._buffer) >= num_groups:
                     break
                 if (remaining := deadline - time.monotonic()) <= 0:
                     logger.warning(f"No completed rollout groups for {NO_PROGRESS_WARN_SECS}s")
@@ -237,8 +252,39 @@ class DefaultDataBuffer(DataBuffer):
                 except asyncio.TimeoutError:
                     pass
 
-            entries = self._buffer[:num_groups]
-            del self._buffer[:num_groups]
+            if (
+                (self._buffered_samples() > target_samples if self._sample_based else len(self._buffer) > num_groups)
+                and os.environ.get("MILES_ASYNC_OLDEST_FIRST_DRAIN", "1").strip().lower() not in ("0", "false", "no")
+            ):
+                # Drain oldest weight-version groups first so long-tail trajectories approaching
+                # max_weight_staleness are consumed before fresher short-task groups.
+                indexed = list(enumerate(self._buffer))
+                indexed.sort(
+                    key=lambda pair: (
+                        (
+                            v
+                            if (v := group_weight_version_stats(pair[1].group).oldest_version) is not None
+                            else float("inf")
+                        ),
+                        pair[0],
+                    )
+                )
+                self._buffer = [entry for _, entry in indexed]
+
+            if self._sample_based:
+                entries: list[DataBufferInput] = []
+                drained_samples = 0
+                remaining_buf: list[DataBufferInput] = []
+                for entry in self._buffer:
+                    if drained_samples < target_samples:
+                        entries.append(entry)
+                        drained_samples += len(entry.group)
+                    else:
+                        remaining_buf.append(entry)
+                self._buffer = remaining_buf
+            else:
+                entries = self._buffer[:num_groups]
+                del self._buffer[:num_groups]
             self._cond.notify_all()  # wake producers blocked on a full buffer
             for entry in entries:
                 version_stats = group_weight_version_stats(entry.group)

@@ -63,6 +63,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         evaluation=input.evaluation,
         sampling_params=input.sampling_params,
         extra_key=input.sample.kv_cache_namespace,
+        sample=input.sample,
     )
 
     custom_agent_function: Callable = load_function(input.args.custom_agent_function_path)

@@ -2,6 +2,7 @@
 # and https://github.com/OpenRLHF/OpenRLHF/blob/10c733694ed9fbb78a0a2ff6a05efc7401584d46/openrlhf/trainer/ppo_utils/experience_maker.py
 
 from argparse import Namespace
+from collections.abc import Sequence
 from pathlib import Path
 
 import torch
@@ -11,6 +12,7 @@ import torch.nn.functional as F
 from miles import platforms
 from miles.backends.training_utils.data.context_parallel import (
     all_gather_with_cp,
+    get_logits_and_tokens_offset_with_cp,
     slice_log_prob_with_cp,
     slice_loss_masks_for_local_cp,
 )
@@ -41,6 +43,8 @@ def compute_ess_ratio_contribution(
     qkv_format: str,
     max_seq_lens: list[int] | None,
     calculate_per_token_loss: bool,
+    *,
+    packed_doc_cu_seqlens: Sequence[int] | None = None,
 ) -> torch.Tensor:
     """Return an ESS contribution compatible with ``aggregate_train_losses``.
 
@@ -58,6 +62,67 @@ def compute_ess_ratio_contribution(
         qkv_format,
         max_seq_lens,
     )
+
+    if packed_doc_cu_seqlens is not None and len(packed_doc_cu_seqlens) > 2:
+        from miles.backends.training_utils.data.dsv41_doc_packing import packed_doc_response_spans
+
+        assert len(loss_masks) == 1 and len(local_masks) == 1
+        full_mask = loss_masks[0]
+        local_mask = local_masks[0]
+        resp_len = int(response_lengths[0])
+        total_len = int(total_lengths[0])
+        spans = packed_doc_response_spans(packed_doc_cu_seqlens, resp_len)
+        n_docs = len(spans)
+
+        weights = _safe_exp_neg_ppo_kl(ppo_kl.detach())
+        if weights.numel() != local_mask.numel():
+            raise ValueError(f"ESS packed weight/mask length mismatch: {weights.numel()} vs {local_mask.numel()}")
+        masked_weights = weights * local_mask.to(device=weights.device, dtype=weights.dtype)
+
+        if cp_size == 1:
+            global_resp_idx = torch.arange(resp_len, device=ppo_kl.device, dtype=torch.int64)
+        else:
+            msl = max_seq_lens[0] if max_seq_lens is not None else None
+            prompt_len = total_len - resp_len
+            _, _, logits_offset, _ = get_logits_and_tokens_offset_with_cp(total_len, resp_len, qkv_format, msl)
+            idx_parts = [
+                torch.arange(lo - (prompt_len - 1), hi - (prompt_len - 1), device=ppo_kl.device, dtype=torch.int64)
+                for lo, hi in logits_offset
+                if hi > lo
+            ]
+            global_resp_idx = (
+                torch.cat(idx_parts, dim=0)
+                if idx_parts
+                else torch.empty((0,), device=ppo_kl.device, dtype=torch.int64)
+            )
+
+        partial_sums = torch.zeros(n_docs, 2, device=ppo_kl.device, dtype=torch.float32)
+        for d, (s, e) in enumerate(spans):
+            if e <= s:
+                continue
+            in_doc = (global_resp_idx >= s) & (global_resp_idx < e)
+            w_d = masked_weights[in_doc]
+            partial_sums[d, 0] = w_d.sum()
+            partial_sums[d, 1] = (w_d * w_d).sum()
+
+        if cp_size > 1:
+            dist.all_reduce(partial_sums, op=dist.ReduceOp.SUM, group=parallel_state.cp.group)
+
+        ess_ratio_sum = torch.zeros((), device=ppo_kl.device, dtype=torch.float32)
+        for d, (s, e) in enumerate(spans):
+            num_valid_tokens = torch.clamp_min(
+                full_mask[s:e].to(device=ppo_kl.device, dtype=torch.float32).sum(), 1
+            )
+            sum_w = partial_sums[d, 0]
+            sum_w2 = partial_sums[d, 1]
+            ess_ratio = (sum_w * sum_w) / (num_valid_tokens * torch.clamp_min(sum_w2, 1e-8))
+            ess_ratio_sum += ess_ratio * num_valid_tokens if calculate_per_token_loss else ess_ratio
+
+        if cp_size > 1 and parallel_state.cp.rank != 0:
+            ess_ratio_sum = ess_ratio_sum * 0
+
+        return ess_ratio_sum
+
     local_lengths = [mask.size(0) for mask in local_masks]
     is_weights_per_sample = _safe_exp_neg_ppo_kl(ppo_kl.detach()).split(local_lengths, dim=0)
 
@@ -187,6 +252,12 @@ def compute_opsm_mask(
     full_old_log_probs: list[torch.Tensor],
     advantages: list[torch.Tensor],
     loss_masks: list[torch.Tensor],
+    *,
+    packed_doc_cu_seqlens: Sequence[int] | None = None,
+    total_lengths: list[int] | None = None,
+    response_lengths: list[int] | None = None,
+    qkv_format: str = "thd",
+    max_seq_lens: list[int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute Off-Policy Sequence Masking (OPSM) mask.
 
@@ -202,6 +273,45 @@ def compute_opsm_mask(
         concatenated tensor of per-token masks and
         `opsm_clipfrac` is the count of masked sequences.
     """
+    if packed_doc_cu_seqlens is not None and len(packed_doc_cu_seqlens) > 2:
+        from miles.backends.training_utils.data.dsv41_doc_packing import packed_doc_response_spans
+
+        assert len(full_log_probs) == 1 == len(full_old_log_probs) == len(advantages) == len(loss_masks)
+        full_lp = full_log_probs[0]
+        full_old = full_old_log_probs[0]
+        full_mask = loss_masks[0]
+        adv = advantages[0]
+        resp_len = int(full_lp.size(0))
+        spans = packed_doc_response_spans(packed_doc_cu_seqlens, resp_len)
+
+        seq_kl_parts: list[torch.Tensor] = []
+        inv_denom_parts: list[torch.Tensor] = []
+        for s, e in spans:
+            if e <= s:
+                continue
+            m_d = full_mask[s:e]
+            denom_d = torch.clamp_min(m_d.sum(), 1)
+            kl_d = ((full_old[s:e] - full_lp[s:e]) * m_d).sum() / denom_d
+            seq_kl_parts.append(kl_d.expand(e - s))
+            inv_denom_parts.append(torch.full((e - s,), 1.0, dtype=torch.float32, device=full_lp.device) / denom_d)
+        full_seq_kl = torch.cat(seq_kl_parts, dim=0)
+        full_inv_denom = torch.cat(inv_denom_parts, dim=0)
+
+        if get_parallel_state().cp.size > 1:
+            assert total_lengths is not None and response_lengths is not None
+            msl = max_seq_lens[0] if max_seq_lens is not None else None
+            local_seq_kl = slice_log_prob_with_cp(full_seq_kl, total_lengths[0], response_lengths[0], qkv_format, msl)
+            local_inv_denom = slice_log_prob_with_cp(
+                full_inv_denom, total_lengths[0], response_lengths[0], qkv_format, msl
+            )
+        else:
+            local_seq_kl = full_seq_kl
+            local_inv_denom = full_inv_denom
+
+        mask = ((adv < 0) & (local_seq_kl > args.opsm_delta)).float()
+        opsm_clipfrac = (mask * local_inv_denom.to(device=mask.device, dtype=mask.dtype)).sum()
+        return 1 - mask, opsm_clipfrac
+
     opsm_mask_list = []
     device = advantages[0].device
     opsm_clipfrac = torch.tensor(0.0, device=device)
@@ -227,8 +337,19 @@ def compute_gspo_kl(
     full_old_log_probs: list[torch.Tensor],
     local_log_probs: list[torch.Tensor],
     loss_masks: list[torch.Tensor],
+    *,
+    packed_doc_cu_seqlens: Sequence[int] | None = None,
+    total_lengths: list[int] | None = None,
+    response_lengths: list[int] | None = None,
+    qkv_format: str = "thd",
+    max_seq_lens: list[int] | None = None,
 ) -> torch.Tensor:
     """Compute GSPO-style per-sequence KL divergence.
+
+    When ``packed_doc_cu_seqlens`` carries multi-document boundaries (length > 2) for a
+    single B=1 packed sequence, each document's sequence-level KL is reduced independently
+    over its own span (zero cross-document mixing in forward or backward) and sliced to
+    this CP rank's local layout.
 
     Args:
         full_log_probs: Current policy log-probs per sample (full or CP-local).
@@ -240,6 +361,42 @@ def compute_gspo_kl(
         Concatenated tensor of per-token KL values where each token in a
         sequence has the same KL value (the sequence-level KL).
     """
+    if packed_doc_cu_seqlens is not None and len(packed_doc_cu_seqlens) > 2:
+        from miles.backends.training_utils.data.dsv41_doc_packing import packed_doc_response_spans
+
+        assert len(full_log_probs) == 1 == len(full_old_log_probs) == len(local_log_probs) == len(loss_masks)
+        full_lp = full_log_probs[0]
+        full_old = full_old_log_probs[0]
+        full_mask = loss_masks[0]
+        resp_len = int(full_lp.size(0))
+        spans = packed_doc_response_spans(packed_doc_cu_seqlens, resp_len)
+
+        doc_kls: list[torch.Tensor] = []
+        for s, e in spans:
+            if e <= s:
+                continue
+            m_d = full_mask[s:e]
+            kl_d = ((full_old[s:e] - full_lp[s:e]) * m_d).sum() / torch.clamp_min(m_d.sum(), 1)
+            doc_kls.append(kl_d.expand(e - s))
+
+        full_ppo_kl = torch.cat(doc_kls, dim=0) if doc_kls else full_lp.new_empty((0,))
+        if get_parallel_state().cp.size > 1:
+            assert total_lengths is not None and response_lengths is not None
+            msl = max_seq_lens[0] if max_seq_lens is not None else None
+            local_ppo_kl = slice_log_prob_with_cp(
+                full_ppo_kl,
+                total_lengths[0],
+                response_lengths[0],
+                qkv_format,
+                msl,
+            )
+        else:
+            local_ppo_kl = full_ppo_kl
+        assert (
+            local_ppo_kl.shape == local_log_probs[0].shape
+        ), f"Packed GSPO KL shape mismatch: {local_ppo_kl.shape} vs {local_log_probs[0].shape}"
+        return local_ppo_kl
+
     # Compute sequence-level KL and expand to per-token
     ppo_kl = [
         ((old_logprob - log_prob) * loss_mask).sum() / torch.clamp_min(loss_mask.sum(), 1)

@@ -182,6 +182,24 @@ def build_dp_schedule(
         balance_by_flops = args.balance_by_flops
         # Shared by FLOPs-balanced packing and FLOPs-balanced distribution below.
         workloads = _calculate_workloads(step_lengths, args) if balance_by_flops else None
+        doc_pack_bshd = False
+        pack_lengths = step_lengths
+        if args.use_dynamic_batch_size and not balance_by_flops and getattr(args, "qkv_format", "thd") == "bshd":
+            from miles.backends.training_utils.data.dsv41_doc_packing import (
+                align_up,
+                get_doc_packing_align,
+                get_doc_packing_max_tokens,
+                is_doc_packing_enabled,
+            )
+
+            if is_doc_packing_enabled():
+                doc_pack_bshd = True
+                backend_cfg = getattr(args, "backend", None)
+                compress_ratios = getattr(backend_cfg, "compress_ratios", None) if backend_cfg is not None else None
+                max_compress_ratio = max(compress_ratios) if compress_ratios else 2
+                doc_align = get_doc_packing_align(max(2, int(max_compress_ratio)))
+                pack_lengths = [align_up(l, doc_align) for l in step_lengths]
+
         if args.use_dynamic_batch_size:
             # Pack under the token budget: first-fit, or FLOPs-balanced partitions under
             # --balance-by-flops (which does not enforce the token cap per micro-batch).
@@ -193,19 +211,23 @@ def build_dp_schedule(
                 else:
                     step_micro_batches = get_seqlen_balanced_partitions(workloads, micro_batch_count, equal_size=False)
             else:
-                step_max_per_bin = _resolve_step_pack_cap(max_per_bin, step_lengths, dp_size)
+                step_max_per_bin = _resolve_step_pack_cap(max_per_bin, pack_lengths, dp_size)
+                if doc_pack_bshd:
+                    doc_cap = get_doc_packing_max_tokens()
+                    if 0 < doc_cap < step_max_per_bin:
+                        step_max_per_bin = doc_cap
                 max_imgs_per_bin = int(__import__("os").environ.get("MILES_SHORT_STEP_MAX_IMAGES_PER_BIN", "128") or "0")
                 if image_counts is not None and max_imgs_per_bin > 0:
                     step_image_counts = [image_counts[i] for i in sample_indices]
                     step_micro_batches = _first_fit_decreasing_pack_with_image_cap(
-                        step_lengths, step_max_per_bin, step_image_counts, max_imgs_per_bin
+                        pack_lengths, step_max_per_bin, step_image_counts, max_imgs_per_bin
                     )
                 else:
-                    step_micro_batches = first_fit_decreasing_pack(step_lengths, step_max_per_bin)
+                    step_micro_batches = first_fit_decreasing_pack(pack_lengths, step_max_per_bin)
             # Grow the micro-batch count to a multiple of align_to by splitting multi-sample micro-batches.
             target = max((len(step_micro_batches) + align_to - 1) // align_to * align_to, align_to)
             if target != len(step_micro_batches):
-                expand_bins_by_splitting(step_micro_batches, target, step_lengths)
+                expand_bins_by_splitting(step_micro_batches, target, pack_lengths)
                 assert len(step_micro_batches) == target, (
                     f"dynamic path: could only produce {len(step_micro_batches)} micro-batches after maximal "
                     f"splitting; need {target}. step {step_i} has {len(sample_indices)} samples, below the "
@@ -216,7 +238,7 @@ def build_dp_schedule(
                 and (image_counts is None or max_imgs_per_bin <= 0)
                 and __import__("os").environ.get("MILES_BALANCED_FFD_PACK", "1") == "1"
             ):
-                step_micro_batches = rebalance_packable_bins(step_micro_batches, step_lengths, step_max_per_bin)
+                step_micro_batches = rebalance_packable_bins(step_micro_batches, pack_lengths, step_max_per_bin)
         else:
             # Fixed-size chunks of micro_batch_size samples.
             assert args.micro_batch_size is not None
@@ -244,7 +266,7 @@ def build_dp_schedule(
             if balance_by_flops:
                 weights = [sum(workloads[i] for i in micro_batch) for micro_batch in step_micro_batches]
             else:
-                weights = [sum(step_lengths[i] for i in micro_batch) for micro_batch in step_micro_batches]
+                weights = [sum(pack_lengths[i] for i in micro_batch) for micro_batch in step_micro_batches]
             if args.balance_data_lockstep_group > 1:
                 rank_micro_batch_ids = get_lockstep_balanced_partitions(
                     weights, dp_size, args.balance_data_lockstep_group

@@ -3,9 +3,11 @@ import logging
 import os
 
 from miles.ray.placement_group import (
+    bind_training_models_to_rollout,
     create_rollout_components,
     create_trainer_handles,
     create_training_models,
+    init_training_models_core,
     maybe_start_api_server,
     update_weights,
 )
@@ -25,6 +27,84 @@ from miles.utils.orchestration_utils import (
 logger = logging.getLogger(__name__)
 
 
+def _find_pending_weight_cells(statuses: dict) -> list[str]:
+    from miles.utils.ft_utils.api_server.models import TriState
+
+    pending: list[str] = []
+    for cid, st in statuses.items():
+        conds = {c.type: c.status for c in st.conditions}
+        if (
+            st.phase == "Running"
+            and conds.get("Allocated") == TriState.TRUE
+            and conds.get("Serving") == TriState.FALSE
+            and conds.get("Healthy") != TriState.FALSE
+        ):
+            pending.append(cid)
+    return pending
+
+
+async def run_with_peer_resync_while_actor_busy(coro, *, args, inference_controller):
+    """Run an Actor-busy coroutine while polling for restarted external inference engines
+    and syncing them directly from healthy serving peers over NCCL P2P."""
+    if not (args.rollout_external and not args.colocate):
+        return await coro
+    enabled = os.environ.get("MILES_EXTERNAL_ENGINE_P2P_RESYNC", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if not enabled:
+        return await coro
+    poll_secs = float(os.environ.get("MILES_EXTERNAL_ENGINE_P2P_POLL_SECS", "10.0") or "10.0")
+    if poll_secs <= 0:
+        return await coro
+
+    stop_event = asyncio.Event()
+
+    async def _watcher():
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=poll_secs)
+                break
+            except asyncio.TimeoutError:
+                pass
+            if stop_event.is_set():
+                break
+            try:
+                statuses = await inference_controller.get_cell_statuses()
+                pending = _find_pending_weight_cells(statuses)
+                if pending:
+                    logger.info(
+                        "[EXTERNAL-ENGINE-P2P-RESYNC] Detected restarted external engine(s) pending weights "
+                        "while Actor is busy: %s; syncing from healthy serving peer",
+                        pending,
+                    )
+                    await inference_controller.sync_pending_cells_from_peer()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    "[EXTERNAL-ENGINE-P2P-RESYNC] Pending-engine peer resync check failed",
+                    exc_info=True,
+                )
+
+    watcher_task = asyncio.create_task(_watcher())
+    try:
+        return await coro
+    finally:
+        stop_event.set()
+        try:
+            await watcher_task
+        except asyncio.CancelledError:
+            watcher_task.cancel()
+            try:
+                await watcher_task
+            except asyncio.CancelledError:
+                pass
+            raise
+
+
 # The framework supports other asynchronous approaches such as fully async (see miles/rollout/fully_async_rollout.py).
 async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     args = startup_info.args
@@ -35,16 +115,37 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         args, trainer_configs=compute_trainer_configs(args), capability=capability
     )
 
-    # create the rollout manager, with sglang engines inside.
-    # need to initialize rollout manager first to calculate num_rollout
-    inference_controller, rollout_executor, num_rollout_per_epoch = await create_rollout_components(
-        args, capability=capability, trainer_handles=trainer_handles
+    # In disaggregated mode (`not args.colocate`), initialize SGLang rollout engines and Megatron trainers
+    # in parallel on their disjoint GPUs to eliminate ~3 min of serial startup latency.
+    parallel_init = (not args.colocate) and os.environ.get("MILES_ASYNC_PARALLEL_INIT", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
     )
-    disposer.add(inference_controller, rollout_executor)
+    if parallel_init:
+        logger.info("[ASYNC-INIT] Initializing rollout components and training models in parallel (colocate=False).")
+        rollout_components, (actor_info, critic_info) = await asyncio.gather(
+            create_rollout_components(args, capability=capability, trainer_handles=trainer_handles),
+            init_training_models_core(args, handles=trainer_handles),
+        )
+        inference_controller, rollout_executor, num_rollout_per_epoch = rollout_components
+        await bind_training_models_to_rollout(args, actor_info, rollout_executor)
+        actor_model = actor_info.handle
+        critic_model = critic_info.handle if critic_info is not None else None
+        disposer.add(inference_controller, rollout_executor)
+        disposer.add(critic_model, actor_model)
+    else:
+        # create the rollout manager, with sglang engines inside.
+        # need to initialize rollout manager first to calculate num_rollout
+        inference_controller, rollout_executor, num_rollout_per_epoch = await create_rollout_components(
+            args, capability=capability, trainer_handles=trainer_handles
+        )
+        disposer.add(inference_controller, rollout_executor)
 
-    # create the actor and critic models
-    actor_model, critic_model = await create_training_models(args, rollout_executor, handles=trainer_handles)
-    disposer.add(critic_model, actor_model)
+        # create the actor and critic models
+        actor_model, critic_model = await create_training_models(args, rollout_executor, handles=trainer_handles)
+        disposer.add(critic_model, actor_model)
 
     disposer.add(
         maybe_start_api_server(
@@ -56,6 +157,13 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     )
     disposer.add(rollout_executor)
     maybe_start_mini_ft_controller(args)
+
+    if args.fully_async and args.update_weights_interval == 1:
+        logger.info(
+            "[ASYNC-SNAPSHOT] Skipping per-rollout output snapshot deepcopy "
+            "(fully_async + update_weights_interval=1 trains every fetched rollout before save)"
+        )
+        await rollout_executor.skip_output_snapshot_copies()
 
     # always update weight first so that sglang has the loaded weights from training.
     await update_weights(args, actor_model, rollout_executor, inference_controller)
@@ -99,10 +207,55 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
 
     # async train loop.
     rollout_data_next_future = await eager_create_task(prepare_and_generate(args.start_rollout_id))
+
+    async def _run_with_peer_resync_while_actor_busy(coro):
+        return await run_with_peer_resync_while_actor_busy(
+            coro, args=args, inference_controller=inference_controller
+        )
+
+    # Overlap Megatron Step-0 JIT/CUDA kernel compilation with the initial rollout wait window
+    # without stepping the optimizer or modifying any weights / Adam state.
+    if (not args.colocate) and os.environ.get("MILES_ASYNC_WARMUP_TRAIN", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        logger.info("[ASYNC-WARMUP] Triggering no-step training warmup while initial rollout runs...")
+        await _run_with_peer_resync_while_actor_busy(actor_model.warmup_no_step())
+        logger.info("[ASYNC-WARMUP] No-step training warmup finished; resuming wait for initial rollout batch.")
+
+    async def _await_rollout_with_pending_resync(fut: asyncio.Task):
+        """Await the next rollout batch; when external engines are used and Actor is idle,
+        immediately resync & re-admit any restarted inference engine sitting in StatePendingWeights."""
+        if not (args.rollout_external and not args.colocate):
+            return await fut
+        poll_secs = float(os.environ.get("MILES_EXTERNAL_ENGINE_RESYNC_POLL_SECS", "10.0") or "10.0")
+        if poll_secs <= 0:
+            return await fut
+
+        while not fut.done():
+            done, _ = await asyncio.wait({fut}, timeout=poll_secs)
+            if done:
+                break
+            try:
+                statuses = await inference_controller.get_cell_statuses()
+                pending = _find_pending_weight_cells(statuses)
+                if pending:
+                    logger.info(
+                        "[EXTERNAL-ENGINE-RESYNC] Detected restarted external engine(s) pending weights: %s; "
+                        "reconnecting NCCL & syncing latest weights while Actor is idle",
+                        pending,
+                    )
+                    await update_weights(args, actor_model, rollout_executor, inference_controller)
+            except Exception:
+                logger.warning("[EXTERNAL-ENGINE-RESYNC] Pending-engine resync check failed", exc_info=True)
+        return await fut
+
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
         # Sync the last generation
         if rollout_data_next_future is not None:
-            rollout_data_curr_ref = await rollout_data_next_future
+            rollout_data_curr_ref = await _await_rollout_with_pending_resync(rollout_data_next_future)
 
         has_next_rollout = rollout_id + 1 < args.num_rollout
         weight_update_due = (rollout_id + 1) % args.update_weights_interval == 0
@@ -122,16 +275,22 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
 
         if args.use_critic:
-            values = await critic_model.train(rollout_id, rollout_data_curr_ref)
+            values = await _run_with_peer_resync_while_actor_busy(
+                critic_model.train(rollout_id, rollout_data_curr_ref)
+            )
             if args.offload_train:
                 await critic_model.offload()
             if rollout_id >= args.num_critic_only_steps:
-                await actor_model.train(rollout_id, rollout_data_curr_ref, external_data=values)
+                await _run_with_peer_resync_while_actor_busy(
+                    actor_model.train(rollout_id, rollout_data_curr_ref, external_data=values)
+                )
                 if args.offload_train:
                     await actor_model.offload()
             remove_train_output_refs(values)
         else:
-            await actor_model.train(rollout_id, rollout_data_curr_ref)
+            await _run_with_peer_resync_while_actor_busy(
+                actor_model.train(rollout_id, rollout_data_curr_ref)
+            )
         remove_rollout_data_refs(args, rollout_data_curr_ref)
         await rollout_executor.release(rollout_id)
 
@@ -142,9 +301,13 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 and (rollout_id - args.start_rollout_id + 1) >= args.debug_exit_after_rollout
             )
             force_sync = external_save or rollout_id == args.num_rollout - 1 or is_debug_exit_step
-            await save_training_model(actor_model, rollout_id, force_sync)
+            await _run_with_peer_resync_while_actor_busy(
+                save_training_model(actor_model, rollout_id, force_sync)
+            )
             if args.use_critic:
-                await save_training_model(critic_model, rollout_id, force_sync)
+                await _run_with_peer_resync_while_actor_busy(
+                    save_training_model(critic_model, rollout_id, force_sync)
+                )
             await rollout_executor.save(rollout_id)
             if external_save:
                 os.remove(args.save_trigger_sentinel)

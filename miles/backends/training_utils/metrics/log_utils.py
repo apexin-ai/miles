@@ -153,15 +153,17 @@ def aggregate_forward_results(
             assert isinstance(batch_result[key], list), f"Expected list for key {key}, got {type(batch_result[key])}"
             values += batch_result[key]
 
-        # Handle dynamic batch size: restore original order
-        if args.use_dynamic_batch_size and hasattr(
-            data_iterator, "micro_batch_indices"
-        ):  # config-access-exempt: only dynamic-batch iterators expose micro-batch indices
-            origin_values = [None] * len(values)
-            origin_indices = sum(data_iterator.micro_batch_indices, [])
-            for value, origin_index in zip(values, origin_indices, strict=False):
-                origin_values[origin_index] = value
-            values = origin_values
+        # Restore original sample order whenever micro_batch_indices reordered iteration
+        # (dynamic batch size, precomputed rollout DP schedule, or varlen wave sorting).
+        mb_indices = getattr(data_iterator, "micro_batch_indices", None)
+        if mb_indices is not None:
+            origin_indices = sum(mb_indices, [])
+            if origin_indices:
+                n_out = max(len(values), max(origin_indices) + 1)
+                origin_values = [None] * n_out
+                for value, origin_index in zip(values, origin_indices, strict=False):
+                    origin_values[origin_index] = value
+                values = origin_values
 
         rollout_data[key] = values
 
@@ -215,6 +217,11 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                 "n_adapters",
                 "adapter_slots",
                 "prompt_group_sizes",
+                "max_compress_ratio",
+                "selective_cp_microbatches",
+                "selective_cp_schedules_by_offset",
+                "selective_cp_base_cp_size",
+                "selective_cp_required_sizes",
             ]:
                 continue
             if isinstance(val, (list, tuple)):

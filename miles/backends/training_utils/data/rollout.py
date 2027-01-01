@@ -1,5 +1,6 @@
 import os
 import logging
+import threading
 from argparse import Namespace
 from collections.abc import Callable, Sequence
 
@@ -9,6 +10,14 @@ import torch.nn.functional as F
 
 from miles.backends.training_utils.data.context_parallel import slice_log_prob_with_cp, slice_with_cp
 from miles.backends.training_utils.data.multimodal import expand_multimodal_rollout_data_in_place
+from miles.backends.training_utils.data.selective_cp import (
+    SelectiveCPConfig,
+    compute_dynamic_bshd_seqlen,
+    is_dynamic_bshd_seqlen_enabled,
+    is_selective_cp_enabled,
+    is_varlen_sort_mb_enabled,
+    plan_selective_cp_step,
+)
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.platforms import current_platform
 from miles.utils.audit_utils.witness.allocator import WitnessInfo
@@ -56,12 +65,19 @@ def get_rollout_data(
         output_store_read=output_store_read,
     )
     # move tokens to the device in advance
-    rollout_data["tokens"] = [
-        torch.tensor(t, dtype=torch.long, device=current_platform.current_device()) for t in rollout_data["tokens"]
-    ]
-    rollout_data["loss_masks"] = [
-        torch.tensor(t, dtype=torch.int, device=current_platform.current_device()) for t in rollout_data["loss_masks"]
-    ]
+    if os.environ.get("MILES_DSV41_FAST_ROLLOUT_H2D", "0") == "1":
+        from miles.backends.training_utils.data.async_prefetch import fast_move_list_to_device
+
+        _dev = current_platform.current_device()
+        rollout_data["tokens"] = fast_move_list_to_device(rollout_data["tokens"], dtype=torch.long, device=_dev)
+        rollout_data["loss_masks"] = fast_move_list_to_device(rollout_data["loss_masks"], dtype=torch.int, device=_dev)
+    else:
+        rollout_data["tokens"] = [
+            torch.tensor(t, dtype=torch.long, device=current_platform.current_device()) for t in rollout_data["tokens"]
+        ]
+        rollout_data["loss_masks"] = [
+            torch.tensor(t, dtype=torch.int, device=current_platform.current_device()) for t in rollout_data["loss_masks"]
+        ]
     if "rollout_mask_sums" in rollout_data:
         rollout_data["rollout_mask_sums"] = torch.tensor(
             rollout_data["rollout_mask_sums"], dtype=torch.float32, device=current_platform.current_device()
@@ -85,34 +101,68 @@ def get_rollout_data(
         ]
 
     if args.qkv_format == "bshd":
-        # TODO: micro-batch wise dynamic, possibly move to @data.py:get_data_iterator
-        max_seq_len = max(rollout_data["total_lengths"])
+        from miles.backends.training_utils.data.dsv41_doc_packing import is_doc_packing_enabled
 
-        # pad to reduce memory fragmentation and maybe make the computation faster
-        pad_size = parallel_state.tp.size * args.data_pad_size_multiplier
         max_compress_ratio = max(args.backend.compress_ratios) if args.backend.compress_ratios else 0
-        if max_compress_ratio:
-            local_seqlen_multiple = max_compress_ratio * (2 if parallel_state.cp.size > 1 else 1)
-            pad_size = max(pad_size, local_seqlen_multiple * parallel_state.cp.size)
-        max_seq_len = (max_seq_len + pad_size - 1) // pad_size * pad_size
+        rollout_data["max_compress_ratio"] = max_compress_ratio
 
-        rollout_data["max_seq_lens"] = [max_seq_len] * len(rollout_data["tokens"])
+        # When per-sample dynamic BSHD seqlen is enabled with micro_batch_size=1 (no multi-doc packing
+        # and no dynamic multi-sample microbatching), compute per-sample `max_seq_lens[i]` upfront so
+        # `rollout_log_probs` / `advantages` CP slicing matches `get_batch` and `fill_replay_data`
+        # bit-for-bit under `CP > 1`.
+        per_sample_dyn_bshd = (
+            is_dynamic_bshd_seqlen_enabled()
+            and not is_doc_packing_enabled()
+            and not getattr(args, "use_dynamic_batch_size", False)
+            and getattr(args, "micro_batch_size", 1) == 1
+        )
+        if per_sample_dyn_bshd:
+            dyn_lens = [
+                compute_dynamic_bshd_seqlen(
+                    int(tl),
+                    cp_size=parallel_state.cp.size,
+                    tp_size=parallel_state.tp.size,
+                    pad_multiplier=args.data_pad_size_multiplier,
+                    max_compress_ratio=max_compress_ratio,
+                    allgather_cp=args.allgather_cp,
+                )
+                for tl in rollout_data["total_lengths"]
+            ]
+            # If rollout-side DP scheduling packed >1 short samples into a microbatch,
+            # align each sample's max_seq_len to its microbatch max so rollout_log_probs
+            # CP slicing matches get_batch() bit-for-bit under CP > 1.
+            if "micro_batch_indices" in rollout_data:
+                for mb in rollout_data["micro_batch_indices"]:
+                    if len(mb) > 1:
+                        mb_max = max(dyn_lens[idx] for idx in mb)
+                        for idx in mb:
+                            dyn_lens[idx] = mb_max
+            rollout_data["max_seq_lens"] = dyn_lens
+        else:
+            # TODO: micro-batch wise dynamic, possibly move to @data.py:get_data_iterator
+            max_seq_len = max(rollout_data["total_lengths"])
+
+            # pad to reduce memory fragmentation and maybe make the computation faster
+            pad_size = parallel_state.tp.size * args.data_pad_size_multiplier
+            if max_compress_ratio:
+                local_seqlen_multiple = max_compress_ratio * (2 if parallel_state.cp.size > 1 else 1)
+                pad_size = max(pad_size, local_seqlen_multiple * parallel_state.cp.size)
+            max_seq_len = (max_seq_len + pad_size - 1) // pad_size * pad_size
+
+            rollout_data["max_seq_lens"] = [max_seq_len] * len(rollout_data["tokens"])
 
     # Full-response SGLang OPD fields share rollout CP slicing but retain float32 precision.
+    _fast_h2d = os.environ.get("MILES_DSV41_FAST_ROLLOUT_H2D", "0") == "1"
     for key in ("rollout_log_probs", "teacher_log_probs", "opd_reverse_kl"):
         if key in rollout_data:
             dtype = _rollout_logprob_dtype(args) if key == "rollout_log_probs" else torch.float32
-            rollout_data[key] = [
-                torch.as_tensor(
-                    slice_log_prob_with_cp(
-                        value,
-                        total_length,
-                        response_length,
-                        args.qkv_format,
-                        rollout_data["max_seq_lens"][i] if args.qkv_format == "bshd" else None,
-                    ),
-                    device=current_platform.current_device(),
-                    dtype=dtype,
+            sliced_vals = [
+                slice_log_prob_with_cp(
+                    value,
+                    total_length,
+                    response_length,
+                    args.qkv_format,
+                    rollout_data["max_seq_lens"][i] if args.qkv_format == "bshd" else None,
                 )
                 for i, (value, total_length, response_length) in enumerate(
                     zip(
@@ -123,6 +173,17 @@ def get_rollout_data(
                     )
                 )
             ]
+            if _fast_h2d and dtype == torch.float32:
+                from miles.backends.training_utils.data.async_prefetch import fast_move_list_to_device
+
+                rollout_data[key] = fast_move_list_to_device(
+                    sliced_vals, dtype=dtype, device=current_platform.current_device()
+                )
+            else:
+                rollout_data[key] = [
+                    torch.as_tensor(v, device=current_platform.current_device(), dtype=dtype)
+                    for v in sliced_vals
+                ]
     if "rollout_routed_experts" in rollout_data:
         rollout_data["rollout_routed_experts"] = [torch.from_numpy(r) for r in rollout_data["rollout_routed_experts"]]
     if "rollout_indexer_topk" in rollout_data:
@@ -223,7 +284,57 @@ def get_batch(
     # fetch it here so callers don't have to know. None for non-multi-LoRA runs.
     if "adapter_slots" not in keys:
         keys = [*keys, "adapter_slots"]
+
+    selective_mbs = data_iterator.rollout_data.get("selective_cp_microbatches")
+    sel_mb = selective_mbs[data_iterator.offset] if selective_mbs is not None else None
+    max_compress_ratio = int(data_iterator.rollout_data.get("max_compress_ratio", 2) or 0)
+
+    if sel_mb is not None and sel_mb.is_padding:
+        # Advance iterator past empty padding slot and synthesize a minimal valid zero-loss dummy microbatch
+        # so EP/PP/DDP stay in lockstep while contributing exactly 0 loss, 0 grad, and 0 tokens.
+        data_iterator.offset += 1
+        cp_size = parallel_state.cp.size
+        dev = current_platform.current_device()
+        dummy_global_len = compute_dynamic_bshd_seqlen(
+            128 * cp_size,
+            cp_size=cp_size,
+            tp_size=parallel_state.tp.size,
+            pad_multiplier=pad_multiplier,
+            max_compress_ratio=max_compress_ratio,
+            allgather_cp=allgather_cp,
+        )
+        local_len = dummy_global_len // cp_size
+        dummy_full = torch.ones((dummy_global_len,), dtype=torch.long, device=dev)
+        dummy_local = torch.ones((1, local_len), dtype=torch.long, device=dev)
+        dummy_batch: dict[str, object] = {k: None for k in keys}
+        dummy_batch["tokens"] = dummy_local
+        dummy_batch["unconcat_tokens"] = [dummy_full]
+        dummy_batch["total_lengths"] = [dummy_global_len]
+        dummy_batch["response_lengths"] = [1]
+        dummy_batch["loss_masks"] = [torch.zeros((1,), dtype=torch.int, device=dev)]
+        dummy_batch["input_loss_masks"] = torch.zeros((1, local_len), dtype=torch.int, device=dev)
+        dummy_batch["max_seq_lens"] = [dummy_global_len]
+        dummy_batch["multimodal_train_inputs"] = None
+        dummy_batch["selective_cp_microbatch"] = sel_mb
+        dummy_batch["selective_cp_base_cp_size"] = data_iterator.rollout_data.get(
+            "selective_cp_base_cp_size", cp_size
+        )
+        if qkv_format == "thd":
+            cu_host = (0, dummy_global_len)
+            dummy_batch["sample_count"] = 1
+            dummy_batch["cu_seqlens"] = torch.tensor(cu_host, dtype=torch.int, device=dev)
+            dummy_batch["cu_seqlens_host"] = cu_host
+            dummy_batch["max_seqlen"] = dummy_global_len
+        if "dynamic_global_batch_size" in data_iterator.rollout_data:
+            dummy_batch["dynamic_global_batch_size"] = data_iterator.rollout_data["dynamic_global_batch_size"]
+        return dummy_batch
+
     batch = data_iterator.get_next(keys)
+    if sel_mb is not None:
+        batch["selective_cp_microbatch"] = sel_mb
+        batch["selective_cp_base_cp_size"] = data_iterator.rollout_data.get(
+            "selective_cp_base_cp_size", parallel_state.cp.size
+        )
 
     if "dynamic_global_batch_size" in data_iterator.rollout_data:
         batch["dynamic_global_batch_size"] = data_iterator.rollout_data["dynamic_global_batch_size"]
@@ -247,8 +358,126 @@ def get_batch(
     cp_size = parallel_state.cp.size
 
     if qkv_format == "bshd":
-        max_seqlen = batch["max_seq_lens"][0]
+        from miles.backends.training_utils.data.dsv41_doc_packing import (
+            PACKED_BSHD_PER_TOKEN_RL_KEYS,
+            build_packed_sample_inv_denominators,
+            build_packed_sample_mean_weights,
+            finalize_packed_bshd_rl_batch,
+            get_doc_packing_align,
+            is_doc_packing_enabled,
+            pack_bshd_batch_documents,
+        )
+
+        doc_pack_enabled = is_doc_packing_enabled()
+        orig_total_lengths = list(batch["total_lengths"]) if batch.get("total_lengths") is not None else None
+        orig_response_lengths = list(batch["response_lengths"]) if batch.get("response_lengths") is not None else None
+        orig_max_seq_lens = list(batch["max_seq_lens"]) if batch.get("max_seq_lens") is not None else None
+        was_doc_packed = False
+        cu_list: list[int] | None = None
+
+        if len(tokens) > 1 and doc_pack_enabled:
+            # Tier-2A Leakage-Free Multi-Document Packing into ONE B=1 BSHD sequence:
+            # Each doc is right-padded to `doc_align` (multiple of `compress_ratio=2` and
+            # `candidate_block_size=8` by default) so Compressor pairs and Indexer blocks never
+            # straddle doc boundaries, and `loss_masks` zeroes boundary/pad targets so standard
+            # `sft_loss` / `policy_loss` / `chunked_lm_head` / CP slicing are 100% bit-exact!
+            doc_align = get_doc_packing_align(max(2, max_compress_ratio))
+            orig_loss_masks = batch["loss_masks"]
+            orig_rollout_mask_sums = batch.get("rollout_mask_sums", None)
+            packed_toks, packed_resp_mask, cu_list, _real_lens = pack_bshd_batch_documents(
+                tokens,
+                orig_loss_masks,
+                orig_total_lengths,
+                orig_response_lengths,
+                doc_align=doc_align,
+                pad_token_id=pad_token_id,
+            )
+            packed_sample_weights = build_packed_sample_mean_weights(
+                orig_loss_masks,
+                orig_total_lengths,
+                orig_response_lengths,
+                cu_list,
+                _real_lens,
+                int(packed_toks.size(0)),
+                denominators=orig_rollout_mask_sums,
+            )
+            packed_doc_inv_denominators = build_packed_sample_inv_denominators(
+                orig_loss_masks,
+                orig_total_lengths,
+                orig_response_lengths,
+                cu_list,
+                _real_lens,
+                int(packed_toks.size(0)),
+                denominators=orig_rollout_mask_sums,
+            )
+            tokens = [packed_toks]
+            batch["unconcat_tokens"] = [packed_toks]
+            batch["total_lengths"] = [int(packed_toks.size(0))]
+            batch["response_lengths"] = [int(packed_resp_mask.size(0))]
+            batch["loss_masks"] = [packed_resp_mask]
+            batch["packed_sample_weights"] = [packed_sample_weights]
+            batch["packed_doc_inv_denominators"] = [packed_doc_inv_denominators]
+            batch["packed_doc_cu_seqlens"] = tuple(cu_list)
+            # Per-document rollout denominators are already baked into `packed_sample_weights`
+            # and `packed_doc_inv_denominators`; clear the length-D list so downstream reducers
+            # never mismatch against the packed length-1 tensor list.
+            if orig_rollout_mask_sums is not None:
+                batch["rollout_mask_sums"] = None
+            batch["cu_seqlens"] = _to_device_non_blocking(
+                torch.tensor(cu_list, dtype=torch.int32), packed_toks.device
+            )
+            batch["cu_seqlens_host"] = tuple(cu_list)
+            batch["max_seqlen"] = max(
+                e - s for s, e in zip(cu_list[:-1], cu_list[1:], strict=True)
+            )
+            batch["sample_count"] = len(cu_list) - 1
+            was_doc_packed = True
+
+        if is_dynamic_bshd_seqlen_enabled() or sel_mb is not None or batch.get("cu_seqlens") is not None:
+            raw_max = max(t.size(0) for t in tokens)
+            max_seqlen = compute_dynamic_bshd_seqlen(
+                raw_max,
+                cp_size=cp_size,
+                tp_size=parallel_state.tp.size,
+                pad_multiplier=pad_multiplier,
+                max_compress_ratio=max_compress_ratio,
+                allgather_cp=allgather_cp,
+            )
+            batch["max_seq_lens"] = [max_seqlen] * len(tokens)
+        else:
+            max_seqlen = batch["max_seq_lens"][0]
         assert max([t.size(0) for t in tokens]) <= max_seqlen
+
+        if doc_pack_enabled and orig_total_lengths is not None and orig_response_lengths is not None:
+            solo_msl_changed = (
+                not was_doc_packed
+                and len(orig_total_lengths) == 1
+                and cp_size > 1
+                and orig_max_seq_lens is not None
+                and int(orig_max_seq_lens[0]) != int(max_seqlen)
+            )
+            if was_doc_packed or solo_msl_changed:
+                repack_meta = {
+                    "was_doc_packed": was_doc_packed,
+                    "orig_total_lengths": orig_total_lengths,
+                    "orig_response_lengths": orig_response_lengths,
+                    "orig_max_seq_lens": orig_max_seq_lens,
+                    "cu_seqlens": tuple(cu_list) if cu_list is not None else (0, int(orig_total_lengths[0])),
+                    "packed_total_length": int(batch["total_lengths"][0]),
+                    "packed_response_length": int(batch["response_lengths"][0]),
+                    "packed_max_seqlen": int(max_seqlen),
+                    "qkv_format": qkv_format,
+                }
+                batch["packed_doc_meta"] = repack_meta
+                has_rl_per_token = any(
+                    batch.get(k) is not None and len(batch[k]) > 0 for k in PACKED_BSHD_PER_TOKEN_RL_KEYS
+                )
+                if has_rl_per_token:
+                    batch["_pending_packed_rl_repack"] = repack_meta
+                    # Never run NCCL collectives from the async prefetch background thread;
+                    # `loss_function` executes `finalize_packed_bshd_rl_batch` on the main thread.
+                    if cp_size == 1 or threading.current_thread() is threading.main_thread():
+                        finalize_packed_bshd_rl_batch(batch)
 
         if allgather_cp:
             assert batch.get("adapter_slots") is None, "allgather CP is currently not supported with multi-LoRA: "
@@ -574,13 +803,48 @@ def get_data_iterator(
 
     parallel_state = get_parallel_state()
 
-    if "micro_batch_indices" in rollout_data:
+    if (
+        "micro_batch_indices" in rollout_data
+        and not is_selective_cp_enabled()
+    ):
         assert args.use_dynamic_global_batch_size == ("dynamic_global_batch_size" in rollout_data)
         micro_batch_indices = rollout_data["micro_batch_indices"]
+        num_microbatches = rollout_data["num_microbatches"]
+        if (
+            is_varlen_sort_mb_enabled()
+            or os.environ.get("MILES_DSV41_WAVE_ORDER", "").strip() != ""
+        ) and "adapter_slots" not in rollout_data:
+            # Reorder microbatches *within* each precomputed step slice so
+            # len(num_microbatches) stays aligned with rollout_data["num_rollouts"]
+            # even when multi-turn splitting produces num_local_samples > global_batch_size.
+            from miles.backends.training_utils.data.varlen_wave20 import get_wave_order_mode, reorder_waves
+
+            total_lengths = rollout_data["total_lengths"]
+            wave_mode = get_wave_order_mode()
+            pp_size = getattr(getattr(args, "backend", None), "pipeline_model_parallel_size", None)
+            reordered: list[list[int]] = []
+            offset = 0
+            for step_mbs in num_microbatches:
+                step_slice = micro_batch_indices[offset : offset + step_mbs]
+                offset += step_mbs
+                if wave_mode != "none":
+                    step_ordered = reorder_waves(
+                        step_slice,
+                        key=lambda mb: sum(total_lengths[idx] for idx in mb),
+                        mode=wave_mode,
+                        pp_size=pp_size,
+                    )
+                else:
+                    step_ordered = sorted(
+                        step_slice,
+                        key=lambda mb: (-sum(total_lengths[idx] for idx in mb), mb[0] if mb else 0),
+                    )
+                reordered.extend(step_ordered)
+            micro_batch_indices = reordered
         data_iterator = [
             DataIterator(rollout_data, micro_batch_indices=micro_batch_indices) for _ in range(parallel_state.vpp_size)
         ]
-        return data_iterator, rollout_data["num_microbatches"]
+        return data_iterator, num_microbatches
 
     dp_size = parallel_state.effective_dp.size
     dp_group = parallel_state.effective_dp.group
@@ -617,8 +881,87 @@ def get_data_iterator(
                 f"got local_batch_size={num_local_gbs}, micro_batch_size={args.backend.micro_batch_size}. "
                 "Use --use-dynamic-batch-size or choose compatible adapter batch shapes."
             )
-        num_microbatches = [num_local_gbs // args.backend.micro_batch_size for _ in range(num_steps_per_rollout)]
-        data_iterator = _generate_data_iterator(rollout_data, args.backend.micro_batch_size)
+        if (
+            is_selective_cp_enabled()
+            and cp_size > 1
+            and getattr(args, "loss_type", None) == "sft_loss"
+            and "adapter_slots" not in rollout_data
+        ):
+            max_tok_gpu = int(
+                getattr(args, "max_tokens_per_gpu", None) or (args.backend.seq_length // cp_size)
+            )
+            scp_cfg = SelectiveCPConfig.from_env(
+                base_cp_size=cp_size,
+                max_tokens_per_gpu=max_tok_gpu,
+                pad_multiple=parallel_state.tp.size * args.data_pad_size_multiplier,
+                qkv_format=args.qkv_format,
+            )
+            vpp_wave_mult = (
+                int(microbatch_group_size_per_vp_stage or parallel_state.pp.size)
+                if (vpp_size is not None and vpp_size > 1)
+                else 1
+            )
+            micro_batch_indices = []
+            selective_mbs = []
+            schedules_by_offset = {}
+            num_microbatches = []
+            for step_i in range(num_steps_per_rollout):
+                start, end = step_i * num_local_gbs, (step_i + 1) * num_local_gbs
+                step_lens = rollout_data["total_lengths"][start:end]
+                sched = plan_selective_cp_step(
+                    step_lens,
+                    scp_cfg,
+                    base_cp_rank=parallel_state.cp.rank,
+                    dp_group=dp_group,
+                    device=current_platform.current_device(),
+                    min_waves_multiple=vpp_wave_mult,
+                )
+                schedules_by_offset[len(micro_batch_indices)] = sched
+                num_microbatches.append(sched.num_microbatches)
+                for mb in sched.local_microbatches:
+                    micro_batch_indices.append([start + idx for idx in mb.sample_indices])
+                    selective_mbs.append(mb)
+                if parallel_state.is_metrics_rank and step_i == 0:
+                    logger.info(f"[SELECTIVE-CP] step 0 schedule: {sched.summary()}")
+
+            rollout_data["selective_cp_schedules_by_offset"] = schedules_by_offset
+            rollout_data["selective_cp_microbatches"] = selective_mbs
+            rollout_data["selective_cp_base_cp_size"] = cp_size
+            rollout_data["selective_cp_required_sizes"] = scp_cfg.required_cp_sizes()
+            data_iterator = _generate_data_iterator(rollout_data, None, micro_batch_indices)
+        elif (
+            (is_varlen_sort_mb_enabled() or os.environ.get("MILES_DSV41_WAVE_ORDER", "").strip() != "")
+            and args.backend.micro_batch_size == 1
+            and "adapter_slots" not in rollout_data
+        ):
+            # Group or reorder microbatches for PP>1 1F1B:
+            # - `MILES_DSV41_WAVE_ORDER=anti_cluster` (Wave 30): shortest at both ends + max-min spacing of heavy waves
+            # - `MILES_DSV41_WAVE_ORDER=pyramid` / `MILES_DSV41_PYRAMID_WAVE_ORDER=1` (Wave 20-B): shortest at both ends
+            # - Default (`is_varlen_sort_mb_enabled`): descending length sort
+            from miles.backends.training_utils.data.varlen_wave20 import get_wave_order_mode, reorder_waves
+
+            wave_mode = get_wave_order_mode()
+            pp_size = getattr(getattr(args, "backend", None), "pipeline_model_parallel_size", None)
+            micro_batch_indices = []
+            num_microbatches = []
+            for step_i in range(num_steps_per_rollout):
+                start, end = step_i * num_local_gbs, (step_i + 1) * num_local_gbs
+                step_lens = rollout_data["total_lengths"][start:end]
+                if wave_mode != "none":
+                    ordered = reorder_waves(
+                        range(start, end),
+                        key=lambda idx: step_lens[idx - start],
+                        mode=wave_mode,
+                        pp_size=pp_size,
+                    )
+                else:
+                    ordered = sorted(range(start, end), key=lambda idx: (-step_lens[idx - start], idx))
+                micro_batch_indices.extend([[idx] for idx in ordered])
+                num_microbatches.append(len(ordered))
+            data_iterator = _generate_data_iterator(rollout_data, None, micro_batch_indices)
+        else:
+            num_microbatches = [num_local_gbs // args.backend.micro_batch_size for _ in range(num_steps_per_rollout)]
+            data_iterator = _generate_data_iterator(rollout_data, args.backend.micro_batch_size)
     else:
         assert args.max_tokens_per_gpu is not None
         # calculate the number of mirobatches for each step
@@ -648,16 +991,37 @@ def get_data_iterator(
             if any(c > base_cap for c in step_caps):
                 image_counts = _extract_multimodal_image_counts(rollout_data, num_local_samples)
 
+        from miles.backends.training_utils.data.dsv41_doc_packing import (
+            align_up,
+            get_doc_packing_align,
+            get_doc_packing_max_tokens,
+            is_doc_packing_enabled,
+        )
+        from miles.utils.seqlen_balancing import first_fit_decreasing_pack, rebalance_packable_bins
+
+        doc_pack_bshd = args.qkv_format == "bshd" and is_doc_packing_enabled()
+        max_compress_ratio = int(rollout_data.get("max_compress_ratio", 2) or 0)
+        doc_align = get_doc_packing_align(max(2, max_compress_ratio)) if doc_pack_bshd else 1
+        doc_pack_cap = get_doc_packing_max_tokens() if doc_pack_bshd else 0
+
         num_microbatches = []
         cached_capped_bins: list[list[list[int]] | None] = [None] * num_steps_per_rollout
         for i in range(num_steps_per_rollout):
             start, end = i * num_local_gbs, (i + 1) * num_local_gbs
             step_lens = samples[start:end]
+            pack_lens = [align_up(l, doc_align) for l in step_lens] if doc_pack_bshd else step_lens
+            eff_cap = step_caps[i] * cp_size
+            if doc_pack_bshd and 0 < doc_pack_cap < eff_cap:
+                eff_cap = doc_pack_cap
             if step_caps[i] > base_cap and image_counts is not None:
                 step_imgs = image_counts[start:end]
                 bins = _first_fit_decreasing_pack_with_image_cap(
-                    step_lens, step_caps[i] * cp_size, step_imgs, max_imgs_per_bin
+                    pack_lens, eff_cap, step_imgs, max_imgs_per_bin
                 )
+                cached_capped_bins[i] = bins
+                num_microbatches.append(len(bins))
+            elif doc_pack_bshd:
+                bins = first_fit_decreasing_pack(pack_lens, eff_cap)
                 cached_capped_bins[i] = bins
                 num_microbatches.append(len(bins))
             else:
@@ -682,16 +1046,22 @@ def get_data_iterator(
         for i, num_mbs in enumerate(num_microbatches):
             start, end = i * num_local_gbs, (i + 1) * num_local_gbs
             step_lens = rollout_data["total_lengths"][start:end]
+            pack_lens = [align_up(l, doc_align) for l in step_lens] if doc_pack_bshd else step_lens
+            eff_cap = step_caps[i] * cp_size
+            if doc_pack_bshd and 0 < doc_pack_cap < eff_cap:
+                eff_cap = doc_pack_cap
             capped_bins = cached_capped_bins[i]
             if capped_bins is not None and len(capped_bins) <= num_mbs:
                 partitions = [list(b) for b in capped_bins]
                 if len(partitions) < num_mbs:
-                    # Splitting preserves both <= step_cap * cp_size AND <= max_imgs_per_bin monotonically.
-                    expand_bins_by_splitting(partitions, num_mbs, step_lens)
+                    # Splitting preserves both <= eff_cap AND <= max_imgs_per_bin monotonically.
+                    expand_bins_by_splitting(partitions, num_mbs, pack_lens)
+                if doc_pack_bshd and image_counts is None and os.environ.get("MILES_BALANCED_FFD_PACK", "1") == "1":
+                    partitions = rebalance_packable_bins(partitions, pack_lens, eff_cap)
                 if len(partitions) != num_mbs:
-                    partitions = get_seqlen_balanced_partitions(step_lens, num_mbs, equal_size=False)
+                    partitions = get_seqlen_balanced_partitions(pack_lens, num_mbs, equal_size=False)
             else:
-                partitions = get_seqlen_balanced_partitions(step_lens, num_mbs, equal_size=False)
+                partitions = get_seqlen_balanced_partitions(pack_lens, num_mbs, equal_size=False)
             for j in range(num_mbs):
                 for k in range(len(partitions[j])):
                     partitions[j][k] += start

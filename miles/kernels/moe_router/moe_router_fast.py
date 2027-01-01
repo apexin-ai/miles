@@ -1,16 +1,16 @@
-"""P3: Fast MoE Router optimizations (env-gated via MILES_MOE_ROUTER_FAST=1).
+"""P3: Fast MoE Router optimizations (env-gated via MILES_MOE_ROUTER_FAST=1, supports SM90 + SM103a).
 
-Replaces two FP32 bottlenecks observed in real production v111/v25 traces without touching Megatron-LM repo:
-1. P3A (RouterGatingLinearFunction, ~885 ms SIMT SGEMM in v111):
+Replaces two FP32 bottlenecks observed in real production traces without touching Megatron-LM repo:
+1. P3A (RouterGatingLinearFunction):
    - Forward: both `inp` and `weight` are already bfloat16 (8 mantissa bits), so
-     `torch.mm(inp, weight.t(), out_dtype=torch.float32)` executes on Blackwell BF16 Tensor Cores
-     with ZERO input truncation and FP32 accumulation (27.3x faster than SIMT SGEMM, max_diff=2.77e-5).
+     `torch.mm(inp, weight.t(), out_dtype=torch.float32)` executes on Hopper/Blackwell BF16 Tensor Cores
+     with ZERO input truncation and FP32 accumulation (up to 27x faster than SIMT SGEMM, max_diff=2.77e-5).
    - Backward: exact 2-split BF16-TC (`g_hi = bf16(g)`, `g_lo = bf16(g - fp32(g_hi))`) gives 16-bit
      mantissa precision (256x more accurate than bf16, 64x more accurate than TF32) at ~15x SIMT speed.
-2. P3B (MoE topk(512, k<=16) FP32, ~344 ms / 933 ms mbtopk):
-   - Single-pass warp-parallel CUDA kernel (`lib_moe_topk512.so`, 48 regs, 0 spill): 9.7x faster than
-     PyTorch 7-launch `mbtopk`, exact descending order + deterministic lower-index tie-breaking,
-     and preserves Megatron's R3 routing replay hook.
+2. P3B (MoE topk(N in {384, 512}, k<=16) FP32):
+   - Single-pass warp-parallel CUDA kernels (`lib_moe_topk384.so` for DSv4.1 N=384, K=6 and
+     `lib_moe_topk512.so` for Qwen3.8 N=512, K=10; 0 spills, dual-arch sm_90a + sm_103a):
+     exact descending order + deterministic lower-index tie-breaking, preserving Megatron's R3 routing replay hook.
 """
 
 import ctypes
@@ -20,13 +20,22 @@ from pathlib import Path
 
 import torch
 
-from miles.kernels._arch import is_sm103a, load_kernel_so
+from miles.kernels._arch import is_sm90_or_sm103a, load_kernel_so
 
 _TOPK_LIB = None
 _TOPK_TRIED = False
+_TOPK384_LIB = None
+_TOPK384_TRIED = False
+_TOPK384_BF16_LIB = None
+_TOPK384_BF16_TRIED = False
 _SPLIT_LIB = None
 _SPLIT_TRIED = False
 _PATCHED = False
+
+
+def moe_router_bf16_topk_enabled() -> bool:
+    """Wave 19-C2a: opt-in 1-pass CUDA BF16 topk(N=384, K<=16) for router & FlexTokenDispatcher."""
+    return os.environ.get("MILES_MOE_ROUTER_BF16_TOPK", "0") == "1"
 
 
 def _load_split_lib():
@@ -39,6 +48,8 @@ def _load_split_lib():
         cu_source_path=Path(__file__).resolve().parent / "router_split_hilo.cu",
         required_symbols=("launch_split_fp32_to_bf16_hilo",),
         tag="MOE-ROUTER-FAST",
+        require_sm103a=False,
+        allow_sm90=True,
     )
     if lib is not None:
         lib.launch_split_fp32_to_bf16_hilo.argtypes = [
@@ -76,6 +87,8 @@ def _load_topk_lib():
         cu_source_path=Path(__file__).resolve().parent / "moe_topk512_fp32.cu",
         required_symbols=("launch_moe_topk512_f32",),
         tag="MOE-ROUTER-FAST",
+        require_sm103a=False,
+        allow_sm90=True,
     )
     if lib is not None:
         lib.launch_moe_topk512_f32.argtypes = [
@@ -91,16 +104,92 @@ def _load_topk_lib():
     return _TOPK_LIB
 
 
+def _load_topk384_lib():
+    global _TOPK384_LIB, _TOPK384_TRIED
+    if _TOPK384_TRIED:
+        return _TOPK384_LIB
+    _TOPK384_TRIED = True
+    lib = load_kernel_so(
+        Path(__file__).resolve().parent / "lib_moe_topk384.so",
+        cu_source_path=Path(__file__).resolve().parent / "moe_topk384_fp32.cu",
+        required_symbols=("launch_moe_topk384_f32",),
+        tag="MOE-ROUTER-FAST",
+        require_sm103a=False,
+        allow_sm90=True,
+    )
+    if lib is not None:
+        lib.launch_moe_topk384_f32.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.launch_moe_topk384_f32.restype = ctypes.c_int
+    _TOPK384_LIB = lib
+    return _TOPK384_LIB
+
+
+def _load_topk384_bf16_lib():
+    global _TOPK384_BF16_LIB, _TOPK384_BF16_TRIED
+    if _TOPK384_BF16_TRIED:
+        return _TOPK384_BF16_LIB
+    _TOPK384_BF16_TRIED = True
+    lib = load_kernel_so(
+        Path(__file__).resolve().parent / "lib_moe_topk384_bf16.so",
+        cu_source_path=Path(__file__).resolve().parent / "moe_topk384_bf16.cu",
+        required_symbols=("launch_moe_topk384_bf16",),
+        tag="MOE-ROUTER-FAST",
+        require_sm103a=False,
+        allow_sm90=True,
+    )
+    if lib is not None:
+        lib.launch_moe_topk384_bf16.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.launch_moe_topk384_bf16.restype = ctypes.c_int
+    _TOPK384_BF16_LIB = lib
+    return _TOPK384_BF16_LIB
+
+
+def _get_topk_lib_for_n(n: int):
+    if n == 384:
+        return _load_topk384_lib()
+    if n == 512:
+        return _load_topk_lib()
+    return None
+
+
+def _get_topk_lib_for_n_dtype(n: int, dtype: torch.dtype):
+    if dtype == torch.float32:
+        return _get_topk_lib_for_n(n)
+    if dtype == torch.bfloat16 and n == 384:
+        return _load_topk384_bf16_lib()
+    return None
+
+
 @torch.compiler.disable
-def _cuda_topk512_fwd(scores: torch.Tensor, k: int):
-    lib = _load_topk_lib()
+def _cuda_topk_fwd(scores: torch.Tensor, k: int):
+    n = scores.shape[1]
+    dtype = scores.dtype
+    lib = _get_topk_lib_for_n_dtype(n, dtype)
     if lib is None:
         return None
     s = scores.contiguous()
     T = s.shape[0]
-    vals = torch.empty((T, k), dtype=torch.float32, device=s.device)
+    vals = torch.empty((T, k), dtype=dtype, device=s.device)
     idx = torch.empty((T, k), dtype=torch.int64, device=s.device)
-    rc = lib.launch_moe_topk512_f32(
+    if dtype == torch.bfloat16:
+        launcher = lib.launch_moe_topk384_bf16
+    else:
+        launcher = lib.launch_moe_topk384_f32 if n == 384 else lib.launch_moe_topk512_f32
+    rc = launcher(
         s.data_ptr(),
         vals.data_ptr(),
         idx.data_ptr(),
@@ -113,10 +202,14 @@ def _cuda_topk512_fwd(scores: torch.Tensor, k: int):
     return vals, idx
 
 
-class _FastTopK512Function(torch.autograd.Function):
+# Backward-compat alias
+_cuda_topk512_fwd = _cuda_topk_fwd
+
+
+class _FastTopKFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, scores: torch.Tensor, k: int):
-        res = _cuda_topk512_fwd(scores, k)
+        res = _cuda_topk_fwd(scores, k)
         if res is None:
             vals, idx = _ORIG_TORCH_TOPK(scores, k=k, dim=1)
         else:
@@ -134,17 +227,20 @@ class _FastTopK512Function(torch.autograd.Function):
         return grad_scores, None
 
 
+_FastTopK512Function = _FastTopKFunction
+
+
 def fast_topk(scores: torch.Tensor, k: int, dim: int = 1):
     if (
         dim in (1, -1)
         and scores.is_cuda
         and scores.dim() == 2
-        and scores.dtype == torch.float32
-        and scores.shape[1] == 512
+        and scores.dtype in (torch.float32, torch.bfloat16)
+        and scores.shape[1] in (384, 512)
         and 0 < k <= 16
-        and _load_topk_lib() is not None
+        and _get_topk_lib_for_n_dtype(scores.shape[1], scores.dtype) is not None
     ):
-        return _FastTopK512Function.apply(scores, k)
+        return _FastTopKFunction.apply(scores, k)
     return torch.topk(scores, k=k, dim=dim)
 
 
@@ -213,9 +309,13 @@ _TLS_TOPK = threading.local()
 
 
 def maybe_install_moe_router_fast():
-    """Install P3A + P3B monkeypatches when MILES_MOE_ROUTER_FAST=1 on sm_103a (P1-09)."""
+    """Install P3A + P3B monkeypatches when MILES_MOE_ROUTER_FAST=1 (or MILES_DSV41_MOE_ROUTER_FAST=1) on sm_90a/sm_103a."""
     global _PATCHED
-    if _PATCHED or not is_sm103a() or os.environ.get("MILES_MOE_ROUTER_FAST", "1") != "1":
+    enabled = (
+        os.environ.get("MILES_MOE_ROUTER_FAST", "1") == "1"
+        or os.environ.get("MILES_DSV41_MOE_ROUTER_FAST", "0") == "1"
+    )
+    if _PATCHED or not is_sm90_or_sm103a() or not enabled:
         return
     _PATCHED = True
     try:
@@ -244,12 +344,18 @@ def maybe_install_moe_router_fast():
                 and dim in (1, -1)
                 and input.is_cuda
                 and input.dim() == 2
-                and input.dtype == torch.float32
-                and input.shape[1] == 512
+                and (
+                    (input.dtype == torch.float32 and input.shape[1] in (384, 512))
+                    or (
+                        input.dtype == torch.bfloat16
+                        and input.shape[1] == 384
+                        and moe_router_bf16_topk_enabled()
+                    )
+                )
                 and 0 < k <= 16
-                and _load_topk_lib() is not None
+                and _get_topk_lib_for_n_dtype(input.shape[1], input.dtype) is not None
             ):
-                return _FastTopK512Function.apply(input, k)
+                return _FastTopKFunction.apply(input, k)
             return orig_torch_topk(input, k, dim=dim, largest=largest, sorted=sorted, out=out)
 
         torch.topk = _tls_scoped_topk
@@ -266,7 +372,74 @@ def maybe_install_moe_router_fast():
         if hasattr(router_mod, "topk_routing_with_score_function"):
             router_mod.topk_routing_with_score_function = _wrapped_topk_routing
 
+        # Wave 19-C2a: Opt-in BF16 topk384 bypass for MoEFlexTokenDispatcher.dispatch_preprocess
+        # (eliminates @jit_fuser -> sbtopk::gatherTopK<BFloat16> + bitonicSortKVInPlace<BFloat16>).
+        try:
+            import megatron.core.transformer.moe.token_dispatcher as td_mod
+
+            flex_cls = getattr(td_mod, "MoEFlexTokenDispatcher", None)
+            if flex_cls is not None and not getattr(flex_cls.dispatch_preprocess, "_miles_bf16_topk_hooked", False):
+                orig_dispatch_preprocess = flex_cls.dispatch_preprocess
+
+                def _fast_dispatch_preprocess(self, hidden_states, routing_map, probs):
+                    n_exp = self.tp_size * self.config.num_moe_experts
+                    k_top = self.tp_size * self.config.moe_router_topk
+                    if (
+                        moe_router_bf16_topk_enabled()
+                        and probs.is_cuda
+                        and probs.dtype in (torch.bfloat16, torch.float32)
+                        and hasattr(self._comm_manager, "router_topk")
+                        and n_exp in (384, 512)
+                        and 0 < k_top <= 16
+                        and _get_topk_lib_for_n_dtype(n_exp, probs.dtype) is not None
+                    ):
+                        self.hidden_shape = hidden_states.shape
+                        hidden_states = hidden_states.view(-1, self.hidden_shape[-1])
+                        if self.tp_size > 1 or not (routing_map.is_contiguous() and probs.is_contiguous()):
+                            routing_map, probs = self._initialize_metadata(routing_map, probs)
+                        _TLS_TOPK.depth = getattr(_TLS_TOPK, "depth", 0) + 1
+                        try:
+                            self._comm_manager.setup_metadata(routing_map, probs)
+                        finally:
+                            _TLS_TOPK.depth -= 1
+                        return hidden_states, self._comm_manager.token_probs
+                    return orig_dispatch_preprocess(self, hidden_states, routing_map, probs)
+
+                _fast_dispatch_preprocess._miles_bf16_topk_hooked = True
+                _fast_dispatch_preprocess._miles_bf16_topk_orig = orig_dispatch_preprocess
+                flex_cls.dispatch_preprocess = _fast_dispatch_preprocess
+
+            # Deduplicate the per-layer DeepEP float32-probs warning when BF16 topk is active
+            # (eliminates ~250k redundant logger.warning IPC calls per RL step; zero numerical change).
+            td_logger = getattr(td_mod, "logger", None)
+            if td_logger is not None and not getattr(td_logger, "_miles_deepep_fp32_warn_deduped", False):
+                import logging as _logging
+
+                class _OnceDeepEPProbsFilter(_logging.Filter):
+                    def __init__(self):
+                        super().__init__()
+                        self._seen = False
+
+                    def filter(self, record):
+                        if "DeepEP only supports float32 probs" in record.getMessage():
+                            if self._seen:
+                                return False
+                            self._seen = True
+                        return True
+
+                td_logger.addFilter(_OnceDeepEPProbsFilter())
+                td_logger._miles_deepep_fp32_warn_deduped = True
+        except Exception:
+            pass
+
+        _load_topk384_lib()
         _load_topk_lib()
-        print(f"[MOE-ROUTER-FAST] Enabled P3A (BF16-TC router gating) + P3B (CUDA topk512) (pid={os.getpid()})", flush=True)
+        if moe_router_bf16_topk_enabled():
+            _load_topk384_bf16_lib()
+        print(
+            f"[MOE-ROUTER-FAST] Enabled P3A (BF16-TC router gating) + P3B (CUDA topk384/topk512"
+            f"{' + BF16 topk384' if moe_router_bf16_topk_enabled() else ''}) (pid={os.getpid()})",
+            flush=True,
+        )
     except Exception as e:
         print(f"[MOE-ROUTER-FAST] Install failed: {e}", flush=True)

@@ -10,6 +10,14 @@ class CreateSessionRequest(StrictBaseModel):
     temperature: StrictFloat | None = None
     top_p: StrictFloat | None = None
     top_k: StrictInt | None = None
+    # optional dynamic priority scheduling metadata (used when MILES_SESSION_DYNAMIC_PRIORITY=1)
+    priority: StrictInt | None = None
+    priority_group_size: StrictInt | None = None
+    priority_is_long: StrictBool | None = None
+    priority_group_started_at: StrictFloat | None = None
+    priority_completed: StrictInt | None = None
+    # optional task/group identifier so all N samples of the same problem share one P node & P DP rank
+    prefill_group_key: str | None = None
 
     @field_validator("top_k", mode="before")
     @classmethod
@@ -18,6 +26,15 @@ class CreateSessionRequest(StrictBaseModel):
         if isinstance(value, float) and value.is_integer():
             return int(value)
         return value
+
+
+class UpdateSessionPriorityRequest(StrictBaseModel):
+    completed: StrictInt | None = None
+    is_long: StrictBool | None = None
+    group_size: StrictInt | None = None
+    group_started_at: StrictFloat | None = None
+    priority: StrictInt | None = None
+    clear_explicit_priority: StrictBool = False
 
 
 class SessionServerInstance(FrozenStrictBaseModel):

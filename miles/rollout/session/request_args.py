@@ -25,7 +25,15 @@ from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizer, extrac
 from miles.utils.lora.utils import LORA_ADAPTER_NAME, lora_rollout_enabled
 from miles.utils.output_store.plan import FIELDS, OUTPUT_STORE_REQUEST_KEY
 
-DEFAULT_TURN_ARGS_DROP_KEYS = ("input_ids", "messages")
+DEFAULT_TURN_ARGS_DROP_KEYS = (
+    "input_ids",
+    "messages",
+    "priority",
+    "routed_dp_rank",
+    "disagg_prefill_dp_rank",
+    "routed_prefill_dp_rank",
+    "routed_decode_dp_rank",
+)
 
 
 def filter_turn_args(

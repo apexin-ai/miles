@@ -584,6 +584,10 @@ class TrainerController:
         # Catch *without* retry: cells w/ exceptions are auto marked errored, and will not be used
         await self._execute_all_alive_and_catch("log_memory")
 
+    async def warmup_no_step(self) -> None:
+        """Pre-warm training kernels (fwd+bwd, zero optimizer step) during idle rollout wait."""
+        await self._execute_all_alive_and_catch("warmup_no_step")
+
     async def offload_grad_buffer(self) -> None:
         # Catch *without* retry: cells w/ exceptions are auto marked errored, and will not be used
         await self._execute_all_alive_and_catch("offload_grad_buffer")

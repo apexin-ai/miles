@@ -1,0 +1,157 @@
+"""Unit tests for FullyAsyncRolloutFn LPT dual-pool strict ultra-long slot cap."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from types import SimpleNamespace
+
+import pytest
+
+from miles.rollout.fully_async_rollout import FullyAsyncRolloutFn
+from miles.utils.types import Sample
+
+
+class _FakeDataSource:
+    def __init__(self, groups: list[list[Sample]]):
+        self.dataset = groups
+        self._cursor = 0
+
+    def get_samples(self, n: int) -> list[list[Sample]]:
+        out = []
+        for _ in range(n):
+            grp = self.dataset[self._cursor % len(self.dataset)]
+            self._cursor += 1
+            out.append([Sample(index=s.index, prompt=s.prompt, label=s.label, metadata=dict(s.metadata)) for s in grp])
+        return out
+
+
+def _make_group(idx: int, task_id: str, hours: float, bench: str = "terminal_bench_40", n: int = 8) -> list[Sample]:
+    return [
+        Sample(
+            index=idx * 100 + k,
+            prompt=f"prompt-{task_id}",
+            label=task_id,
+            metadata={
+                "instance_id": task_id,
+                "benchmark": bench,
+                "expert_time_estimate_hours": hours,
+                "verifier_timeout_sec": 300.0,
+            },
+        )
+        for k in range(n)
+    ]
+
+
+def _build_lpt_rollout_fn(
+    groups: list[list[Sample]],
+    *,
+    budget_groups: int = 30,
+    long_frac: float = 0.35,
+    long_slot_frac: float = 0.33,
+    short_order: str = "spt",
+) -> FullyAsyncRolloutFn:
+    fn = object.__new__(FullyAsyncRolloutFn)
+    fn.args = SimpleNamespace(
+        async_max_concurrent_samples=budget_groups * 8,
+        n_samples_per_prompt=8,
+        rollout_batch_size=budget_groups,
+    )
+    fn.data_source = _FakeDataSource(groups)
+    fn._retry_buffer = deque()
+    fn._lpt_enabled = True
+    fn._lpt_long_frac = long_frac
+    fn._lpt_long_slot_frac = long_slot_frac
+    fn._lpt_short_order = short_order
+    fn._lpt_dedup_inflight = True
+    fn._lpt_ema_alpha = 0.3
+    fn._lpt_long_queue = deque()
+    fn._lpt_short_queue = deque()
+    fn._lpt_long_task_ids = set()
+    fn._lpt_in_flight_tasks = set()
+    fn._lpt_task_meta = {}
+    fn._lpt_ema_sec = {}
+    fn._lpt_prior_sec = {}
+    fn._lpt_completed_count = 0
+    return fn
+
+
+def test_lpt_strict_ultra_long_cap_and_fast_first_short_lane():
+    """Initial 30-group wave must cap ultra-long tasks at <= floor(30 * 0.33) = 9 and run fast tasks in the remaining 21 slots."""
+    # Realistic 133-task distribution mirroring tb4_tbsci_cpu133.jsonl (0.75h..600h).
+    hours_list = (
+        [0.75, 0.75, 1.0, 1.5, 1.5, 2.0] * 5  # 30 fast tasks (<=2h)
+        + [3.0, 4.0, 5.0, 6.0] * 14  # 56 medium tasks (3-6h)
+        + [8.0, 12.0, 16.0, 24.0, 32.0, 40.0, 60.0, 80.0, 600.0] * 5  # 45 long/ultra-long tasks
+        + [10.0, 20.0]
+    )
+    assert len(hours_list) == 133
+    groups = [_make_group(i, f"task-{i:03d}", h) for i, h in enumerate(hours_list)]
+
+    fn = _build_lpt_rollout_fn(groups, budget_groups=30, long_frac=0.35, long_slot_frac=0.33, short_order="spt")
+
+    picked_lanes = []
+    picked_short_hours = []
+    picked_long_hours = []
+
+    for step in range(30):
+        grp, lane = fn._lpt_pick_next_group()
+        tid = fn._group_task_id(grp)
+        fake_task = object()
+        fn._lpt_in_flight_tasks.add(tid)
+        fn._lpt_task_meta[fake_task] = (tid, lane, float(step))
+        picked_lanes.append(lane)
+        hrs = grp[0].metadata["expert_time_estimate_hours"]
+        if lane == "long":
+            picked_long_hours.append(hrs)
+        else:
+            picked_short_hours.append(hrs)
+
+    # Strict cap: floor(30 * 0.33) == 9 long groups (30%), 21 fast/medium groups (70%).
+    assert picked_lanes.count("long") == 9
+    assert picked_lanes.count("short") == 21
+    assert picked_lanes.count("long") / 30 <= 0.33
+    # Long lane runs the longest tasks (LPT: 600h, 80h, ...).
+    assert min(picked_long_hours) >= 60.0
+    # Short lane runs the FASTEST tasks first (SPT: 0.75h..2.0h), never starved behind 6-8h tasks!
+    assert max(picked_short_hours) <= 2.0
+
+
+def test_lpt_cap_not_breached_by_retry_or_small_short_pool():
+    """Neither long tasks in retry_buffer nor a saturated short pool may push long_in_flight over long_quota."""
+    # 4 long tasks (50h-100h) and 4 short tasks (1h-2h), budget=10, long_slot_frac=0.30 -> quota=3.
+    groups = [
+        _make_group(0, "long-0", 100.0),
+        _make_group(1, "long-1", 80.0),
+        _make_group(2, "long-2", 60.0),
+        _make_group(3, "long-3", 50.0),
+        _make_group(4, "short-0", 1.0),
+        _make_group(5, "short-1", 1.5),
+        _make_group(6, "short-2", 2.0),
+        _make_group(7, "short-3", 2.5),
+    ]
+    fn = _build_lpt_rollout_fn(groups, budget_groups=10, long_frac=0.5, long_slot_frac=0.30, short_order="spt")
+    fn._lpt_refill_queues()
+    # Put an extra long task in retry_buffer to verify it cannot bypass long_quota.
+    fn._retry_buffer.append(_make_group(99, "long-3", 50.0))
+
+    for step in range(10):
+        grp, lane = fn._lpt_pick_next_group()
+        tid = fn._group_task_id(grp)
+        fn._lpt_in_flight_tasks.add(tid)
+        fn._lpt_task_meta[object()] = (tid, lane, float(step))
+
+    long_in_flight = sum(1 for _, lane, _ in fn._lpt_task_meta.values() if lane == "long")
+    assert long_in_flight == 3
+    assert long_in_flight <= int(10 * 0.30)
+
+
+def test_lpt_zero_long_slot_frac_allows_zero_long_tasks():
+    groups = [_make_group(0, "long-0", 100.0), _make_group(1, "short-0", 1.0), _make_group(2, "short-1", 2.0)]
+    fn = _build_lpt_rollout_fn(groups, budget_groups=2, long_frac=0.33, long_slot_frac=0.0, short_order="spt")
+    for step in range(2):
+        grp, lane = fn._lpt_pick_next_group()
+        tid = fn._group_task_id(grp)
+        fn._lpt_in_flight_tasks.add(tid)
+        fn._lpt_task_meta[object()] = (tid, lane, float(step))
+    assert all(lane == "short" for _, lane, _ in fn._lpt_task_meta.values())

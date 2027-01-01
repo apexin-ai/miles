@@ -134,14 +134,22 @@ def connect_rollout_engines_from_distributed(
 
 def disconnect_rollout_engines_from_distributed(group_name, model_update_groups, rollout_engines):
     """
-    Destroy NCCL on training and engines.
+    Destroy NCCL on training and engines. Tolerates dead/restarted engines so
+    rebuilding the NCCL group on reconnect always succeeds cleanly.
     """
     futures = [async_utils.submit(client.destroy_weights_update_group(group_name)) for client in rollout_engines]
     try:
         if model_update_groups is not None:
-            dist.destroy_process_group(model_update_groups)
+            try:
+                dist.destroy_process_group(model_update_groups)
+            except Exception:
+                pass
     finally:
-        async_utils.wait_futures(futures)
+        for f in futures:
+            try:
+                f.result()
+            except Exception:
+                pass
 
 
 def update_weights_from_distributed(

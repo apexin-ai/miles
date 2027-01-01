@@ -1,0 +1,39 @@
+{
+  "arch": "sm_90a+sm_103a",
+  "archs": [
+    "sm_90a",
+    "sm_103a"
+  ],
+  "cu_tree_sha16": "448d25c4449e6b87",
+  "cu_tree_sha256": "448d25c4449e6b876f0de39630f00a02fa3b0902ecd659d77848fc72fefe3242",
+  "cuda_major": 13,
+  "cuda_version": "13.0",
+  "kernels": {
+    "lib_moe_topk384.so": {
+      "cu_relpath": "moe_router/moe_topk384_fp32.cu",
+      "cu_sha256": "7ed2e499bffd0ff600ac4072d63d7a7de96ebd26188312e48d6055604ad70b87",
+      "size_bytes": 1053880,
+      "so_sha256": "93ab163625301ce87ee3ee47d079494fa64cdf4f28a616bdfa06f88bc528fc82"
+    },
+    "lib_moe_topk384_bf16.so": {
+      "cu_relpath": "moe_router/moe_topk384_bf16.cu",
+      "cu_sha256": "7a3d2abedca2fc2bb2bfa058c194e9bc4d59b2d960d81f6cf1a7268a3220cc42",
+      "size_bytes": 1008952,
+      "so_sha256": "05cb156d633041d97be91e4cde8af44f2a34a7de668bfc929b82395ff809fdef"
+    },
+    "lib_moe_topk512.so": {
+      "cu_relpath": "moe_router/moe_topk512_fp32.cu",
+      "cu_sha256": "c2519bfeb6f2dd375ae4c6da112177d9c971b1f20c45320a40686b4f08952038",
+      "size_bytes": 1062072,
+      "so_sha256": "75d9955057b4f8786887bbdc8c8c066aa011d8217aa18dacf7533260a41b753e"
+    },
+    "lib_router_split_hilo.so": {
+      "cu_relpath": "moe_router/router_split_hilo.cu",
+      "cu_sha256": "1bd22ef4e0a5a6d58d02aa6a2d2d74678e719f3c1968cd24204d94b51f86d6e4",
+      "size_bytes": 1025488,
+      "so_sha256": "d7cac7353307087a466b02e3c0387ec57a71be47261189b2241340d19a754240"
+    }
+  },
+  "schema_version": 1,
+  "source_commit": "5f86ec4b0dd95761685a70d7b9decd84744e3bc8"
+}

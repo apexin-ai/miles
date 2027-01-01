@@ -13,7 +13,12 @@ SESSION_ROLLOUT_METRICS_KEY = "session_rollout_metrics"
 def build_session_rollout_metrics(session_id: str, nodes: list[TrajectoryNode]) -> dict:
     spec_info = Sample.SpecInfo()
     for node in nodes:
-        spec_info.add(node.record.response["choices"][0]["meta_info"])
+        meta_info = (
+            node.spec_meta_info
+            if node.spec_meta_info is not None
+            else node.record.response["choices"][0]["meta_info"]
+        )
+        spec_info.add(meta_info)
     return {
         "session_id": session_id,
         "metrics": {"spec_info": spec_info.to_dict()},
