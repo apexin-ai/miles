@@ -1,6 +1,10 @@
+import json
 import logging
+import os
+import re
 from collections.abc import Callable
 from numbers import Number
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -88,6 +92,7 @@ def log_rollout_data(
 
     log_dict = {**(rollout_extra_metrics or {})}
     log_dict |= dict_add_prefix(_compute_metrics_from_samples(args, samples), "rollout/")
+    log_dict |= dict_add_prefix(_compute_tc03_observability_metrics(args, samples, rollout_extra_metrics), "rollout/")
     log_dict |= dict_add_prefix(_compute_perf_metrics_from_samples(args, samples, rollout_time), "perf/")
     if args.log_passrate:
         log_dict |= dict_add_prefix(
@@ -95,13 +100,138 @@ def log_rollout_data(
             "passrate/",
         )
     logger.info(f"perf {rollout_id}: {log_dict}")
+    step = compute_rollout_step(args, rollout_id)
     log_dict, step_key = namespace_metrics(
         log_dict,
         trainer_model_id=trainer_model_id,
         step_name="rollout/step",
-        step=compute_rollout_step(args, rollout_id),
+        step=step,
     )
     tracking.log(args, log_dict, step_key=step_key)
+    append_metrics_jsonl(args, {"event": "rollout", "rollout_id": rollout_id, "step": step, **log_dict})
+
+
+def append_metrics_jsonl(args: Any, record: dict[str, Any]) -> None:
+    """Append a structured JSONL telemetry line when ``MILES_METRICS_JSONL_PATH`` is configured."""
+    raw_path = os.environ.get("MILES_METRICS_JSONL_PATH") or getattr(args, "metrics_jsonl_path", None)
+    if not raw_path:
+        return
+    try:
+        target = Path(raw_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, sort_keys=True, default=str) + "\n")
+    except OSError as exc:
+        logger.warning("Failed to append metrics JSONL to %s: %s", raw_path, exc)
+
+
+def _sanitize_bench_key(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw).strip())
+    return cleaned.strip("_") or "unknown"
+
+
+def _extract_benchmark_name(sample: Sample) -> str | None:
+    meta = sample.metadata if isinstance(sample.metadata, dict) else {}
+    for key in ("benchmark", "bench", "benchmark_name", "source", "dataset"):
+        val = meta.get(key)
+        if isinstance(val, str) and val.strip():
+            return _sanitize_bench_key(val)
+    return None
+
+
+def _compute_tc03_observability_metrics(
+    args: Any,
+    samples: list[Sample],
+    rollout_extra_metrics: dict[str, Any] | None = None,
+) -> dict[str, float]:
+    """Compute TC-03 Day-1 observability metrics:
+    - ``mean_reward``
+    - ``per_bench_reward/<bench>``
+    - ``zero_var_drop_rate``
+    - ``off_policy_lag`` / ``off_policy_lag_max``
+    """
+    metrics: dict[str, float] = {}
+    if not samples:
+        return metrics
+
+    rewards_by_rollout: dict[tuple[str, int | None, int], list[float]] = {}
+    bench_by_rollout: dict[tuple[str, int | None, int], str] = {}
+    lags: list[float] = []
+
+    use_metadata_reward = bool(samples[0].metadata and "raw_reward" in samples[0].metadata)
+    for position, sample in enumerate(samples):
+        rkey = _get_rollout_key(sample, position)
+        raw_reward = sample.metadata["raw_reward"] if use_metadata_reward else sample.get_reward_value(args)
+        if isinstance(raw_reward, Number) and not isinstance(raw_reward, bool):
+            rewards_by_rollout.setdefault(rkey, []).append(float(raw_reward))
+        bench = _extract_benchmark_name(sample)
+        if bench is not None and rkey not in bench_by_rollout:
+            bench_by_rollout[rkey] = bench
+
+        meta = sample.metadata if isinstance(sample.metadata, dict) else {}
+        if isinstance(meta.get("off_policy_lag"), Number) and not isinstance(meta.get("off_policy_lag"), bool):
+            lags.append(float(meta["off_policy_lag"]))
+        else:
+            for call in getattr(sample, "weight_versions", ()) or ():
+                if (plag := getattr(call, "prefill_lag", None)) is not None:
+                    lags.append(float(plag))
+
+    rollout_means = {rkey: sum(vals) / len(vals) for rkey, vals in rewards_by_rollout.items() if vals}
+    if rollout_means:
+        metrics["mean_reward"] = sum(rollout_means.values()) / len(rollout_means)
+
+    per_bench: dict[str, list[float]] = {}
+    for rkey, rval in rollout_means.items():
+        if rkey in bench_by_rollout:
+            per_bench.setdefault(bench_by_rollout[rkey], []).append(rval)
+    for bench, vals in sorted(per_bench.items()):
+        metrics[f"per_bench_reward/{bench}"] = sum(vals) / len(vals)
+
+    extra = rollout_extra_metrics or {}
+    # Prefer dynamic-filter zero-std drop ratio when available; otherwise fall back to in-batch zero_std fraction.
+    drop_zero_std = 0.0
+    for k, v in extra.items():
+        if isinstance(v, Number) and ("zero_std" in k or "all_one" in k or "all_zero" in k) and "drop" in k:
+            drop_zero_std += float(v)
+    kept_groups = len(group_by(samples, lambda s: s.group_index))
+    if drop_zero_std > 0.0 and (kept_groups + drop_zero_std) > 0:
+        metrics["zero_var_drop_rate"] = drop_zero_std / (kept_groups + drop_zero_std)
+    else:
+        zero_std_info = _compute_zero_std_metrics(args, samples)
+        metrics["zero_var_drop_rate"] = float(zero_std_info.get("zero_std/percentage", 0.0))
+
+    if lags:
+        metrics["off_policy_lag"] = sum(lags) / len(lags)
+        metrics["off_policy_lag_max"] = max(lags)
+    elif isinstance(extra.get("off_policy_lag"), Number):
+        metrics["off_policy_lag"] = float(extra["off_policy_lag"])
+        metrics["off_policy_lag_max"] = float(extra.get("off_policy_lag_max", extra["off_policy_lag"]))
+    else:
+        metrics["off_policy_lag"] = 0.0
+        metrics["off_policy_lag_max"] = 0.0
+
+    return metrics
+
+
+def build_step_wall_time_metrics(
+    *,
+    rollout_secs: float,
+    train_secs: float,
+    sync_secs: float,
+    save_secs: float = 0.0,
+) -> dict[str, float]:
+    """Build TC-03 per-step wall-clock breakdown metrics (rollout / train / sync / save)."""
+    r_s = max(0.0, float(rollout_secs))
+    t_s = max(0.0, float(train_secs))
+    s_s = max(0.0, float(sync_secs))
+    sv_s = max(0.0, float(save_secs))
+    return {
+        "perf/step_wall_time": r_s + t_s + s_s + sv_s,
+        "perf/step_rollout_time": r_s,
+        "perf/step_train_time": t_s,
+        "perf/step_sync_time": s_s,
+        "perf/step_save_time": sv_s,
+    }
 
 
 def _compute_metrics_from_samples(args, samples):

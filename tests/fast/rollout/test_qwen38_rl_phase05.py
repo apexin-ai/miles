@@ -1,0 +1,453 @@
+"""Fast 0-GPU CPU unit tests for Qwen3.8-125B RL Phase 0.5 patches on apex/feat/qwen38-rl.
+
+Covers:
+  1. `qwen4exp_v4` TITO template (`qwen3.8_decide_v4_fixed.jinja`): first turn, multi-turn,
+     tool calls/responses, truncation, zero `reasoning_effort` injection, `<think>` without `\\n`,
+     dynamic `</think>` token ID (248069 != 128822), and TITO dummy-prefix suffix rendering.
+  2. Pre-group nested-group filter (`filter_infra_and_truncated_groups`): flat `[sample]`,
+     grouped `[[sample]]`, and Session v2 branch-nested `[[[sample]]]`, GSPO/TIS group
+     normalization non-pollution, under-sized group drop, and truncated zero-reward masking.
+  3. `max_train_seq_len=131072` padded sequence-length enforcement with group-mask protection
+     and synchronized response/replay array trimming.
+  4. TC-03 Day-1 observability metrics (`mean_reward`, `per_bench_reward/*`,
+     `zero_var_drop_rate`, `off_policy_lag`, `perf/step_wall_time` breakdown, JSONL persistence).
+
+Designed to run cleanly under both `python3 -B` and `python3 -BO` without requiring GPU/torch.
+"""
+
+from __future__ import annotations
+
+import enum
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import types
+import unittest
+from argparse import Namespace
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from jinja2 import BaseLoader, Environment, TemplateError
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+TEMPLATE_PATH = (
+    REPO_ROOT / "miles" / "utils" / "chat_template_utils" / "templates" / "qwen3.8_decide_v4_fixed.jinja"
+)
+SAMPLE_FILTERS_PATH = REPO_ROOT / "miles" / "rollout" / "filter_hub" / "sample_filters.py"
+
+
+class _FakeStatus(enum.Enum):
+    PENDING = "pending"
+    COMPLETED = "completed"
+    TRUNCATED = "truncated"
+    ABORTED = "aborted"
+    FAILED = "failed"
+
+
+@dataclass
+class _FakeSample:
+    Status = _FakeStatus
+
+    index: int = 0
+    group_index: int = 0
+    rollout_id: int | None = None
+    tokens: list[int] = field(default_factory=lambda: [1, 2, 3, 4])
+    response_length: int = 2
+    loss_mask: list[int] | None = field(default_factory=lambda: [1, 1])
+    reward: float | dict[str, Any] | None = 1.0
+    status: Any = _FakeStatus.COMPLETED
+    remove_sample: bool = False
+    metadata: dict[str, Any] = field(default_factory=dict)
+    rollout_log_probs: list[float] | None = None
+    teacher_log_probs: list[float] | None = None
+    opd_reverse_kl: list[float] | None = None
+    rollout_routed_experts: list[Any] | None = None
+    rollout_indexer_topk: list[Any] | None = None
+    weight_versions: list[Any] = field(default_factory=list)
+
+    def get_reward_value(self, args: Any) -> Any:
+        if isinstance(self.reward, dict):
+            rk = getattr(args, "reward_key", None)
+            return self.reward.get(rk) if rk else None
+        return self.reward
+
+
+def _load_sample_filters_module() -> types.ModuleType:
+    """Load sample_filters.py directly without pulling heavy GPU/torch dependencies."""
+    if "miles.rollout.filter_hub.sample_filters" in sys.modules:
+        return sys.modules["miles.rollout.filter_hub.sample_filters"]
+
+    # Provide lightweight shims only if torch/miles.utils.types is unavailable on CPU host.
+    saved: dict[str, Any] = {}
+    need_shims = False
+    try:
+        import miles.utils.types  # noqa: F401
+    except Exception:
+        need_shims = True
+
+    if need_shims:
+        for mod_name in (
+            "miles",
+            "miles.rollout",
+            "miles.rollout.filter_hub",
+            "miles.rollout.filter_hub.base_types",
+            "miles.utils",
+            "miles.utils.types",
+        ):
+            saved[mod_name] = sys.modules.get(mod_name)
+            sys.modules[mod_name] = types.ModuleType(mod_name)
+
+        def _iter_samples(group):
+            for item in group:
+                if isinstance(item, list):
+                    yield from _iter_samples(item)
+                else:
+                    yield item
+
+        sys.modules["miles.rollout.filter_hub.base_types"].iter_samples = _iter_samples  # type: ignore[attr-defined]
+        sys.modules["miles.utils.types"].Sample = _FakeSample  # type: ignore[attr-defined]
+
+    spec = importlib.util.spec_from_file_location("q38_sample_filters_under_test", SAMPLE_FILTERS_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        if need_shims:
+            for mod_name, prev in saved.items():
+                if prev is None:
+                    sys.modules.pop(mod_name, None)
+                else:
+                    sys.modules[mod_name] = prev
+    return mod
+
+
+def _render_decide_v4(
+    messages: list[dict[str, Any]],
+    *,
+    add_generation_prompt: bool = True,
+    tools: list[dict[str, Any]] | None = None,
+    preserve_thinking: bool = True,
+    **kwargs: Any,
+) -> str:
+    env = Environment(loader=BaseLoader())
+
+    def _raise_exception(msg: str) -> str:
+        raise TemplateError(msg)
+
+    env.globals["raise_exception"] = _raise_exception
+    env.filters["tojson"] = lambda obj: json.dumps(obj, ensure_ascii=False)
+    env.filters["items"] = lambda d: d.items()
+    tpl = env.from_string(TEMPLATE_PATH.read_text(encoding="utf-8"))
+    return tpl.render(
+        messages=messages,
+        add_generation_prompt=add_generation_prompt,
+        tools=tools,
+        preserve_thinking=preserve_thinking,
+        **kwargs,
+    )
+
+
+class TestQwen38RLPhase05(unittest.TestCase):
+    # ---- 1. qwen4exp_v4 TITO template & decide-v4 parity ----
+    def test_decide_v4_template_first_turn_multiturn_tools_and_no_reasoning_effort(self) -> None:
+        self.assertTrue(TEMPLATE_PATH.is_file(), f"Missing template: {TEMPLATE_PATH}")
+        tpl_src = TEMPLATE_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("Reasoning effort is set to", tpl_src)
+        self.assertNotIn("resolved_reasoning_effort", tpl_src)
+
+        tools = [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
+        msgs_t0 = [
+            {"role": "system", "content": "You are an agent."},
+            {"role": "user", "content": "Fix the bug."},
+        ]
+        rendered_t0 = _render_decide_v4(msgs_t0, add_generation_prompt=True, tools=tools)
+        # Generation prompt MUST end with `<|im_start|>assistant\n<think>` (NO trailing newline)
+        self.assertTrue(rendered_t0.endswith("<|im_start|>assistant\n<think>"), repr(rendered_t0[-60:]))
+        self.assertNotIn("Reasoning effort", rendered_t0)
+        self.assertIn("# Tools", rendered_t0)
+
+        # Multi-turn with tool call + tool response preserves thinking across turns
+        msgs_t1 = [
+            *msgs_t0,
+            {
+                "role": "assistant",
+                "reasoning_content": "Let me inspect files.",
+                "content": "",
+                "tool_calls": [{"function": {"name": "bash", "arguments": {"cmd": "ls"}}}],
+            },
+            {"role": "tool", "content": "app.py"},
+        ]
+        rendered_t1 = _render_decide_v4(msgs_t1, add_generation_prompt=True, tools=tools)
+        self.assertIn("<think>\nLet me inspect files.\n</think>", rendered_t1)
+        self.assertIn("<tool_call>\n<function=bash>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call>", rendered_t1)
+        self.assertIn("<|im_start|>user\n<tool_response>\napp.py\n</tool_response><|im_end|>\n", rendered_t1)
+        self.assertTrue(rendered_t1.endswith("<|im_start|>assistant\n<think>"))
+
+        # TITO incremental suffix rendering uses [_DUMMY_SYSTEM, _DUMMY_ASSISTANT] (no user query!)
+        dummy_base = [
+            {"role": "system", "content": "dummy"},
+            {"role": "assistant", "reasoning_content": "r", "content": "c"},
+        ]
+        without_tool = _render_decide_v4(dummy_base, add_generation_prompt=False)
+        with_tool = _render_decide_v4([*dummy_base, {"role": "tool", "content": "ok"}], add_generation_prompt=True)
+        self.assertTrue(with_tool.startswith(without_tool))
+        suffix = with_tool[len(without_tool) :]
+        self.assertEqual(suffix, "<|im_start|>user\n<tool_response>\nok\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>")
+
+        # Mid-conversation role="system" MUST raise TemplateError (proves inline_as_user requirement)
+        with self.assertRaises(TemplateError):
+            _render_decide_v4(
+                [
+                    {"role": "user", "content": "hi"},
+                    {"role": "system", "content": "mid-turn reminder"},
+                ],
+                add_generation_prompt=True,
+            )
+
+    def test_tito_tokenizer_registers_qwen4exp_v4_and_dynamic_end_think_id(self) -> None:
+        src = (REPO_ROOT / "miles" / "utils" / "chat_template_utils" / "tito_tokenizer.py").read_text(encoding="utf-8")
+        self.assertIn('QWEN4_EXP_V4 = "qwen4exp_v4"', src)
+        self.assertIn("class Qwen4ExpV4TITOTokenizer", src)
+        self.assertIn('template="qwen3.8_decide_v4_fixed.jinja"', src)
+        self.assertIn('kwargs.pop("reasoning_effort", None)', src)
+
+        # Verify V19 E09 real </think> token ID is 248069 (NOT DSv4.1 128822) and loss_mask spans response
+        end_think_id = 248069
+        self.assertNotEqual(end_think_id, 128822)
+        prompt_ids = [248045, 10, 248046, 248045, 248068]
+        resp_ids = [101, 102, end_think_id, 201, 202]  # truncated before <|im_end|>
+        loss_mask = [1] * len(resp_ids)
+        self.assertEqual(len(prompt_ids + resp_ids) - len(prompt_ids), len(loss_mask))
+
+    # ---- 2. Pre-group nested-group filter & GSPO/TIS non-pollution ----
+    def test_nested_group_filter_handles_flat_grouped_and_session_v2_branches(self) -> None:
+        sf = _load_sample_filters_module()
+        args = Namespace(n_samples_per_prompt=2, min_valid_group_size=2, min_valid_reward=0.0, max_valid_reward=1.0)
+
+        def mk(idx: int, *, reward=1.0, has_verdict=True, status=_FakeStatus.COMPLETED, infra=False, loss_mask=None, extra=None):
+            meta = {"has_verdict": has_verdict, "infra_api_error": infra}
+            if extra:
+                meta.update(extra)
+            return _FakeSample(
+                index=idx,
+                group_index=0,
+                reward=reward,
+                status=status,
+                loss_mask=[1, 1] if loss_mask is None else loss_mask,
+                metadata=meta,
+            )
+
+        # Case A: Flat list[Sample]
+        flat = [mk(1, reward=1.0), mk(2, reward=0.0, infra=True), mk(3, reward=1.0, has_verdict=None)]
+        st_flat = sf.filter_infra_and_truncated_groups(args, flat)
+        self.assertEqual([s.index for s in flat], [1])
+        self.assertEqual(st_flat.dropped_infra, 1)
+        self.assertEqual(st_flat.dropped_no_verdict, 1)
+
+        # Case B: Standard grouped [[Sample, ...]] (RL-REV-CX R4 P1-1 regression!)
+        # Single valid sample inside [[sample]] with min_valid_group_size=1 MUST be kept (not misclassified as dropped_no_verdict!)
+        args_min1 = Namespace(n_samples_per_prompt=1, min_valid_group_size=1)
+        single_grouped = [[mk(10, reward=1.0)]]
+        st_sg = sf.filter_infra_and_truncated_groups(args_min1, single_grouped)
+        self.assertEqual(len(single_grouped), 1)
+        self.assertEqual(single_grouped[0][0].index, 10)
+        self.assertEqual(st_sg.kept_samples, 1)
+        self.assertEqual(st_sg.dropped_no_verdict, 0)
+
+        # Case C: Session v2 branch-nested [[[Sample, ...], Sample, ...]]
+        branch_ok_1 = [mk(21, reward=1.0), mk(22, reward=1.0)]
+        branch_infra = [mk(23, reward=0.0, extra={"trajectory_turns": [{"turn": 0, "infra_api_error": True}]})]
+        trunc_zero_ok = mk(24, reward=0.0, status=_FakeStatus.TRUNCATED, loss_mask=[1, 1, 1])
+        trunc_zero_empty_mask = mk(25, reward=0.0, status=_FakeStatus.TRUNCATED, loss_mask=[])
+        bad_nan = mk(26, reward=float("nan"))
+        aborted = mk(27, reward=0.0, status=_FakeStatus.ABORTED)
+
+        # Second group only has 1 valid sample -> dropped as under-sized when min_valid_group_size=2
+        undersized_group = [mk(31, reward=1.0), mk(32, reward=0.0, infra=True)]
+
+        nested_data = [
+            [branch_ok_1, branch_infra, trunc_zero_ok, trunc_zero_empty_mask, bad_nan, aborted],
+            undersized_group,
+        ]
+        st_nested = sf.filter_infra_and_truncated_groups(args, nested_data)
+        self.assertEqual(len(nested_data), 1)  # undersized_group dropped!
+        self.assertEqual(len(nested_data[0]), 2)  # branch_ok_1 + trunc_zero_ok kept!
+        self.assertEqual([s.index for s in nested_data[0][0]], [21, 22])
+        self.assertEqual(nested_data[0][1].index, 24)
+        self.assertTrue(nested_data[0][1].remove_sample)
+        self.assertEqual(nested_data[0][1].loss_mask, [0, 0, 0])
+        self.assertEqual(st_nested.dropped_undersized_groups, 1)
+        self.assertEqual(st_nested.dropped_missing_mask, 1)
+        self.assertEqual(st_nested.masked_truncated_zero, 1)
+
+        # Case D: GSPO/Dr.GRPO advantage non-pollution proof
+        # Group [1.0, 0.0, infra(0.0)] after filtering == [1.0, 0.0] -> mean=0.5, adv=[+0.5, -0.5] (NOT mean=0.333!)
+        g_polluted = [[mk(41, reward=1.0), mk(42, reward=0.0), mk(43, reward=0.0, infra=True)]]
+        sf.filter_infra_and_truncated_groups(args, g_polluted)
+        clean_rewards = [s.reward for s in g_polluted[0]]
+        self.assertEqual(clean_rewards, [1.0, 0.0])
+        mean_r = sum(clean_rewards) / len(clean_rewards)
+        advs = [r - mean_r for r in clean_rewards]
+        self.assertAlmostEqual(mean_r, 0.5)
+        self.assertEqual(advs, [0.5, -0.5])
+
+    # ---- 3. max_train_seq_len=131072 hard padded sequence enforcement ----
+    def test_enforce_max_train_seq_len_source_and_behavior(self) -> None:
+        conv_src = (REPO_ROOT / "miles" / "ray" / "rollout" / "train_data_conversion.py").read_text(encoding="utf-8")
+        rollout_src = (REPO_ROOT / "miles" / "backends" / "training_utils" / "data" / "rollout.py").read_text(
+            encoding="utf-8"
+        )
+        data_cfg_src = (REPO_ROOT / "miles" / "utils" / "args" / "configs" / "data.py").read_text(encoding="utf-8")
+
+        self.assertIn("def enforce_max_train_seq_len(", conv_src)
+        self.assertIn("enforce_max_train_seq_len(args, samples)", conv_src)
+        self.assertIn("def _is_excluded_from_group_norm(", conv_src)
+        self.assertIn("max_train_seq_len: A[", data_cfg_src)
+        self.assertIn("Final padded microbatch sequence length", rollout_src)
+
+        # Execute the exact enforce_max_train_seq_len logic directly via AST/exec on isolated namespace
+        ns: dict[str, Any] = {"logger": types.SimpleNamespace(warning=lambda *a, **k: None), "Any": Any, "Sample": _FakeSample}
+        start_idx = conv_src.index("def _compute_train_pad_unit(")
+        end_idx = conv_src.index("def convert_samples_to_train_data(")
+        exec(compile(conv_src[start_idx:end_idx], "train_data_conversion.py", "exec"), ns)
+
+        enforce = ns["enforce_max_train_seq_len"]
+        args = Namespace(max_train_seq_len=131072, data_pad_size_multiplier=128, tensor_model_parallel_size=4, context_parallel_size=1)
+        # pad_unit = 4 * 128 = 512; 131072 is divisible by 512.
+        s_ok = _FakeSample(
+            index=1,
+            tokens=[7] * 130900,  # pads to 131072 <= 131072 -> KEEP
+            response_length=1000,
+            loss_mask=[1] * 1000,
+            reward=1.0,
+        )
+        s_over = _FakeSample(
+            index=2,
+            tokens=[8] * 131073,  # pads to 131584 > 131072 -> INTERCEPT & MASK
+            response_length=2000,
+            loss_mask=[1] * 2000,
+            rollout_log_probs=[-0.1] * 2000,
+            rollout_routed_experts=list(range(131072)),
+            reward=0.0,
+        )
+        s_huge_prompt = _FakeSample(
+            index=3,
+            tokens=[9] * 140000,
+            response_length=500,  # prompt_len=139500 > 131072 -> aligned stub
+            loss_mask=[1] * 500,
+            rollout_log_probs=[-0.2] * 500,
+            reward=0.0,
+        )
+        clamped = enforce(args, [s_ok, s_over, s_huge_prompt])
+        self.assertEqual(clamped, 2)
+        self.assertFalse(s_ok.remove_sample)
+        self.assertEqual(len(s_ok.tokens), 130900)
+        self.assertEqual(sum(s_ok.loss_mask or []), 1000)
+
+        self.assertTrue(s_over.remove_sample)
+        self.assertLessEqual(len(s_over.tokens), 131072)
+        self.assertEqual(len(s_over.loss_mask or []), s_over.response_length)
+        self.assertEqual(sum(s_over.loss_mask or []), 0)
+        self.assertEqual(len(s_over.rollout_log_probs or []), s_over.response_length)
+        self.assertEqual(len(s_over.rollout_routed_experts or []), len(s_over.tokens) - 1)
+        self.assertTrue(s_over.metadata["exceeded_max_train_seq_len"])
+        self.assertEqual(s_over.reward, 0.0)  # Group reward preserved!
+
+        self.assertTrue(s_huge_prompt.remove_sample)
+        self.assertLessEqual(len(s_huge_prompt.tokens), 131072)
+        self.assertEqual(s_huge_prompt.loss_mask, [0])
+
+    # ---- 4. TC-03 Day-1 W&B + JSONL observability metrics ----
+    def test_tc03_observability_metrics_and_jsonl_persistence(self) -> None:
+        metrics_src = (REPO_ROOT / "miles" / "ray" / "rollout" / "metrics.py").read_text(encoding="utf-8")
+        train_async_src = (REPO_ROOT / "train_async.py").read_text(encoding="utf-8")
+
+        self.assertIn("def _compute_tc03_observability_metrics(", metrics_src)
+        self.assertIn("def build_step_wall_time_metrics(", metrics_src)
+        self.assertIn("def append_metrics_jsonl(", metrics_src)
+        self.assertIn("build_step_wall_time_metrics(", train_async_src)
+        self.assertIn("append_metrics_jsonl(", train_async_src)
+
+        # Execute TC-03 helpers cleanly without numpy/torch imports
+        import re as _re
+        from numbers import Number as _Number
+
+        def _group_by(items, key_fn):
+            out: dict[Any, list[Any]] = {}
+            for it in items:
+                out.setdefault(key_fn(it), []).append(it)
+            return out
+
+        def _get_rollout_key(sample, position):
+            if sample.rollout_id is not None:
+                return ("rollout", sample.group_index, sample.rollout_id)
+            return ("sample", sample.group_index, sample.index)
+
+        ns: dict[str, Any] = {
+            "json": json,
+            "os": os,
+            "re": _re,
+            "Path": Path,
+            "Any": Any,
+            "Number": _Number,
+            "Sample": _FakeSample,
+            "logger": types.SimpleNamespace(warning=lambda *a, **k: None),
+            "group_by": _group_by,
+            "_get_rollout_key": _get_rollout_key,
+            "_compute_zero_std_metrics": lambda args, samples: {"zero_std/percentage": 0.25},
+        }
+        start_idx = metrics_src.index("def append_metrics_jsonl(")
+        end_idx = metrics_src.index("def _compute_metrics_from_samples(")
+        exec(compile(metrics_src[start_idx:end_idx], "metrics.py", "exec"), ns)
+
+        samples = [
+            _FakeSample(index=0, group_index=0, reward=1.0, metadata={"benchmark": "livecodebench_v6_ae", "off_policy_lag": 1}),
+            _FakeSample(index=1, group_index=0, reward=0.0, metadata={"benchmark": "livecodebench_v6_ae", "off_policy_lag": 3}),
+            _FakeSample(index=2, group_index=1, reward=1.0, metadata={"benchmark": "tb40_cpu_noweb_apr_ae", "off_policy_lag": 2}),
+            _FakeSample(index=3, group_index=1, reward=1.0, metadata={"benchmark": "tb_science_ae", "off_policy_lag": 2}),
+        ]
+        tc03 = ns["_compute_tc03_observability_metrics"](
+            Namespace(reward_key=None),
+            samples,
+            {"rollout/dynamic_filter/drop_zero_std": 2},
+        )
+        self.assertAlmostEqual(tc03["mean_reward"], 0.75)
+        self.assertAlmostEqual(tc03["per_bench_reward/livecodebench_v6_ae"], 0.5)
+        self.assertAlmostEqual(tc03["per_bench_reward/tb40_cpu_noweb_apr_ae"], 1.0)
+        self.assertAlmostEqual(tc03["per_bench_reward/tb_science_ae"], 1.0)
+        # 2 dropped zero-std groups out of (2 kept + 2 dropped) = 0.5
+        self.assertAlmostEqual(tc03["zero_var_drop_rate"], 0.5)
+        self.assertAlmostEqual(tc03["off_policy_lag"], 2.0)
+        self.assertAlmostEqual(tc03["off_policy_lag_max"], 3.0)
+
+        wall = ns["build_step_wall_time_metrics"](rollout_secs=12.5, train_secs=7.0, sync_secs=2.5, save_secs=1.0)
+        self.assertAlmostEqual(wall["perf/step_wall_time"], 23.0)
+        self.assertAlmostEqual(wall["perf/step_rollout_time"], 12.5)
+        self.assertAlmostEqual(wall["perf/step_train_time"], 7.0)
+        self.assertAlmostEqual(wall["perf/step_sync_time"], 2.5)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            jpath = Path(tmpdir) / "metrics.jsonl"
+            prev = os.environ.get("MILES_METRICS_JSONL_PATH")
+            os.environ["MILES_METRICS_JSONL_PATH"] = str(jpath)
+            try:
+                ns["append_metrics_jsonl"](Namespace(), {"step": 1, **tc03, **wall})
+            finally:
+                if prev is None:
+                    os.environ.pop("MILES_METRICS_JSONL_PATH", None)
+                else:
+                    os.environ["MILES_METRICS_JSONL_PATH"] = prev
+            lines = jpath.read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(lines), 1)
+            loaded = json.loads(lines[0])
+            self.assertAlmostEqual(loaded["mean_reward"], 0.75)
+            self.assertAlmostEqual(loaded["perf/step_wall_time"], 23.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -59,7 +59,109 @@ ROLLOUT_DATA_VALUE_SPEC: dict[str, ValueSpec] = {
     "num_microbatches": ValueSpec(codec="auto"),
     "micro_batch_indices": ValueSpec(codec="auto"),
     "num_rollouts": ValueSpec(codec="auto"),
+    "max_train_seq_len": ValueSpec(codec="auto"),
 }
+
+
+def _compute_train_pad_unit(args: Any) -> int:
+    pad_mult = int(getattr(args, "data_pad_size_multiplier", 128) or 128)
+    tp = int(getattr(args, "tensor_model_parallel_size", 1) or 1)
+    cp = int(getattr(args, "context_parallel_size", 1) or 1)
+    unit = max(1, tp * pad_mult)
+    if cp > 1:
+        unit = max(unit, cp * unit)
+    return unit
+
+
+def enforce_max_train_seq_len(
+    args: Any,
+    samples: list[Sample],
+    *,
+    max_train_seq_len: int | None = None,
+    pad_unit: int | None = None,
+) -> int:
+    """Enforce a hard padded sequence-length ceiling before samples enter Actor microbatching.
+
+    Any sample whose padded length ``ceil(len(tokens) / pad_unit) * pad_unit`` exceeds
+    ``max_train_seq_len`` is marked ``remove_sample = True`` (zero policy gradient, preserving
+    group reward alignment and group masks) and synchronously trimmed to ``limit`` (the largest
+    multiple of ``pad_unit <= max_train_seq_len``) along with all response-aligned arrays.
+    """
+    cap = max_train_seq_len if max_train_seq_len is not None else getattr(args, "max_train_seq_len", None)
+    if cap is None:
+        return 0
+    cap = int(cap)
+    if cap <= 0:
+        raise ValueError(f"--max-train-seq-len must be > 0, got {cap}")
+
+    unit = int(pad_unit) if pad_unit is not None else _compute_train_pad_unit(args)
+    if cap < unit:
+        raise ValueError(f"--max-train-seq-len ({cap}) is smaller than alignment pad_unit ({unit})")
+    aligned_limit = (cap // unit) * unit
+
+    clamped = 0
+    for sample in samples:
+        tokens = sample.tokens or []
+        raw_len = len(tokens)
+        padded_len = ((raw_len + unit - 1) // unit) * unit if raw_len > 0 else 0
+        if padded_len <= cap:
+            continue
+
+        clamped += 1
+        old_resp_len = int(sample.response_length or 0)
+        prompt_len = max(0, raw_len - old_resp_len)
+
+        sample.remove_sample = True
+        if sample.metadata is None:
+            sample.metadata = {}
+        sample.metadata["exceeded_max_train_seq_len"] = True
+        sample.metadata["original_raw_seq_len"] = raw_len
+        sample.metadata["original_padded_seq_len"] = padded_len
+
+        if prompt_len < aligned_limit:
+            new_resp_len = max(1, aligned_limit - prompt_len)
+            new_total_len = prompt_len + new_resp_len
+            sample.tokens = list(tokens[:new_total_len])
+            sample.response_length = new_resp_len
+        else:
+            # Even the prompt alone exceeds the cap: keep a minimal aligned stub with 1 masked response token.
+            stub_len = max(2, min(aligned_limit, unit))
+            sample.tokens = list(tokens[:stub_len])
+            sample.response_length = 1
+
+        new_r = sample.response_length
+        sample.loss_mask = [0] * new_r
+
+        for field_name in ("rollout_log_probs", "teacher_log_probs", "opd_reverse_kl"):
+            arr = getattr(sample, field_name, None)
+            if arr is not None:
+                if len(arr) >= new_r:
+                    setattr(sample, field_name, list(arr[:new_r]))
+                else:
+                    setattr(sample, field_name, list(arr) + [0.0] * (new_r - len(arr)))
+
+        new_t_minus_1 = max(0, len(sample.tokens) - 1)
+        for replay_field in ("rollout_routed_experts", "rollout_indexer_topk"):
+            arr = getattr(sample, replay_field, None)
+            if arr is not None and len(arr) > new_t_minus_1:
+                setattr(sample, replay_field, arr[:new_t_minus_1])
+
+    if clamped:
+        logger.warning(
+            "enforce_max_train_seq_len: intercepted %d/%d sample(s) exceeding padded cap %d (pad_unit=%d, aligned_limit=%d); "
+            "marked remove_sample=True with zero loss_mask while preserving group reward structure.",
+            clamped,
+            len(samples),
+            cap,
+            unit,
+            aligned_limit,
+        )
+    return clamped
+
+
+def _is_excluded_from_group_norm(sample: Sample) -> bool:
+    meta = sample.metadata if isinstance(sample.metadata, dict) else {}
+    return bool(meta.get("infra_api_error") is True or meta.get("exclude_from_group_norm") is True)
 
 
 def convert_samples_to_train_data(
@@ -75,6 +177,8 @@ def convert_samples_to_train_data(
     if (f := custom_convert_samples_to_train_data_func) is not None:
         fn_args = compute_custom_function_config(args, args.custom_convert_samples_to_train_data_path)
         return f(fn_args, samples)
+
+    enforce_max_train_seq_len(args, samples)
 
     raw_rewards, rewards = _post_process_rewards(
         args,
@@ -114,10 +218,13 @@ def convert_samples_to_train_data(
         assert (
             len(sample.loss_mask) == sample.response_length
         ), f"loss mask length {len(sample.loss_mask)} != response length {sample.response_length}"
-        if sample.remove_sample:
+        if sample.remove_sample or _is_excluded_from_group_norm(sample):
             sample.loss_mask = [0] * sample.response_length
         loss_masks.append(sample.loss_mask)
     train_data["loss_masks"] = loss_masks
+
+    if (max_train_seq_len := getattr(args, "max_train_seq_len", None)) is not None:
+        train_data["max_train_seq_len"] = int(max_train_seq_len)
 
     train_data["rollout_mask_sums"] = _compute_rollout_mask_sums(train_data["rollout_ids"], loss_masks)
 
@@ -375,15 +482,24 @@ def _normalize_rewards_by_rollout(
             segments_by_rollout_key.setdefault(rollout_key, []).append(segment_index)
 
         rollout_segment_groups = list(segments_by_rollout_key.items())
+        valid_group_indices: list[int] = []
         shared_rewards: list[float] = []
-        for rollout_key, rollout_segments in rollout_segment_groups:
+        for idx, (rollout_key, rollout_segments) in enumerate(rollout_segment_groups):
+            if any(_is_excluded_from_group_norm(samples[seg_idx]) for seg_idx in rollout_segments):
+                for seg_idx in rollout_segments:
+                    normalized_rewards[seg_idx] = 0.0
+                continue
             sibling_rewards = [raw_rewards[segment_index] for segment_index in rollout_segments]
             if any(reward != sibling_rewards[0] for reward in sibling_rewards[1:]):
                 raise ValueError(
                     f"all samples in rollout {rollout_key!r} must share one reward; "
                     f"rows {rollout_segments} have rewards {sibling_rewards}"
                 )
+            valid_group_indices.append(idx)
             shared_rewards.append(sibling_rewards[0])
+
+        if not shared_rewards:
+            continue
 
         rollout_rewards = torch.tensor(shared_rewards, dtype=torch.float)
         # Zero-FLOP-waste Partial-Group Async (RLOO baseline): late straggler trajectories
@@ -392,7 +508,8 @@ def _normalize_rewards_by_rollout(
         partial_baselines = [
             samples[segment_index].metadata.get("partial_group_baseline")
             for segment_index in prompt_segments
-            if isinstance(samples[segment_index].metadata, dict)
+            if not _is_excluded_from_group_norm(samples[segment_index])
+            and isinstance(samples[segment_index].metadata, dict)
             and samples[segment_index].metadata.get("partial_group_baseline") is not None
         ]
         if partial_baselines:
@@ -409,9 +526,10 @@ def _normalize_rewards_by_rollout(
                 if rollout_std > 0:
                     normalized_rollout_rewards = normalized_rollout_rewards / (rollout_std + 1e-6)
 
-        for (_, rollout_segments), normalized_reward in zip(
-            rollout_segment_groups, normalized_rollout_rewards.tolist(), strict=True
+        for grp_idx, normalized_reward in zip(
+            valid_group_indices, normalized_rollout_rewards.tolist(), strict=True
         ):
+            _, rollout_segments = rollout_segment_groups[grp_idx]
             for segment_index in rollout_segments:
                 normalized_rewards[segment_index] = normalized_reward
 

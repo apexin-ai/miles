@@ -465,6 +465,36 @@ class Qwen38SmallTITOTokenizer(Qwen3TITOTokenizer):
     )
 
 
+class Qwen4ExpV4TITOTokenizer(Qwen3TITOTokenizer):
+    """Qwen3.8 SFT decide-at-think v4 template (SHA 6fb3d6f5, V16-V25 incl. V19 E09).
+
+    Differs from ``Qwen38SmallTITOTokenizer`` (`qwen4exp`) in two critical ways:
+      1. Zero `reasoning_effort` system-prompt injection (strips any `reasoning_effort` kwarg).
+      2. Generation prompt ends with `<|im_start|>assistant\\n<think>` (no trailing newline).
+    """
+
+    tool_call_parser = "qwen3_coder"
+
+    FIXED_TEMPLATE = FixedTemplate(
+        template="qwen3.8_decide_v4_fixed.jinja",
+        extra_kwargs={"preserve_thinking": True},
+        allowed_append_roles=frozenset({"tool", "user", "assistant"}),
+        consistant_kwargs=["add_vision_id"],
+    )
+
+    def resolve_template_kwargs(
+        self,
+        request_args: dict[str, Any],
+        *,
+        request_source: dict[str, Any],
+        turn_args: dict[str, Any] | None,
+    ) -> None:
+        super().resolve_template_kwargs(request_args, request_source=request_source, turn_args=turn_args)
+        kwargs = request_args.get("chat_template_kwargs")
+        if isinstance(kwargs, dict):
+            kwargs.pop("reasoning_effort", None)
+
+
 class QwenNextTITOTokenizer(Qwen3TITOTokenizer):
     """Qwen3-Thinking-2507 / Qwen3-Next-Thinking — same boundary behavior as
     Qwen3, distinct (shared) fixed template."""
@@ -1105,6 +1135,7 @@ class TITOTokenizerType(StrEnum):
     QWEN36 = "qwen36"
     QWEN38_SMALL = "qwen38small"
     QWEN4_EXP = "qwen4exp"
+    QWEN4_EXP_V4 = "qwen4exp_v4"
     QWENNEXT = "qwennext"
     GLM47 = "glm47"
     GLM53 = "glm53"
@@ -1132,6 +1163,8 @@ class TITOTokenizerType(StrEnum):
                 return Qwen36TITOTokenizer
             case cls.QWEN38_SMALL | cls.QWEN4_EXP:
                 return Qwen38SmallTITOTokenizer
+            case cls.QWEN4_EXP_V4:
+                return Qwen4ExpV4TITOTokenizer
             case cls.QWENNEXT:
                 return QwenNextTITOTokenizer
             case cls.GLM47:

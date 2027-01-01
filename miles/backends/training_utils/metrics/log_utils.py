@@ -207,6 +207,7 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                 "rollout_sampling_mask_offsets",
                 "rollout_topk_lengths",
                 "max_seq_lens",
+                "max_train_seq_len",
                 "dynamic_global_batch_size",
                 "witness_ids",
                 "weight_versions",

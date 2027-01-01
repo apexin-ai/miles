@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import time
 
 from miles.ray.placement_group import (
     bind_training_models_to_rollout,
@@ -252,10 +253,21 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 logger.warning("[EXTERNAL-ENGINE-RESYNC] Pending-engine resync check failed", exc_info=True)
         return await fut
 
+    from miles.ray.rollout.metrics import append_metrics_jsonl, build_step_wall_time_metrics
+    from miles.utils.metric_utils import compute_rollout_step, namespace_metrics
+    from miles.utils.tracking_utils import tracking
+
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
+        step_rollout_secs = 0.0
+        step_train_secs = 0.0
+        step_sync_secs = 0.0
+        step_save_secs = 0.0
+
         # Sync the last generation
         if rollout_data_next_future is not None:
+            _t_rollout = time.perf_counter()
             rollout_data_curr_ref = await _await_rollout_with_pending_resync(rollout_data_next_future)
+            step_rollout_secs = time.perf_counter() - _t_rollout
 
         has_next_rollout = rollout_id + 1 < args.num_rollout
         weight_update_due = (rollout_id + 1) % args.update_weights_interval == 0
@@ -274,6 +286,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             if has_next_rollout and not defer_next_drain:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
 
+        _t_train = time.perf_counter()
         if args.use_critic:
             values = await _run_with_peer_resync_while_actor_busy(
                 critic_model.train(rollout_id, rollout_data_curr_ref)
@@ -291,11 +304,13 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             await _run_with_peer_resync_while_actor_busy(
                 actor_model.train(rollout_id, rollout_data_curr_ref)
             )
+        step_train_secs = time.perf_counter() - _t_train
         remove_rollout_data_refs(args, rollout_data_curr_ref)
         await rollout_executor.release(rollout_id)
 
         external_save = args.save_trigger_sentinel is not None and os.path.exists(args.save_trigger_sentinel)
         if external_save or should_save(args, rollout_id, num_rollout_per_epoch):
+            _t_save = time.perf_counter()
             is_debug_exit_step = (
                 args.debug_exit_after_rollout is not None
                 and (rollout_id - args.start_rollout_id + 1) >= args.debug_exit_after_rollout
@@ -311,6 +326,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             await rollout_executor.save(rollout_id)
             if external_save:
                 os.remove(args.save_trigger_sentinel)
+            step_save_secs = time.perf_counter() - _t_save
 
         if args.colocate:
             await offload_train()
@@ -321,9 +337,23 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 # sync generate before update weights to prevent update weight in the middle of generation
                 rollout_data_curr_ref = (await x) if (x := rollout_data_next_future) is not None else None
                 rollout_data_next_future = None
+            _t_sync = time.perf_counter()
             await update_weights(args, actor_model, rollout_executor, inference_controller, rollout_id=rollout_id)
+            step_sync_secs = time.perf_counter() - _t_sync
             if defer_next_drain and not args.colocate:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
+
+        # TC-03 Day-1 per-step wall-time breakdown (rollout / train / sync / save) to W&B & JSONL.
+        wall_metrics = build_step_wall_time_metrics(
+            rollout_secs=step_rollout_secs,
+            train_secs=step_train_secs,
+            sync_secs=step_sync_secs,
+            save_secs=step_save_secs,
+        )
+        step = compute_rollout_step(args, rollout_id)
+        ns_wall, step_key = namespace_metrics(wall_metrics, trainer_model_id=None, step_name="rollout/step", step=step)
+        tracking.log(args, ns_wall, step_key=step_key)
+        append_metrics_jsonl(args, {"event": "step_wall_time", "rollout_id": rollout_id, "step": step, **ns_wall})
         if args.colocate:
             if args.offload_rollout:
                 await inference_controller.onload_kv()

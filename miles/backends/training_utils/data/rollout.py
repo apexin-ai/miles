@@ -554,6 +554,16 @@ def get_batch(
     else:
         raise ValueError(f"Unsupported qkv_format: {qkv_format}")
 
+    # Final fail-closed padded sequence-length guard before Megatron Actor forward/backward.
+    max_train_seq_len = data_iterator.rollout_data.get("max_train_seq_len")
+    if max_train_seq_len is not None:
+        padded_global_len = int(tokens.size(-1)) * cp_size
+        if padded_global_len > int(max_train_seq_len):
+            raise ValueError(
+                f"Final padded microbatch sequence length ({padded_global_len}) exceeds "
+                f"--max-train-seq-len={int(max_train_seq_len)} (local={int(tokens.size(-1))}, cp={cp_size})"
+            )
+
     # Multi-LoRA: compute per-adapter token counts from post-CP per-sample lengths.
     # NOTE: allgather CP is currently not supported
     adapter_slots = batch.get("adapter_slots")

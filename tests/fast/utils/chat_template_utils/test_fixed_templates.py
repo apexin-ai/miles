@@ -20,6 +20,7 @@ from miles.utils.chat_template_utils.tito_tokenizer import (
     Qwen35TITOTokenizer,
     Qwen36TITOTokenizer,
     Qwen38SmallTITOTokenizer,
+    Qwen4ExpV4TITOTokenizer,
     TITOTokenizer,
 )
 
@@ -33,6 +34,10 @@ _EXPECTED_FIXED_TEMPLATES = {
     ),
     TITOTokenizerType.QWEN4_EXP: (
         "qwen3.8_small_and_flash_next_fixed.jinja",
+        {"preserve_thinking": True},
+    ),
+    TITOTokenizerType.QWEN4_EXP_V4: (
+        "qwen3.8_decide_v4_fixed.jinja",
         {"preserve_thinking": True},
     ),
     TITOTokenizerType.QWENNEXT: ("qwen3_thinking_2507_and_next_fixed.jinja", {"clear_thinking": False}),
@@ -94,6 +99,7 @@ def test_fixed_template_rejects_unknown_role():
         Qwen35TITOTokenizer,
         Qwen36TITOTokenizer,
         Qwen38SmallTITOTokenizer,
+        Qwen4ExpV4TITOTokenizer,
         MinimaxM25TITOTokenizer,
         MinimaxM27TITOTokenizer,
     ],

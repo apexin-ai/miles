@@ -208,3 +208,14 @@ class DataConfig(BaseConfig):
             )
         ),
     ] = None
+    max_train_seq_len: A[
+        int | None,
+        Arg(
+            help=(
+                "Hard upper bound on final padded training sequence length per sample entering the Actor. "
+                "Samples whose padded length exceeds this cap are safely truncated and masked out "
+                "(remove_sample=True, zero loss_mask) while preserving group reward normalization, "
+                "preventing unsplit singleton dynamic microbatches from OOMing HBM."
+            )
+        ),
+    ] = None
