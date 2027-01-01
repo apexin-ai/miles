@@ -177,6 +177,46 @@ def _is_sample_leaf(item: Any) -> bool:
     return not isinstance(item, list)
 
 
+def _iter_leaf_samples(item: Any):
+    if isinstance(item, list):
+        for child in item:
+            yield from _iter_leaf_samples(child)
+    else:
+        yield item
+
+
+def _prompt_group_key(sample: Any, top_idx: int) -> tuple[str, Any]:
+    gi = _extract_meta(sample, "group_index", None)
+    if gi is not None:
+        return ("gi", gi)
+    for k in ("group_routing_key", "prompt_id"):
+        val = _extract_meta(sample, k, None)
+        if val is not None:
+            return (k, val)
+    return ("top", top_idx)
+
+
+def _distinct_rollout_key(sample: Any) -> tuple[str, Any]:
+    rid = _extract_meta(sample, "rollout_id", None)
+    if rid is not None:
+        return ("rid", rid)
+    idx = _extract_meta(sample, "index", None)
+    if idx is not None:
+        return ("idx", idx)
+    return ("id", id(sample))
+
+
+def _prune_dropped_groups(item: Any, dropped_group_keys: set[tuple[str, Any]], top_idx: int) -> Any | None:
+    if not isinstance(item, list):
+        return None if _prompt_group_key(item, top_idx) in dropped_group_keys else item
+    kept = []
+    for child in item:
+        res = _prune_dropped_groups(child, dropped_group_keys, top_idx)
+        if res is not None:
+            kept.append(res)
+    return kept if kept else None
+
+
 def is_cut_off(sample: Sample) -> bool:
     status_tokens = _normalize_status_tokens(getattr(sample, "status", None))
     meta = getattr(sample, "metadata", None) or {}
@@ -314,32 +354,39 @@ def filter_infra_and_truncated_groups(args: Namespace | None, data: list[Any]) -
         ]
         data[:] = kept_flat
     else:
-        # Grouped / branch-nested layout: list[Group] where Group = list[Sample | list[Sample]]
+        # Grouped / branch-nested layout: supports [[Sample, ...]], [[[Sample], ...]],
+        # and G=8 single-sample-branch layouts [[[s0]], ..., [[s7]]] sharing group_index.
+        # Pass 1: recursively filter invalid/infra samples while preserving structure.
+        pass1_items: list[tuple[int, Any]] = []
+        for top_idx, item in enumerate(data):
+            res = _filter_branch_or_sample(
+                args, item, min_reward=min_reward, max_reward=max_reward, counters=counters
+            )
+            if res is not None:
+                pass1_items.append((top_idx, res))
+
+        # Pass 2: count distinct valid rollouts per prompt group across all branches,
+        # so single-sample branches [[[s0]], ..., [[s7]]] aggregate under their prompt group
+        # instead of being dropped individually as size-1 branches!
+        rollouts_by_group: dict[tuple[str, Any], set[tuple[str, Any]]] = {}
+        leaves_by_group: dict[tuple[str, Any], int] = {}
+        for top_idx, item in pass1_items:
+            for leaf in _iter_leaf_samples(item):
+                gkey = _prompt_group_key(leaf, top_idx)
+                rollouts_by_group.setdefault(gkey, set()).add(_distinct_rollout_key(leaf))
+                leaves_by_group[gkey] = leaves_by_group.get(gkey, 0) + 1
+
+        dropped_group_keys = {gkey for gkey, rset in rollouts_by_group.items() if len(rset) < min_group_size}
+        if dropped_group_keys:
+            counters["dropped_undersized_groups"] += len(dropped_group_keys)
+            for gkey in dropped_group_keys:
+                counters["kept_samples"] -= leaves_by_group.get(gkey, 0)
+
         kept_groups: list[Any] = []
-        for group in data:
-            if not isinstance(group, list):
-                if _evaluate_sample(args, group, min_reward=min_reward, max_reward=max_reward, counters=counters):
-                    kept_groups.append(group)
-                continue
-
-            filtered_entries = []
-            for entry in group:
-                res = _filter_branch_or_sample(
-                    args, entry, min_reward=min_reward, max_reward=max_reward, counters=counters
-                )
-                if res is not None:
-                    filtered_entries.append(res)
-
-            if len(filtered_entries) < min_group_size:
-                if filtered_entries:
-                    counters["dropped_undersized_groups"] += 1
-                    # Deduct samples that belonged to the dropped under-sized group
-                    dropped_leaves = sum(1 for _ in iter_samples(filtered_entries))
-                    counters["kept_samples"] -= dropped_leaves
-                continue
-
-            group[:] = filtered_entries
-            kept_groups.append(group)
+        for top_idx, item in pass1_items:
+            pruned = _prune_dropped_groups(item, dropped_group_keys, top_idx) if dropped_group_keys else item
+            if pruned is not None:
+                kept_groups.append(pruned)
 
         data[:] = kept_groups
 

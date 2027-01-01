@@ -268,7 +268,12 @@ class TestQwen38RLPhase05(unittest.TestCase):
         aborted = mk(27, reward=0.0, status=_FakeStatus.ABORTED)
 
         # Second group only has 1 valid sample -> dropped as under-sized when min_valid_group_size=2
-        undersized_group = [mk(31, reward=1.0), mk(32, reward=0.0, infra=True)]
+        def mk_g1(idx: int, *, reward=1.0, infra=False):
+            s = mk(idx, reward=reward, infra=infra)
+            s.group_index = 1
+            return s
+
+        undersized_group = [mk_g1(31, reward=1.0), mk_g1(32, reward=0.0, infra=True)]
 
         nested_data = [
             [branch_ok_1, branch_infra, trunc_zero_ok, trunc_zero_empty_mask, bad_nan, aborted],
@@ -284,6 +289,43 @@ class TestQwen38RLPhase05(unittest.TestCase):
         self.assertEqual(st_nested.dropped_undersized_groups, 1)
         self.assertEqual(st_nested.dropped_missing_mask, 1)
         self.assertEqual(st_nested.masked_truncated_zero, 1)
+
+        # Case C2 (RL-REV-CX-P05 G=8 single-sample-branch regression!):
+        # [[[s0]], [[s1]], ..., [[s7]]] all sharing group_index=7 with min_valid_group_size=6 MUST NOT be emptied!
+        args_g8 = Namespace(n_samples_per_prompt=8, min_valid_group_size=6, min_valid_reward=0.0, max_valid_reward=1.0)
+        g8_branches = []
+        for k in range(8):
+            s = mk(100 + k, reward=1.0 if k % 2 == 0 else 0.0)
+            s.group_index = 7
+            g8_branches.append([[s]])
+        st_g8 = sf.filter_infra_and_truncated_groups(args_g8, g8_branches)
+        self.assertEqual(len(g8_branches), 8)
+        self.assertEqual(st_g8.kept_samples, 8)
+        self.assertEqual(st_g8.dropped_undersized_groups, 0)
+
+        # Drop 2 of 8 to infra -> 6 valid >= 6 MUST keep all 6!
+        g8_branches_6 = []
+        for k in range(8):
+            s = mk(200 + k, reward=1.0 if k < 3 else 0.0, infra=(k >= 6))
+            s.group_index = 8
+            g8_branches_6.append([[s]])
+        st_g8_6 = sf.filter_infra_and_truncated_groups(args_g8, g8_branches_6)
+        self.assertEqual(len(g8_branches_6), 6)
+        self.assertEqual(st_g8_6.kept_samples, 6)
+        self.assertEqual(st_g8_6.dropped_infra, 2)
+        self.assertEqual(st_g8_6.dropped_undersized_groups, 0)
+
+        # Drop 3 of 8 to infra -> 5 valid < 6 MUST drop the whole group cleanly!
+        g8_branches_5 = []
+        for k in range(8):
+            s = mk(300 + k, reward=1.0 if k < 3 else 0.0, infra=(k >= 5))
+            s.group_index = 9
+            g8_branches_5.append([[s]])
+        st_g8_5 = sf.filter_infra_and_truncated_groups(args_g8, g8_branches_5)
+        self.assertEqual(len(g8_branches_5), 0)
+        self.assertEqual(st_g8_5.kept_samples, 0)
+        self.assertEqual(st_g8_5.dropped_infra, 3)
+        self.assertEqual(st_g8_5.dropped_undersized_groups, 1)
 
         # Case D: GSPO/Dr.GRPO advantage non-pollution proof
         # Group [1.0, 0.0, infra(0.0)] after filtering == [1.0, 0.0] -> mean=0.5, adv=[+0.5, -0.5] (NOT mean=0.333!)
