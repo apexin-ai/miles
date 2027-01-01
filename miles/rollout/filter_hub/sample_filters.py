@@ -7,6 +7,7 @@ still count toward their group's reward normalization.
 
 import logging
 import math
+import os
 from argparse import Namespace
 from dataclasses import dataclass
 from typing import Any
@@ -273,6 +274,31 @@ def is_cut_off(sample: Sample) -> bool:
     )
 
 
+_VALID_RUN_CLASSES = frozenset({"formal_training", "isolated_verification"})
+
+
+def _isolated_verification_samples_allowed(args: Namespace | None) -> bool:
+    raw_rc = os.environ.get("Q38_RL_RUN_CLASS", "").strip()
+    if raw_rc:
+        if raw_rc not in _VALID_RUN_CLASSES:
+            raise ValueError(
+                f"Invalid Q38_RL_RUN_CLASS={raw_rc!r}; allowed values: {sorted(_VALID_RUN_CLASSES)}"
+            )
+        if raw_rc != "isolated_verification":
+            return False
+    return bool(args is not None and getattr(args, "allow_isolated_verification_samples", False) is True)
+
+
+def _has_verified_partial_baseline(sample: Any) -> bool:
+    meta = sample.get("metadata") if isinstance(sample, dict) else getattr(sample, "metadata", None)
+    if not isinstance(meta, dict):
+        return False
+    if meta.get("partial_group_baseline_verified") is not True:
+        return False
+    bval = meta.get("partial_group_baseline")
+    return isinstance(bval, (int, float)) and not isinstance(bval, bool) and math.isfinite(float(bval))
+
+
 def _evaluate_sample(
     args: Namespace | None,
     sample: Any,
@@ -297,6 +323,21 @@ def _evaluate_sample(
     if _extract_meta(sample, "has_verdict", None) is not True:
         counters["dropped_no_verdict"] += 1
         return False
+
+    # Fail-closed isolated verification separation aligned with common_filters.py:
+    # formal_training (default) strictly rejects isolated_verification_only=True / formal_training_eligible=False.
+    if not _isolated_verification_samples_allowed(args):
+        meta = sample.get("metadata") if isinstance(sample, dict) else getattr(sample, "metadata", None)
+        meta = meta if isinstance(meta, dict) else {}
+        if _extract_meta(sample, "isolated_verification_only", False) is True:
+            counters["dropped_invalid_status"] += 1
+            return False
+        if "formal_training_eligible" in meta and meta.get("formal_training_eligible") is not True:
+            counters["dropped_invalid_status"] += 1
+            return False
+        if isinstance(sample, dict) and "formal_training_eligible" in sample and sample.get("formal_training_eligible") is not True:
+            counters["dropped_invalid_status"] += 1
+            return False
 
     status_tokens = _normalize_status_tokens(_extract_meta(sample, "status", None))
     if not status_tokens:
@@ -372,8 +413,16 @@ def filter_infra_and_truncated_groups(args: Namespace | None, data: list[Any]) -
     min_reward = float(getattr(args, "min_valid_reward", 0.0)) if args is not None else 0.0
     max_reward = float(getattr(args, "max_valid_reward", 1.0)) if args is not None else 1.0
     n_per_prompt = int(getattr(args, "n_samples_per_prompt", 1) or 1) if args is not None else 1
-    default_min_group = 2 if n_per_prompt > 1 else 1
-    min_group_size = int(getattr(args, "min_valid_group_size", default_min_group)) if args is not None else 1
+    env_min_k = int(os.environ.get("MILES_ASYNC_PARTIAL_GROUP_MIN_K", "0") or "0")
+    effective_env_k = env_min_k if (0 < env_min_k <= n_per_prompt) else 0
+    default_min_group = max(2 if n_per_prompt > 1 else 1, effective_env_k)
+    explicit_min_g = getattr(args, "min_valid_group_size", None) if args is not None else None
+    if explicit_min_g is not None:
+        min_group_size = max(int(explicit_min_g), effective_env_k)
+    elif args is not None:
+        min_group_size = default_min_group
+    else:
+        min_group_size = max(1, effective_env_k)
     # In fixed global_batch_size mode (use_dynamic_global_batch_size=False and global_batch_size set),
     # preserve batch slots via exclude_from_group_norm + remove_sample + zero loss_mask so dropping
     # 1 infra sample out of 128 does NOT shrink the batch to 127 and crash fixed-GBS divisibility!
@@ -439,7 +488,10 @@ def filter_infra_and_truncated_groups(args: Namespace | None, data: list[Any]) -
                 valid_leaves_by_group[gkey] = surviving
 
         for gkey, valid_leaves in valid_leaves_by_group.items():
-            if len(valid_rollouts_by_group.get(gkey, ())) < min_group_size:
+            # Verified partial-group tail samples (signed strictly after >= k eligible distinct trajectories)
+            # may arrive in a later step with fewer than min_group_size leaves; unverified small groups are dropped!
+            all_verified_tails = bool(valid_leaves) and all(_has_verified_partial_baseline(l) for l in valid_leaves)
+            if len(valid_rollouts_by_group.get(gkey, ())) < min_group_size and not all_verified_tails:
                 if valid_leaves:
                     counters["dropped_undersized_groups"] += 1
                     counters["kept_samples"] -= len(valid_leaves)
@@ -517,6 +569,7 @@ def filter_infra_and_truncated_groups(args: Namespace | None, data: list[Any]) -
         # Pass 2: count distinct verified rollouts per prompt group across all branches (also applies to flat lists!).
         rollouts_by_group: dict[tuple[str, Any], set[tuple[str, Any]]] = {}
         leaves_by_group: dict[tuple[str, Any], int] = {}
+        verified_tails_by_group: dict[tuple[str, Any], bool] = {}
         for top_idx, item in pass1_items:
             for leaf in _iter_leaf_samples(item):
                 gkey = _prompt_group_key(leaf, top_idx)
@@ -524,8 +577,14 @@ def filter_infra_and_truncated_groups(args: Namespace | None, data: list[Any]) -
                 eff_rkey = rkey if rkey is not None else ("anon", gkey)
                 rollouts_by_group.setdefault(gkey, set()).add(eff_rkey)
                 leaves_by_group[gkey] = leaves_by_group.get(gkey, 0) + 1
+                prev_vt = verified_tails_by_group.get(gkey, True)
+                verified_tails_by_group[gkey] = prev_vt and _has_verified_partial_baseline(leaf)
 
-        dropped_group_keys = {gkey for gkey, rset in rollouts_by_group.items() if len(rset) < min_group_size}
+        dropped_group_keys = {
+            gkey
+            for gkey, rset in rollouts_by_group.items()
+            if len(rset) < min_group_size and not verified_tails_by_group.get(gkey, False)
+        }
         if dropped_group_keys:
             counters["dropped_undersized_groups"] += len(dropped_group_keys)
             for gkey in dropped_group_keys:

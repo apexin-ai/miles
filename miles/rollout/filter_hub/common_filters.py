@@ -1,6 +1,7 @@
 from argparse import Namespace
 from dataclasses import dataclass
 import math
+import os
 from typing import Any
 
 import torch
@@ -105,13 +106,36 @@ def _is_infra_or_aborted_sample(sample: Any) -> bool:
     return False
 
 
+_VALID_RUN_CLASSES = frozenset({"formal_training", "isolated_verification"})
+
+
+def isolated_verification_samples_allowed(args: Any) -> bool:
+    """Return True ONLY when isolated verification samples are explicitly authorized via
+    ``--allow-isolated-verification-samples`` AND ``Q38_RL_RUN_CLASS`` is not ``formal_training``.
+
+    Default (formal_training / flag False) ALWAYS returns False so isolated verification samples
+    can NEVER silently enter formal training. Invalid ``Q38_RL_RUN_CLASS`` values fail closed.
+    """
+    raw_rc = os.environ.get("Q38_RL_RUN_CLASS", "").strip()
+    if raw_rc:
+        if raw_rc not in _VALID_RUN_CLASSES:
+            raise ValueError(
+                f"Invalid Q38_RL_RUN_CLASS={raw_rc!r}; allowed values: {sorted(_VALID_RUN_CLASSES)}"
+            )
+        if raw_rc != "isolated_verification":
+            return False
+    return bool(getattr(args, "allow_isolated_verification_samples", False) is True)
+
+
 def is_sample_eligible_for_group_filter(args: Any, sample: Any) -> tuple[bool, float | None, str]:
     """Unified pre-zero-var sample eligibility check aligned with ``sample_filters.py``
     and ``envs.curriculum_pool.DynamicCurriculumPool``.
 
     Rejects infra/aborted samples, explicit ``has_verdict is False``, explicit
-    ``formal_training_eligible is False`` / ``isolated_verification_only is True``,
-    ``exclude_from_group_norm is True``, and missing/non-finite rewards.
+    ``formal_training_eligible is False`` / ``isolated_verification_only is True`` (unless
+    explicitly running in controlled ``isolated_verification`` mode via
+    ``--allow-isolated-verification-samples``), ``exclude_from_group_norm is True``, and
+    missing/non-finite rewards.
     """
     if _is_infra_or_aborted_sample(sample):
         return False, None, "infra_or_aborted"
@@ -121,10 +145,12 @@ def is_sample_eligible_for_group_filter(args: Any, sample: Any) -> tuple[bool, f
         return False, None, "excluded_from_group_norm"
     if "has_verdict" in meta and meta.get("has_verdict") is not True:
         return False, None, "missing_verdict"
-    if meta.get("isolated_verification_only") is True:
-        return False, None, "isolated_verification_only"
-    if "formal_training_eligible" in meta and meta.get("formal_training_eligible") is not True:
-        return False, None, "not_formal_training_eligible"
+    allow_isolated = isolated_verification_samples_allowed(args)
+    if not allow_isolated:
+        if meta.get("isolated_verification_only") is True:
+            return False, None, "isolated_verification_only"
+        if "formal_training_eligible" in meta and meta.get("formal_training_eligible") is not True:
+            return False, None, "not_formal_training_eligible"
 
     raw_reward = (
         sample.get("reward")
@@ -231,14 +257,16 @@ def apply_aborted_filter(args: Namespace, samples: Group, **kwargs) -> FilterOut
 
 
 def apply_missing_reward_filter(args: Namespace, samples: Group, **kwargs) -> FilterOutput:
+    allow_isolated = isolated_verification_samples_allowed(args)
     for sample in iter_samples(samples):
         meta = sample.metadata if isinstance(getattr(sample, "metadata", None), dict) else {}
         if "has_verdict" in meta and meta.get("has_verdict") is not True:
             return FilterOutput(keep=False, reason="group_has_missing_verdict")
-        if meta.get("isolated_verification_only") is True:
-            return FilterOutput(keep=False, reason="group_has_isolated_only_sample")
-        if "formal_training_eligible" in meta and meta.get("formal_training_eligible") is not True:
-            return FilterOutput(keep=False, reason="group_has_ineligible_sample")
+        if not allow_isolated:
+            if meta.get("isolated_verification_only") is True:
+                return FilterOutput(keep=False, reason="group_has_isolated_only_sample")
+            if "formal_training_eligible" in meta and meta.get("formal_training_eligible") is not True:
+                return FilterOutput(keep=False, reason="group_has_ineligible_sample")
         rew = sample.get_reward_value(args) if sample.reward is not None else None
         if rew is None or isinstance(rew, bool) or not isinstance(rew, (int, float)) or not math.isfinite(float(rew)):
             return FilterOutput(keep=False, reason="group_has_missing_reward")
@@ -267,7 +295,10 @@ def apply_reward_nonzero_std_filter(args, samples: list[Sample | list[Sample]], 
         rewards_by_traj.setdefault(tkey, []).append(fval)
         meta = sample.metadata if isinstance(getattr(sample, "metadata", None), dict) else {}
         if tkey not in baselines_by_traj:
-            baselines_by_traj[tkey] = meta.get("partial_group_baseline")
+            # Only trust partial_group_baseline when verified after >= k eligible distinct trajectories!
+            b_val = meta.get("partial_group_baseline")
+            b_ok = meta.get("partial_group_baseline_verified") is True
+            baselines_by_traj[tkey] = float(b_val) if (b_ok and b_val is not None and math.isfinite(float(b_val))) else None
 
     if not rewards_by_traj:
         return FilterOutput(keep=False, reason="zero_std_ineligible")

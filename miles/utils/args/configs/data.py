@@ -219,3 +219,14 @@ class DataConfig(BaseConfig):
             )
         ),
     ] = None
+    allow_isolated_verification_samples: A[
+        bool,
+        Arg(
+            help=(
+                "Explicit opt-in gate (default False) allowing isolated_verification_only=True samples "
+                "to enter training ONLY in non-releasable isolated verification runs "
+                "(Q38_RL_RUN_CLASS=isolated_verification, phase1_minimal, /work/qwen38-rl/runs/isolated-verify/...). "
+                "Every checkpoint saved under this flag is stamped with NON_RELEASABLE_ISOLATED_VERIFICATION.json."
+            )
+        ),
+    ] = False

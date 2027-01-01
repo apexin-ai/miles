@@ -545,8 +545,8 @@ def _normalize_rewards_by_rollout(
 
         rollout_rewards = torch.tensor(shared_rewards, dtype=torch.float)
         # Zero-FLOP-waste Partial-Group Async (RLOO baseline): only trust cached partial_group_baseline
-        # when NO sample in this prompt group was excluded for infra/invalid verdict (otherwise recompute
-        # baseline strictly from the valid rollouts to avoid inheriting polluted mean!).
+        # when it was explicitly verified after >= k eligible distinct trajectories AND NO sample in
+        # this prompt group was excluded for infra/invalid verdict (otherwise recompute from valid rollouts!).
         any_excluded_in_group = any(_is_excluded_from_group_norm(samples[seg_idx]) for seg_idx in prompt_segments)
         partial_baselines = (
             []
@@ -555,6 +555,7 @@ def _normalize_rewards_by_rollout(
                 samples[segment_index].metadata.get("partial_group_baseline")
                 for segment_index in prompt_segments
                 if isinstance(samples[segment_index].metadata, dict)
+                and samples[segment_index].metadata.get("partial_group_baseline_verified") is True
                 and samples[segment_index].metadata.get("partial_group_baseline") is not None
             ]
         )

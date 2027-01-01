@@ -115,21 +115,74 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["assert_checkpoint_writes_allowed", "save_checkpoint", "save_checkpoint_with_lora", "load_checkpoint"]
+__all__ = [
+    "assert_checkpoint_writes_allowed",
+    "mark_non_releasable_isolated_verification",
+    "save_checkpoint",
+    "save_checkpoint_with_lora",
+    "load_checkpoint",
+]
 
 STOP_NEW_WRITES_SENTINEL = "STOP_NEW_WRITES"
+GUARD_HEALTH_FILENAME = "GUARD_HEALTH.json"
+NON_RELEASABLE_ISOLATED_MARKER = "NON_RELEASABLE_ISOLATED_VERIFICATION.json"
 
 
-def assert_checkpoint_writes_allowed(save_dir: str | Path | None) -> None:
-    """Fail-closed CPFS guard consumed by Miles prior to writing any checkpoint bytes.
+def _resolve_existing_statvfs_target(base: Path) -> Path:
+    cur = base
+    while not cur.exists() and cur != cur.parent:
+        cur = cur.parent
+    return cur
 
-    If ``checkpoint_retention_guard.py`` (or an operator) placed a ``STOP_NEW_WRITES``
-    sentinel inside ``save_dir`` or its immediate parent directory (e.g. when CPFS headroom
-    drops below 15.0 TiB or ``statvfs`` fails), raise ``RuntimeError`` immediately before
-    invoking Megatron ``save_checkpoint`` or LoRA save.
+
+def mark_non_releasable_isolated_verification(save_dir: str | Path | None, *, iteration: int | None = None) -> None:
+    """Stamp ``NON_RELEASABLE_ISOLATED_VERIFICATION.json`` on every checkpoint saved in
+    isolated-verification mode so non-releasable verification weights can never be promoted.
     """
     if not save_dir:
         return
+    import json as _json
+    import time as _time
+
+    payload = {
+        "schema": "q38.non_releasable_isolated_verification.v1",
+        "run_class": os.environ.get("Q38_RL_RUN_CLASS", "isolated_verification"),
+        "publish_release": False,
+        "isolated_verification_only": True,
+        "iteration": iteration,
+        "stamped_at_utc": _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime()),
+    }
+    base = Path(save_dir)
+    targets = [base]
+    if iteration is not None and int(iteration) >= 0:
+        targets.append(base / f"iter_{int(iteration):07d}")
+    for d in targets:
+        if d.exists() and d.is_dir():
+            marker = d / NON_RELEASABLE_ISOLATED_MARKER
+            tmp = d / f".{NON_RELEASABLE_ISOLATED_MARKER}.tmp.{os.getpid()}"
+            tmp.write_text(_json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(tmp, marker)
+
+
+def assert_checkpoint_writes_allowed(save_dir: str | Path | None) -> None:
+    """Fail-closed atomic pre-write CPFS guard consumed by Miles prior to writing any checkpoint bytes.
+
+    Enforces four invariants before Megatron ``save_checkpoint`` or LoRA save:
+      1. ``STOP_NEW_WRITES`` sentinel must not exist in ``save_dir`` or ``save_dir.parent``.
+      2. Atomic ``os.statvfs`` headroom: ``free_tib - parallel_write_tib - inflight_write_tib (0.34 TiB)
+         >= min_free_tib (15.0 TiB)`` whenever ``MILES_CPFS_GUARD_REQUIRED=1`` or ``MILES_CPFS_MIN_FREE_TIB`` is set.
+      3. Retention guard health heartbeat (``GUARD_HEALTH.json``) must exist, report ``ok=True`` and
+         ``aborted_unverified_retained=False``, and be fresher than ``MILES_CPFS_GUARD_MAX_AGE_SECS`` (default 180s)
+         whenever ``MILES_CPFS_GUARD_REQUIRED=1``.
+      4. Existing ``iter_*`` slot count must be strictly below ``MILES_CPFS_MAX_SLOTS`` (``keep_slots + 1``)
+         whenever configured.
+    """
+    if not save_dir:
+        return
+    import json as _json
+    import math as _math
+    import time as _time
+
     base = Path(save_dir)
     for candidate in (base / STOP_NEW_WRITES_SENTINEL, base.parent / STOP_NEW_WRITES_SENTINEL):
         if candidate.exists() or candidate.is_symlink():
@@ -143,6 +196,69 @@ def assert_checkpoint_writes_allowed(save_dir: str | Path | None) -> None:
                 f"CPFS STOP_NEW_WRITES sentinel active at {candidate} ({detail}); "
                 "refusing checkpoint write to protect CPFS 15.0 TiB hard floor."
             )
+
+    guard_required = os.environ.get("MILES_CPFS_GUARD_REQUIRED", "0").strip().lower() in ("1", "true", "yes")
+    min_free_env = os.environ.get("MILES_CPFS_MIN_FREE_TIB", "").strip()
+    if guard_required or min_free_env:
+        min_free_tib = float(min_free_env) if min_free_env else 15.0
+        parallel_tib = float(os.environ.get("MILES_CPFS_PARALLEL_WRITE_TIB", "0.0") or "0.0")
+        inflight_tib = float(os.environ.get("MILES_CPFS_INFLIGHT_WRITE_TIB", "0.34") or "0.34")
+        if not all(_math.isfinite(x) and x >= 0.0 for x in (min_free_tib, parallel_tib, inflight_tib)):
+            raise RuntimeError("Invalid non-finite/negative CPFS guard budget parameters.")
+        stat_target = _resolve_existing_statvfs_target(base)
+        try:
+            st = os.statvfs(stat_target)
+        except OSError as exc:
+            raise RuntimeError(f"CPFS statvfs failed on {stat_target}: {exc}") from exc
+        free_tib = (st.f_bavail * st.f_frsize) / float(1024**4)
+        projected_tib = free_tib - parallel_tib - inflight_tib
+        if projected_tib < min_free_tib:
+            raise RuntimeError(
+                f"CPFS atomic pre-write headroom check FAILED on {stat_target}: "
+                f"free={free_tib:.3f} TiB - parallel={parallel_tib:.3f} TiB - inflight={inflight_tib:.3f} TiB "
+                f"= {projected_tib:.3f} TiB < hard floor {min_free_tib:.3f} TiB."
+            )
+
+    if guard_required:
+        max_age = float(os.environ.get("MILES_CPFS_GUARD_MAX_AGE_SECS", "180") or "180")
+        health_path = None
+        for cand in (base / GUARD_HEALTH_FILENAME, base.parent / GUARD_HEALTH_FILENAME):
+            if cand.is_file() and not cand.is_symlink():
+                health_path = cand
+                break
+        if health_path is None:
+            raise RuntimeError(
+                f"CPFS retention guard heartbeat missing ({base / GUARD_HEALTH_FILENAME}); "
+                "refusing unguarded checkpoint write."
+            )
+        try:
+            hdata = _json.loads(health_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise RuntimeError(f"Corrupt CPFS guard heartbeat {health_path}: {exc}") from exc
+        if not isinstance(hdata, dict) or hdata.get("ok") is not True or hdata.get("aborted_unverified_retained") is True:
+            raise RuntimeError(f"CPFS retention guard unhealthy ({health_path}): {hdata!r}")
+        updated = hdata.get("updated_epoch")
+        if not isinstance(updated, (int, float)) or not _math.isfinite(float(updated)):
+            raise RuntimeError(f"CPFS guard heartbeat missing valid updated_epoch: {health_path}")
+        age = _time.time() - float(updated)
+        if age > max_age:
+            raise RuntimeError(
+                f"CPFS retention guard heartbeat stale ({age:.1f}s > {max_age:.1f}s) at {health_path}; "
+                "refusing unguarded checkpoint write."
+            )
+
+    max_slots_raw = os.environ.get("MILES_CPFS_MAX_SLOTS", "").strip()
+    if max_slots_raw:
+        max_slots = int(max_slots_raw)
+        if max_slots < 1:
+            raise RuntimeError(f"Invalid MILES_CPFS_MAX_SLOTS={max_slots}")
+        if base.exists() and base.is_dir():
+            existing_slots = [p for p in base.iterdir() if p.is_dir() and not p.is_symlink() and p.name.startswith("iter_")]
+            if len(existing_slots) >= max_slots:
+                raise RuntimeError(
+                    f"CPFS slot cap reached in {base}: {len(existing_slots)} existing iter_* slots >= "
+                    f"max_slots={max_slots} (keep_slots + 1); wait for retention guard cleanup before writing."
+                )
 
 
 class _CheckpointLoadResult(NamedTuple):
@@ -244,6 +360,12 @@ def save_checkpoint_with_lora(
         )
     else:
         save_checkpoint(iteration, model, optimizer, opt_param_scheduler)
+
+    if (
+        getattr(args, "allow_isolated_verification_samples", False) is True
+        or os.environ.get("Q38_RL_RUN_CLASS", "").strip() == "isolated_verification"
+    ):
+        mark_non_releasable_isolated_verification(getattr(args.backend, "save", None), iteration=iteration)
 
 
 def publish_as_release(save_dir: str) -> None:

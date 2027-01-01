@@ -39,19 +39,40 @@ def call_dynamic_filter(fn, args, samples: list[Sample | list[Sample]], **kwargs
 class MetricGatherer:
     def __init__(self):
         self._dynamic_filter_drop_reason_count = defaultdict(lambda: 0)
-        self._unfiltered_reward_sum = 0.0
-        self._unfiltered_reward_count = 0
+        self._unfiltered_rollout_reward_sum = 0.0
+        self._unfiltered_rollout_reward_count = 0
+        self._unfiltered_leaf_reward_sum = 0.0
+        self._unfiltered_leaf_reward_count = 0
+
+    @staticmethod
+    def _rollout_key(sample: Sample, position: int) -> tuple[str, int | None, int | str]:
+        meta = sample.metadata if isinstance(getattr(sample, "metadata", None), dict) else {}
+        for k in ("session_id", "campaign_id"):
+            val = meta.get(k)
+            if val is not None and str(val).strip():
+                return (k, getattr(sample, "group_index", None), str(val))
+        if getattr(sample, "rollout_id", None) is not None:
+            return ("rollout", getattr(sample, "group_index", None), sample.rollout_id)
+        if getattr(sample, "index", None) is not None:
+            return ("sample", getattr(sample, "group_index", None), sample.index)
+        return ("position", getattr(sample, "group_index", None), position)
 
     def on_group_before_dynamic_filter(self, args: argparse.Namespace, group: list) -> None:
-        for sample in _iter_group_samples(group):
+        by_rollout: dict[tuple[str, int | None, int | str], list[float]] = {}
+        for position, sample in enumerate(_iter_group_samples(group)):
             if sample.reward is None:
                 continue
             if not args.reward_key and isinstance(sample.reward, dict):
                 continue
             if (value := sample.get_reward_value(args)) is None:
                 continue
-            self._unfiltered_reward_sum += float(value)
-            self._unfiltered_reward_count += 1
+            fval = float(value)
+            self._unfiltered_leaf_reward_sum += fval
+            self._unfiltered_leaf_reward_count += 1
+            by_rollout.setdefault(self._rollout_key(sample, position), []).append(fval)
+        for vals in by_rollout.values():
+            self._unfiltered_rollout_reward_sum += sum(vals) / len(vals)
+            self._unfiltered_rollout_reward_count += 1
 
     def on_dynamic_filter_drop(self, reason: str | None):
         if not reason:
@@ -63,8 +84,14 @@ class MetricGatherer:
             f"rollout/dynamic_filter/drop_{reason}": count
             for reason, count in self._dynamic_filter_drop_reason_count.items()
         }
-        if self._unfiltered_reward_count:
-            metrics["rollout/raw_reward_unfiltered"] = self._unfiltered_reward_sum / self._unfiltered_reward_count
+        if self._unfiltered_rollout_reward_count:
+            metrics["rollout/raw_reward_unfiltered"] = (
+                self._unfiltered_rollout_reward_sum / self._unfiltered_rollout_reward_count
+            )
+        if self._unfiltered_leaf_reward_count:
+            metrics["rollout/raw_leaf_reward_unfiltered"] = (
+                self._unfiltered_leaf_reward_sum / self._unfiltered_leaf_reward_count
+            )
         return metrics
 
 

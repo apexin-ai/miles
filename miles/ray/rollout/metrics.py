@@ -180,6 +180,7 @@ def _compute_tc03_observability_metrics(
 
     raw_rewards_by_rollout: dict[tuple[str, int | None, int], list[float]] = {}
     post_rewards_by_rollout: dict[tuple[str, int | None, int], list[float]] = {}
+    raw_leaf_rewards: list[float] = []
     bench_by_rollout: dict[tuple[str, int | None, int], str] = {}
     group_by_rollout: dict[tuple[str, int | None, int], Any] = {}
     lags: list[float] = []
@@ -197,6 +198,7 @@ def _compute_tc03_observability_metrics(
         if isinstance(raw_reward, Number) and not isinstance(raw_reward, bool):
             fval = float(raw_reward)
             if math.isfinite(fval):
+                raw_leaf_rewards.append(fval)
                 raw_rewards_by_rollout.setdefault(rkey, []).append(fval)
                 if is_post:
                     post_rewards_by_rollout.setdefault(rkey, []).append(fval)
@@ -226,6 +228,12 @@ def _compute_tc03_observability_metrics(
     metrics["post_filter_sample_count"] = float(post_sample_count)
     metrics["filtered_sample_ratio"] = float(len(samples) - post_sample_count) / float(len(samples))
 
+    if raw_leaf_rewards:
+        metrics["raw_leaf_mean_reward"] = sum(raw_leaf_rewards) / len(raw_leaf_rewards)
+    if isinstance(extra.get("rollout/raw_leaf_reward_unfiltered"), Number):
+        metrics["raw_leaf_mean_reward"] = float(extra["rollout/raw_leaf_reward_unfiltered"])
+
+    # Unified rollout-deduplicated raw denominator (identical to raw_per_bench_reward/*!)
     if raw_means:
         metrics["raw_mean_reward"] = sum(raw_means.values()) / len(raw_means)
     if isinstance(extra.get("rollout/raw_reward_unfiltered"), Number):
@@ -256,7 +264,8 @@ def _compute_tc03_observability_metrics(
         if f"per_bench_reward/{bench}" not in metrics:
             metrics[f"per_bench_reward/{bench}"] = sum(vals) / len(vals)
 
-    # Rollout-deduplicated pass@1 and pass@G (e.g. pass@8) robust to Session v2 branch splitting.
+    # Explicitly named post-filter complete-group pass@1 and pass@G (e.g. post_filter_complete_group_pass@8)
+    # so it is NEVER confused with raw unfiltered 3-pack benchmark pass rate.
     group_rollouts: dict[Any, list[float]] = {}
     for rkey, rval in post_means.items():
         gidx = group_by_rollout.get(rkey)
@@ -269,7 +278,7 @@ def _compute_tc03_observability_metrics(
             if len(rvals) >= 1
         ]
         if pass1_vals:
-            metrics["pass@1"] = sum(pass1_vals) / len(pass1_vals)
+            metrics["post_filter_pass@1"] = sum(pass1_vals) / len(pass1_vals)
         n_per_prompt = int(getattr(args, "n_samples_per_prompt", 8) or 8)
         if n_per_prompt > 1:
             pass_g_vals = [
@@ -278,7 +287,7 @@ def _compute_tc03_observability_metrics(
                 if len(rvals) >= n_per_prompt
             ]
             if pass_g_vals:
-                metrics[f"pass@{n_per_prompt}"] = sum(pass_g_vals) / len(pass_g_vals)
+                metrics[f"post_filter_complete_group_pass@{n_per_prompt}"] = sum(pass_g_vals) / len(pass_g_vals)
 
     # Prefer dynamic-filter zero-std drop ratio when available; otherwise fall back to in-batch zero_std fraction.
     drop_zero_std = 0.0

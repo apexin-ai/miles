@@ -419,7 +419,13 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         entry: DataBufferInput | None,
         elapsed_s: float | None = None,
     ) -> bool:
-        """Retire a task permanently if a complete N/N group scored all >= threshold."""
+        """Retire a task permanently if a complete N/N group scored all >= threshold.
+
+        Disabled automatically whenever a TC-05 curriculum controller is active so
+        ``curriculum_pool`` (2 consecutive full groups) remains the single authority.
+        """
+        if self._curriculum_controller_path or self._curriculum_controller is not None:
+            return False
         if not self._retire_all_one_enabled or entry is None:
             return False
         if len(entry.group) != self.args.n_samples_per_prompt:
@@ -606,10 +612,13 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         if self._curriculum_controller_loader is not None:
             try:
                 ctrl = self._curriculum_controller_loader()
-                if ctrl is not None:
-                    self._curriculum_controller = ctrl
             except Exception as exc:
-                logger.warning("[ASYNC-CURRICULUM] Lazy controller resolution failed: %s", exc)
+                raise RuntimeError(
+                    f"[ASYNC-CURRICULUM] Fail-closed: MILES_CURRICULUM_CONTROLLER_PATH="
+                    f"{self._curriculum_controller_path!r} failed to resolve: {exc}"
+                ) from exc
+            if ctrl is not None:
+                self._curriculum_controller = ctrl
         return self._curriculum_controller
 
     def _advance_curriculum_step(self, step: int) -> None:
@@ -737,7 +746,12 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             if cand is not None:
                 return cand, lane
 
-        # Work-conserving fallback: prefer a duplicate short task over exceeding `long_quota`.
+        # When a TC-05 curriculum controller is bound, NEVER fall through to unconditional popleft()
+        # or data_source fallback (which would re-dispatch retired or already in-flight tasks!).
+        if self._get_curriculum_controller() is not None or self._curriculum_exhausted_reason is not None:
+            return None
+
+        # Work-conserving fallback (legacy non-curriculum mode only): prefer a duplicate short task over exceeding `long_quota`.
         for lane, q in order:
             if q:
                 return q.popleft(), lane
@@ -746,8 +760,6 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             return None
 
         # Degenerate case: dataset has zero short tasks at all.
-        if self._curriculum_exhausted_reason is not None:
-            return None
         if self._lpt_long_queue:
             return self._lpt_long_queue.popleft(), "long"
         return self.data_source.get_samples(1)[0], "short"
@@ -804,50 +816,81 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         return task
 
     def _extract_unit_reward(self, unit: Sample | list[Sample]) -> float | None:
+        verified = self._extract_verified_unit(unit)
+        return None if verified is None else verified[1]
+
+    def _extract_verified_unit(self, unit: Sample | list[Sample]) -> tuple[str, float] | None:
+        """Verify eligibility and canonical trajectory identity BEFORE counting toward partial_min_k
+        or computing any partial-group baseline (aligned with common_filters.py & sample_filters.py).
+        """
+        from miles.rollout.filter_hub.common_filters import (
+            _distinct_trajectory_key,
+            is_sample_eligible_for_group_filter,
+        )
+
         samples = unit if isinstance(unit, list) else [unit]
         if not samples:
             return None
+        tkey: str | None = None
+        rewards: list[float] = []
         for s in samples:
-            if getattr(s, "status", None) == Sample.Status.ABORTED or s.reward is None:
+            ok, fval, _reason = is_sample_eligible_for_group_filter(self.args, s)
+            if not ok or fval is None:
                 return None
-            val = s.get_reward_value(self.args)
-            if val is None:
+            k = _distinct_trajectory_key(s)
+            if k is None:
                 return None
-        return float(samples[0].get_reward_value(self.args))
+            if tkey is None:
+                tkey = k
+            rewards.append(fval)
+        if tkey is None or not rewards:
+            return None
+        return tkey, sum(rewards) / len(rewards)
 
     @staticmethod
-    def _stamp_partial_baseline(unit: Sample | list[Sample], baseline: float) -> None:
+    def _stamp_partial_baseline(unit: Sample | list[Sample], baseline: float, *, verified: bool = True) -> None:
         samples = unit if isinstance(unit, list) else [unit]
         for s in samples:
             meta = dict(s.metadata) if isinstance(s.metadata, dict) else {}
             meta["partial_group_baseline"] = float(baseline)
+            meta["partial_group_baseline_verified"] = bool(verified)
             s.metadata = meta
 
     async def _generate_group(self, prompt_group: list[Sample], *, is_long: bool = False) -> DataBufferInput | None:
         sched_cb = self._scheduler.sample_done_callback
         partial_lock = asyncio.Lock()
         partial_buf: list[tuple[int, Sample | list[Sample], float]] = []
+        partial_seen_tkeys: set[str] = set()
         partial_dispatched = False
         partial_baseline: float | None = None
-        partial_aborted = False
+        completed_units = 0
         n_total = len(prompt_group)
 
         async def _on_sample_complete(sample_idx: int, res: Sample | list[Sample]) -> None:
-            nonlocal partial_dispatched, partial_baseline, partial_aborted
+            nonlocal partial_dispatched, partial_baseline, completed_units
             if not self._partial_enabled:
                 return
             async with partial_lock:
-                rew = self._extract_unit_reward(res)
+                completed_units += 1
+                verified = self._extract_verified_unit(res)
                 if not partial_dispatched:
-                    if rew is None:
-                        partial_aborted = True
+                    if verified is None:
+                        # Infra/ineligible/anonymous sample MUST NOT count toward k or pollute baseline!
                         return
+                    tkey, rew = verified
+                    if tkey in partial_seen_tkeys:
+                        return
+                    partial_seen_tkeys.add(tkey)
                     partial_buf.append((sample_idx, res, rew))
-                    if partial_aborted or len(partial_buf) < self._partial_min_k:
+                    if len(partial_buf) < self._partial_min_k:
                         return
                     rews = [r for _, _, r in partial_buf]
-                    all_same = min(rews) == max(rews)
-                    if self._partial_wait_degen and all_same and len(partial_buf) < n_total:
+                    all_same = (max(rews) - min(rews)) <= 1e-8
+                    if self._partial_wait_degen and all_same and completed_units < n_total:
+                        return
+                    # All-same even at final unit: do NOT early-dispatch a zero-var group; let full group
+                    # fall through to _worker_loop -> _record_curriculum_outcome -> zero-var drop cleanly!
+                    if all_same:
                         return
                     partial_baseline = sum(rews) / len(rews)
                     partial_dispatched = True
@@ -856,8 +899,10 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
                     partial_buf.clear()
                     await self._output.put(DataBufferInput(prompt_group=chunk_prompts, group=chunk_group))
                 else:
-                    if partial_baseline is not None:
-                        self._stamp_partial_baseline(res, partial_baseline)
+                    # Tail sample after verified k/N dispatch: ONLY emit if tail itself passes eligibility/identity!
+                    if verified is None or partial_baseline is None:
+                        return
+                    self._stamp_partial_baseline(res, partial_baseline, verified=True)
                     await self._output.put(DataBufferInput(prompt_group=[prompt_group[sample_idx]], group=[res]))
 
         on_complete_cb = _on_sample_complete if self._partial_enabled else None

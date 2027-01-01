@@ -411,15 +411,78 @@ class TestQwen38RLPhase05(unittest.TestCase):
         self.assertIn("def assert_checkpoint_writes_allowed(", ckpt_src)
         self.assertIn("assert_checkpoint_writes_allowed(", model_src)
 
-        # Execute assert_checkpoint_writes_allowed directly on a temp dir with STOP_NEW_WRITES sentinel!
-        ckpt_ns: dict[str, Any] = {"Path": Path, "STOP_NEW_WRITES_SENTINEL": "STOP_NEW_WRITES"}
-        s_i = ckpt_src.index("def assert_checkpoint_writes_allowed(")
+        # Execute assert_checkpoint_writes_allowed directly on a temp dir with STOP_NEW_WRITES, GUARD_HEALTH.json, statvfs, and slot cap!
+        ckpt_ns: dict[str, Any] = {
+            "Path": Path,
+            "os": os,
+            "STOP_NEW_WRITES_SENTINEL": "STOP_NEW_WRITES",
+            "GUARD_HEALTH_FILENAME": "GUARD_HEALTH.json",
+            "NON_RELEASABLE_ISOLATED_MARKER": "NON_RELEASABLE_ISOLATED_VERIFICATION.json",
+        }
+        s_i = ckpt_src.index("def _resolve_existing_statvfs_target(")
         e_i = ckpt_src.index("class _CheckpointLoadResult(")
         exec(compile(ckpt_src[s_i:e_i], "checkpoint.py", "exec"), ckpt_ns)
         with tempfile.TemporaryDirectory() as tmpdir:
             sdir = Path(tmpdir) / "checkpoints"
             sdir.mkdir()
             ckpt_ns["assert_checkpoint_writes_allowed"](sdir)  # Clean -> passes
+            # Isolated verification checkpoint marker check
+            (sdir / "iter_0000001").mkdir()
+            ckpt_ns["mark_non_releasable_isolated_verification"](sdir, iteration=1)
+            self.assertTrue((sdir / "NON_RELEASABLE_ISOLATED_VERIFICATION.json").is_file())
+            self.assertTrue((sdir / "iter_0000001" / "NON_RELEASABLE_ISOLATED_VERIFICATION.json").is_file())
+            # Atomic slot cap check: 1 existing iter_* slot with MILES_CPFS_MAX_SLOTS=1 -> blocked!
+            prev_ms = os.environ.get("MILES_CPFS_MAX_SLOTS")
+            os.environ["MILES_CPFS_MAX_SLOTS"] = "1"
+            try:
+                with self.assertRaises(RuntimeError):
+                    ckpt_ns["assert_checkpoint_writes_allowed"](sdir)
+            finally:
+                if prev_ms is None:
+                    os.environ.pop("MILES_CPFS_MAX_SLOTS", None)
+                else:
+                    os.environ["MILES_CPFS_MAX_SLOTS"] = prev_ms
+            # Atomic GUARD_HEALTH.json & statvfs headroom check when MILES_CPFS_GUARD_REQUIRED=1
+            prev_gr = os.environ.get("MILES_CPFS_GUARD_REQUIRED")
+            prev_mf = os.environ.get("MILES_CPFS_MIN_FREE_TIB")
+            prev_inf = os.environ.get("MILES_CPFS_INFLIGHT_WRITE_TIB")
+            os.environ["MILES_CPFS_GUARD_REQUIRED"] = "1"
+            os.environ["MILES_CPFS_MIN_FREE_TIB"] = "0.0"
+            os.environ["MILES_CPFS_INFLIGHT_WRITE_TIB"] = "0.0"
+            try:
+                # Missing GUARD_HEALTH.json -> blocked!
+                with self.assertRaises(RuntimeError):
+                    ckpt_ns["assert_checkpoint_writes_allowed"](sdir)
+                # Stale heartbeat -> blocked!
+                (sdir / "GUARD_HEALTH.json").write_text(
+                    json.dumps({"ok": True, "aborted_unverified_retained": False, "updated_epoch": 1.0}),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(RuntimeError):
+                    ckpt_ns["assert_checkpoint_writes_allowed"](sdir)
+                # Fresh healthy heartbeat -> passes!
+                import time as _t
+                (sdir / "GUARD_HEALTH.json").write_text(
+                    json.dumps({"ok": True, "aborted_unverified_retained": False, "updated_epoch": _t.time()}),
+                    encoding="utf-8",
+                )
+                ckpt_ns["assert_checkpoint_writes_allowed"](sdir)
+                # Default 0.34 TiB inflight + 15.0 TiB floor on small /tmp -> statvfs fails closed!
+                os.environ["MILES_CPFS_INFLIGHT_WRITE_TIB"] = "0.34"
+                os.environ["MILES_CPFS_MIN_FREE_TIB"] = "15.0"
+                with self.assertRaises(RuntimeError):
+                    ckpt_ns["assert_checkpoint_writes_allowed"](sdir)
+            finally:
+                for env_k, prev_v in (
+                    ("MILES_CPFS_GUARD_REQUIRED", prev_gr),
+                    ("MILES_CPFS_MIN_FREE_TIB", prev_mf),
+                    ("MILES_CPFS_INFLIGHT_WRITE_TIB", prev_inf),
+                ):
+                    if prev_v is None:
+                        os.environ.pop(env_k, None)
+                    else:
+                        os.environ[env_k] = prev_v
+            # STOP_NEW_WRITES sentinel -> blocked!
             (sdir / "STOP_NEW_WRITES").write_text("CPFS < 15.0 TiB\n", encoding="utf-8")
             with self.assertRaises(RuntimeError):
                 ckpt_ns["assert_checkpoint_writes_allowed"](sdir)
@@ -556,15 +619,15 @@ class TestQwen38RLPhase05(unittest.TestCase):
         self.assertAlmostEqual(tc03["per_bench_reward/tb40_cpu_noweb_apr_ae"], 1.0)
         self.assertAlmostEqual(tc03["per_bench_reward/tb_science_ae"], 1.0)
         self.assertAlmostEqual(tc03["filtered_sample_ratio"], 0.2)
-        self.assertAlmostEqual(tc03["pass@1"], 0.75)
-        self.assertAlmostEqual(tc03["pass@2"], 1.0)
+        self.assertAlmostEqual(tc03["post_filter_pass@1"], 0.75)
+        self.assertAlmostEqual(tc03["post_filter_complete_group_pass@2"], 1.0)
         # 2 dropped zero-std groups out of (2 kept + 2 dropped) = 0.5
         self.assertAlmostEqual(tc03["zero_var_drop_rate"], 0.5)
         self.assertAlmostEqual(tc03["off_policy_lag"], 2.0)
         self.assertAlmostEqual(tc03["off_policy_lag_max"], 3.0)
         self.assertEqual(tc03["weight_version_observed"], 1.0)
 
-        # Verify pass@1 and pass@8 with 8 distinct rollouts (one split into 2 Session v2 segments!)
+        # Verify unified rollout-deduplicated raw_mean_reward vs raw_leaf_mean_reward AND post_filter_complete_group_pass@8!
         g8_samples = [
             _FakeSample(index=100, group_index=7, rollout_id=100, reward=1.0, metadata={"benchmark": "tb40"}),
             _FakeSample(index=101, group_index=7, rollout_id=100, reward=1.0, metadata={"benchmark": "tb40"}),  # same rollout!
@@ -573,8 +636,11 @@ class TestQwen38RLPhase05(unittest.TestCase):
             for k in range(7)
         ]
         tc03_g8 = ns["_compute_tc03_observability_metrics"](Namespace(reward_key=None, n_samples_per_prompt=8), g8_samples, {})
-        self.assertAlmostEqual(tc03_g8["pass@1"], 0.125)
-        self.assertAlmostEqual(tc03_g8["pass@8"], 1.0)
+        self.assertAlmostEqual(tc03_g8["raw_mean_reward"], 0.125)  # 1/8 per-rollout deduplicated == raw_per_bench_reward/tb40!
+        self.assertAlmostEqual(tc03_g8["raw_per_bench_reward/tb40"], 0.125)
+        self.assertAlmostEqual(tc03_g8["raw_leaf_mean_reward"], 2.0 / 9.0)  # leaf mean kept separately!
+        self.assertAlmostEqual(tc03_g8["post_filter_pass@1"], 0.125)
+        self.assertAlmostEqual(tc03_g8["post_filter_complete_group_pass@8"], 1.0)
 
         wall = ns["build_step_wall_time_metrics"](
             rollout_secs=12.5,
@@ -661,6 +727,7 @@ class TestQwen38RLPhase05(unittest.TestCase):
             "Namespace": Namespace,
             "dataclass": _dataclass,
             "math": _math,
+            "os": os,
             "Any": Any,
             "torch": types.SimpleNamespace(float64="float64", tensor=lambda vals, dtype=None: _FakeTensor(vals)),
             "FilterOutput": _FilterOutput,
@@ -671,15 +738,35 @@ class TestQwen38RLPhase05(unittest.TestCase):
         start_idx = cf_src.index("Group = list")
         exec(compile(cf_src[start_idx:], "common_filters.py", "exec"), ns)
 
-        args = Namespace(reward_key=None)
+        args = Namespace(reward_key=None, allow_isolated_verification_samples=False)
         s_ok1 = _FakeSample(index=1, rollout_id=1, reward=1.0, metadata={"has_verdict": True, "formal_training_eligible": True})
         s_ok0 = _FakeSample(index=2, rollout_id=2, reward=0.0, metadata={"has_verdict": True, "formal_training_eligible": True})
         s_infra = _FakeSample(index=3, rollout_id=3, reward=0.0, metadata={"infra_api_error": True, "has_verdict": False})
-        s_inelig = _FakeSample(index=4, rollout_id=4, reward=1.0, metadata={"has_verdict": True, "formal_training_eligible": False})
+        s_inelig = _FakeSample(index=4, rollout_id=4, reward=1.0, metadata={"has_verdict": True, "formal_training_eligible": False, "isolated_verification_only": True})
+        s_inelig0 = _FakeSample(index=6, rollout_id=6, reward=0.0, metadata={"has_verdict": True, "formal_training_eligible": False, "isolated_verification_only": True})
         s_dup1 = _FakeSample(index=5, rollout_id=1, reward=1.0, metadata={"has_verdict": True, "formal_training_eligible": True})
 
         self.assertFalse(ns["apply_aborted_filter"](args, [s_ok1, s_infra]).keep)
-        self.assertFalse(ns["apply_missing_reward_filter"](args, [s_ok1, s_inelig]).keep)
+        # Formal default STRICTLY rejects isolated_verification_only=True!
+        self.assertFalse(ns["apply_missing_reward_filter"](args, [s_inelig, s_inelig0]).keep)
+        self.assertFalse(ns["apply_reward_nonzero_std_filter"](args, [s_inelig, s_inelig0]).keep)
+        # Explicit isolated_verification channel admits isolated samples WITHOUT mutating their flags!
+        args_iso = Namespace(reward_key=None, allow_isolated_verification_samples=True)
+        prev_rc = os.environ.get("Q38_RL_RUN_CLASS")
+        os.environ["Q38_RL_RUN_CLASS"] = "isolated_verification"
+        try:
+            self.assertTrue(ns["apply_missing_reward_filter"](args_iso, [s_inelig, s_inelig0]).keep)
+            self.assertTrue(ns["apply_reward_nonzero_std_filter"](args_iso, [s_inelig, s_inelig0]).keep)
+            self.assertTrue(s_inelig.metadata["isolated_verification_only"])
+            self.assertFalse(s_inelig.metadata["formal_training_eligible"])
+            # Formal env override STILL blocks even if someone passed flag=True!
+            os.environ["Q38_RL_RUN_CLASS"] = "formal_training"
+            self.assertFalse(ns["apply_missing_reward_filter"](args_iso, [s_inelig, s_inelig0]).keep)
+        finally:
+            if prev_rc is None:
+                os.environ.pop("Q38_RL_RUN_CLASS", None)
+            else:
+                os.environ["Q38_RL_RUN_CLASS"] = prev_rc
         self.assertTrue(ns["apply_reward_nonzero_std_filter"](args, [s_ok1, s_ok0]).keep)
         # Infra/ineligible samples excluded before std check -> remaining [s_ok1, s_dup1] share rollout_id=1 -> single traj -> dropped!
         out_dup = ns["apply_reward_nonzero_std_filter"](args, [s_ok1, s_dup1, s_infra, s_inelig])
@@ -735,11 +822,16 @@ class TestQwen38RLPhase05(unittest.TestCase):
         st_idx = sf.filter_infra_and_truncated_groups(args_g8, [idx_group])
         self.assertEqual(st_idx.kept_samples, 8)
 
-        # Verify curriculum_pool hooks & bounded idle-empty stop in fully_async_rollout.py & fully_async_data_buffer.py
+        # Verify curriculum_pool hooks, no-popleft guard, verified partial baseline, isolated mode in sample_filters,
+        # and bounded idle-empty stop in fully_async_rollout.py & fully_async_data_buffer.py
         far_src = (REPO_ROOT / "miles" / "rollout" / "fully_async_rollout.py").read_text(encoding="utf-8")
         buf_src = (REPO_ROOT / "miles" / "rollout" / "fully_async_data_buffer.py").read_text(encoding="utf-8")
         self.assertIn("class CurriculumPoolExhaustedError(", far_src)
         self.assertIn("MILES_CURRICULUM_CONTROLLER_PATH", far_src)
+        self.assertIn("def _extract_verified_unit(", far_src)
+        self.assertIn('meta["partial_group_baseline_verified"] = bool(verified)', far_src)
+        self.assertIn("if self._get_curriculum_controller() is not None or self._curriculum_exhausted_reason is not None:\n            return None", far_src)
+        self.assertIn("if self._curriculum_controller_path or self._curriculum_controller is not None:\n            return False", far_src)
         self.assertIn("self._record_curriculum_outcome(prompt_group, entry.group)", far_src)
         self.assertLess(
             far_src.index("self._record_curriculum_outcome(prompt_group, entry.group)"),
@@ -749,6 +841,270 @@ class TestQwen38RLPhase05(unittest.TestCase):
         self.assertIn("self._advance_curriculum_step(", far_src)
         self.assertIn("raise CurriculumPoolExhaustedError(", far_src)
         self.assertIn("MILES_ASYNC_MAX_IDLE_EMPTY_SECS", buf_src)
+
+        # Verify sample_filters.py enforces isolated_verification separation & MILES_ASYNC_PARTIAL_GROUP_MIN_K=6!
+        import copy as _copy
+        iso_group = [
+            {"group_index": 20, "index": i, "status": "completed", "has_verdict": True, "reward": 1.0 if i < 4 else 0.0, "loss_mask": [1, 1], "metadata": {"isolated_verification_only": True, "formal_training_eligible": False}}
+            for i in range(8)
+        ]
+        # Formal default rejects isolated_verification_only=True in sample_filters.py too!
+        st_iso_formal = sf.filter_infra_and_truncated_groups(
+            Namespace(n_samples_per_prompt=8, min_valid_group_size=6, allow_isolated_verification_samples=False),
+            [_copy.deepcopy(iso_group)],
+        )
+        self.assertEqual(st_iso_formal.kept_samples, 0)
+        # Explicit isolated_verification allows 8/8 while preserving isolated flags untouched!
+        iso_copy = _copy.deepcopy(iso_group)
+        prev_rc = os.environ.get("Q38_RL_RUN_CLASS")
+        os.environ["Q38_RL_RUN_CLASS"] = "isolated_verification"
+        try:
+            st_iso_ok = sf.filter_infra_and_truncated_groups(
+                Namespace(n_samples_per_prompt=8, min_valid_group_size=6, allow_isolated_verification_samples=True),
+                [iso_copy],
+            )
+            self.assertEqual(st_iso_ok.kept_samples, 8)
+            self.assertTrue(all(d["metadata"]["isolated_verification_only"] for d in iso_copy))
+        finally:
+            if prev_rc is None:
+                os.environ.pop("Q38_RL_RUN_CLASS", None)
+            else:
+                os.environ["Q38_RL_RUN_CLASS"] = prev_rc
+
+        # MILES_ASYNC_PARTIAL_GROUP_MIN_K=6 rejects 2 unverified tail samples (2 < 6), while allowing verified tail!
+        prev_mk = os.environ.get("MILES_ASYNC_PARTIAL_GROUP_MIN_K")
+        os.environ["MILES_ASYNC_PARTIAL_GROUP_MIN_K"] = "6"
+        try:
+            unverified_tails = [
+                {"group_index": 30, "index": 0, "status": "completed", "has_verdict": True, "reward": 1.0, "loss_mask": [1, 1], "metadata": {"partial_group_baseline": 0.5}},
+                {"group_index": 30, "index": 1, "status": "completed", "has_verdict": True, "reward": 0.0, "loss_mask": [1, 1], "metadata": {"partial_group_baseline": 0.5}},
+            ]
+            st_unv = sf.filter_infra_and_truncated_groups(Namespace(n_samples_per_prompt=8), [unverified_tails])
+            self.assertEqual(st_unv.kept_samples, 0)
+
+            verified_tails = [
+                {"group_index": 31, "index": 0, "status": "completed", "has_verdict": True, "reward": 1.0, "loss_mask": [1, 1], "metadata": {"partial_group_baseline": 0.6, "partial_group_baseline_verified": True}},
+            ]
+            st_ver = sf.filter_infra_and_truncated_groups(Namespace(n_samples_per_prompt=8), [verified_tails])
+            self.assertEqual(st_ver.kept_samples, 1)
+        finally:
+            if prev_mk is None:
+                os.environ.pop("MILES_ASYNC_PARTIAL_GROUP_MIN_K", None)
+            else:
+                os.environ["MILES_ASYNC_PARTIAL_GROUP_MIN_K"] = prev_mk
+
+    # ---- 7. Direct execution of RC1 P0-2 partial-group counterexample, P0-3 LPT no-popleft, and TC-03 MetricGatherer ----
+    def test_rc1_direct_counterexamples_partial_baseline_lpt_exhausted_and_metric_gatherer(self) -> None:
+        import asyncio as _asyncio
+        from collections import defaultdict as _defaultdict, deque as _deque
+
+        # (A) MetricGatherer unified rollout-deduplicated raw denominator vs raw_leaf_reward_unfiltered
+        bt_src = (REPO_ROOT / "miles" / "rollout" / "filter_hub" / "base_types.py").read_text(encoding="utf-8")
+        bt_ns: dict[str, Any] = {
+            "argparse": types.SimpleNamespace(Namespace=Namespace),
+            "defaultdict": _defaultdict,
+            "Iterator": Any,
+            "dataclass": __import__("dataclasses").dataclass,
+            "Sample": _FakeSample,
+        }
+        s_bt = bt_src.index("class MetricGatherer:")
+        exec(compile(bt_src[s_bt:], "base_types.py", "exec"), bt_ns)
+        mg = bt_ns["MetricGatherer"]()
+        grp_split = [
+            _FakeSample(index=0, group_index=0, rollout_id=10, reward=1.0),
+            _FakeSample(index=1, group_index=0, rollout_id=10, reward=1.0),  # 2nd leaf of same positive rollout!
+        ] + [_FakeSample(index=2 + k, group_index=0, rollout_id=11 + k, reward=0.0) for k in range(7)]
+        mg.on_group_before_dynamic_filter(Namespace(reward_key=None), grp_split)
+        collected = mg.collect()
+        self.assertAlmostEqual(collected["rollout/raw_reward_unfiltered"], 1.0 / 8.0)
+        self.assertAlmostEqual(collected["rollout/raw_leaf_reward_unfiltered"], 2.0 / 9.0)
+
+        # (B) Direct execution of P0-2 [1,1,1,0,0,infra=0] counterexample (k=6, G=8):
+        # MUST NOT dispatch after 6 completions (only 5 valid < k=6) and MUST NOT cache 0.5 baseline!
+        cf_src = (REPO_ROOT / "miles" / "rollout" / "filter_hub" / "common_filters.py").read_text(encoding="utf-8")
+        import math as _math
+        cf_ns: dict[str, Any] = {
+            "Namespace": Namespace,
+            "dataclass": __import__("dataclasses").dataclass,
+            "math": _math,
+            "os": os,
+            "Any": Any,
+            "torch": types.SimpleNamespace(float64="float64"),
+            "FilterOutput": lambda **kw: types.SimpleNamespace(**kw),
+            "call_dynamic_filter": lambda fn, a, s, **kw: fn(a, s, **kw),
+            "iter_samples": lambda g: g,
+            "Sample": _FakeSample,
+        }
+        exec(compile(cf_src[cf_src.index("Group = list"):], "common_filters.py", "exec"), cf_ns)
+        fake_cf_mod = types.ModuleType("miles.rollout.filter_hub.common_filters")
+        fake_cf_mod.is_sample_eligible_for_group_filter = cf_ns["is_sample_eligible_for_group_filter"]
+        fake_cf_mod._distinct_trajectory_key = cf_ns["_distinct_trajectory_key"]
+
+        # Extract _extract_verified_unit + _stamp_partial_baseline + _generate_group callback logic via real class snippet
+        far_src = (REPO_ROOT / "miles" / "rollout" / "fully_async_rollout.py").read_text(encoding="utf-8")
+        out_puts: list[Any] = []
+
+        class _FakeOutput:
+            async def put(self, item):
+                out_puts.append(item)
+
+        class _MiniRollout:
+            def __init__(self, args):
+                self.args = args
+                self._partial_enabled = True
+                self._partial_min_k = 6
+                self._partial_wait_degen = True
+                self._output = _FakeOutput()
+                self._scheduler = types.SimpleNamespace(sample_done_callback=None)
+                self.state = types.SimpleNamespace(sampling_params={})
+                self._recorded: list[Any] = []
+
+            def _record_curriculum_outcome(self, pg, res):
+                self._recorded.append((pg, res))
+
+        # Bind exact methods from fully_async_rollout.py
+        import sys as _sys
+        orig_cf = _sys.modules.get("miles.rollout.filter_hub.common_filters")
+        _sys.modules["miles.rollout.filter_hub.common_filters"] = fake_cf_mod
+        try:
+            meth_start = far_src.index("    def _extract_unit_reward(")
+            meth_end = far_src.index("        if not DynamicPriorityConfig.from_env().enabled:")
+            # Build standalone coroutine harness executing the exact _on_sample_complete block
+            import textwrap as _tw
+            body_block = _tw.indent(
+                _tw.dedent(far_src[far_src.index("        partial_lock = asyncio.Lock()"):meth_end]),
+                "    ",
+            )
+            harness_src = (
+                "async def run_seq(self, prompt_group, seq):\n"
+                "    sched_cb = None\n"
+                + body_block
+                + "\n    for idx, res in enumerate(seq):\n"
+                + "        await _on_sample_complete(idx, res)\n"
+                + "    return partial_dispatched, partial_baseline\n"
+            )
+            exec_ns: dict[str, Any] = {
+                "asyncio": _asyncio,
+                "Sample": _FakeSample,
+                "DataBufferInput": lambda prompt_group, group: types.SimpleNamespace(prompt_group=prompt_group, group=group),
+            }
+            # Bind _extract_verified_unit and _stamp_partial_baseline onto _MiniRollout
+            ext_src = "class _Ext:\n" + far_src[meth_start:far_src.index("    async def _generate_group(")]
+            exec(compile(ext_src, "fully_async_rollout.py", "exec"), exec_ns)
+            _MiniRollout._extract_unit_reward = exec_ns["_Ext"]._extract_unit_reward
+            _MiniRollout._extract_verified_unit = exec_ns["_Ext"]._extract_verified_unit
+            _MiniRollout._stamp_partial_baseline = staticmethod(exec_ns["_Ext"]._stamp_partial_baseline)
+            exec(compile(harness_src, "fully_async_rollout.py", "exec"), exec_ns)
+
+            mr = _MiniRollout(Namespace(reward_key=None, allow_isolated_verification_samples=False))
+            pg = [_FakeSample(index=i, rollout_id=i, group_index=0) for i in range(8)]
+
+            # Case 1: [1,1,1,0,0,infra=0] (only 5 valid < k=6) -> MUST NOT dispatch early, baseline MUST remain None!
+            seq_6 = [
+                _FakeSample(index=0, rollout_id=0, reward=1.0, metadata={"has_verdict": True}),
+                _FakeSample(index=1, rollout_id=1, reward=1.0, metadata={"has_verdict": True}),
+                _FakeSample(index=2, rollout_id=2, reward=1.0, metadata={"has_verdict": True}),
+                _FakeSample(index=3, rollout_id=3, reward=0.0, metadata={"has_verdict": True}),
+                _FakeSample(index=4, rollout_id=4, reward=0.0, metadata={"has_verdict": True}),
+                _FakeSample(index=5, rollout_id=5, reward=0.0, metadata={"has_verdict": False, "infra_api_error": True}),
+            ]
+            dispatched, baseline = _asyncio.run(exec_ns["run_seq"](mr, pg, seq_6))
+            self.assertFalse(dispatched)
+            self.assertIsNone(baseline)
+            self.assertEqual(len(out_puts), 0)
+
+            # Case 2: [1,1,1,0,0,infra=0, 1(valid), 0(valid)] -> dispatches ONLY after 7th sample reaches 6 valid!
+            # Verified baseline MUST be 4/6 (NOT polluted 0.5!), and 8th tail inherits verified 4/6!
+            seq_8 = seq_6 + [
+                _FakeSample(index=6, rollout_id=6, reward=1.0, metadata={"has_verdict": True}),
+                _FakeSample(index=7, rollout_id=7, reward=0.0, metadata={"has_verdict": True}),
+            ]
+            dispatched2, baseline2 = _asyncio.run(exec_ns["run_seq"](mr, pg, seq_8))
+            self.assertTrue(dispatched2)
+            self.assertAlmostEqual(baseline2, 4.0 / 6.0)
+            self.assertEqual(len(out_puts), 2)  # 6-sample verified chunk + 1 verified tail
+            self.assertEqual(len(out_puts[0].group), 6)
+            self.assertAlmostEqual(out_puts[1].group[0].metadata["partial_group_baseline"], 4.0 / 6.0)
+            self.assertTrue(out_puts[1].group[0].metadata["partial_group_baseline_verified"])
+
+            # Case 3: All-bad group -> 0 dispatched!
+            out_puts.clear()
+            seq_bad = [_FakeSample(index=i, rollout_id=i, reward=0.0, metadata={"infra_api_error": True}) for i in range(8)]
+            d_bad, b_bad = _asyncio.run(exec_ns["run_seq"](mr, pg, seq_bad))
+            self.assertFalse(d_bad)
+            self.assertIsNone(b_bad)
+            self.assertEqual(len(out_puts), 0)
+        finally:
+            if orig_cf is None:
+                _sys.modules.pop("miles.rollout.filter_hub.common_filters", None)
+            else:
+                _sys.modules["miles.rollout.filter_hub.common_filters"] = orig_cf
+
+        # (C) Direct execution of P0-3 LPT _lpt_pick_next_group when controller returns all_retired / all_inflight
+        lpt_start = far_src.index("    def set_curriculum_controller(")
+        lpt_end = far_src.index("    def _submit_one_group(")
+        lpt_ns: dict[str, Any] = {"Any": Any, "Sample": _FakeSample, "deque": _deque, "logger": types.SimpleNamespace(warning=lambda *a, **k: None)}
+        exec(compile("class _LPT:\n" + far_src[lpt_start:lpt_end], "fully_async_rollout.py", "exec"), lpt_ns)
+
+        class _HarnessLPT(lpt_ns["_LPT"]):
+            def __init__(self, ctrl):
+                self._curriculum_controller_path = "dummy.ctrl"
+                self._curriculum_controller_loader = None
+                self._curriculum_controller = ctrl
+                self._curriculum_step = 0
+                self._curriculum_exhausted_reason = None
+                self._retire_all_one_enabled = False
+                self._retired_all_one_tasks = set()
+                self._lpt_enabled = True
+                self._lpt_dedup_inflight = True
+                self._lpt_in_flight_tasks = set()
+                self._lpt_task_meta = {}
+                self._lpt_long_task_ids = set()
+                self._retry_buffer = _deque()
+                self._lpt_long_queue = _deque()
+                self._lpt_short_queue = _deque([[_FakeSample(index=0, metadata={"bench": "b", "task_id": "t0"})]])
+                self.data_source = types.SimpleNamespace(get_samples=lambda n: [[_FakeSample(index=0, metadata={"bench": "b", "task_id": "t0"})]])
+
+            def _max_in_flight_groups(self):
+                return 2
+
+            def _lpt_long_quota(self, budget):
+                return 1
+
+            def _lpt_refill_queues(self):
+                pass
+
+            @staticmethod
+            def _group_task_id(pg):
+                m = pg[0].metadata
+                return f"{m['bench']}:{m['task_id']}"
+
+        # all_retired -> MUST return None (NO unconditional popleft!) and set _curriculum_exhausted_reason
+        ctrl_retired = types.SimpleNamespace(
+            select_next_tasks=lambda slots, in_flight=None: types.SimpleNamespace(
+                pool_exhausted=True, exhaustion_reason="all_retired", all_selected=()
+            )
+        )
+        hl_ret = _HarnessLPT(ctrl_retired)
+        self.assertIsNone(hl_ret._lpt_pick_next_group())
+        self.assertEqual(hl_ret._curriculum_exhausted_reason, "all_retired")
+
+        # all_inflight -> MUST return None (NO re-dispatch!) and keep _curriculum_exhausted_reason=None
+        ctrl_if = types.SimpleNamespace(
+            select_next_tasks=lambda slots, in_flight=None: types.SimpleNamespace(
+                pool_exhausted=True, exhaustion_reason="all_inflight", all_selected=()
+            )
+        )
+        hl_if = _HarnessLPT(ctrl_if)
+        hl_if._lpt_in_flight_tasks = {"b:t0"}
+        self.assertIsNone(hl_if._lpt_pick_next_group())
+        self.assertIsNone(hl_if._curriculum_exhausted_reason)
+
+        # Fail-closed controller init failure MUST raise RuntimeError!
+        hl_fail = _HarnessLPT(None)
+        hl_fail._curriculum_controller_loader = lambda: (_ for _ in ()).throw(ValueError("broken controller"))
+        with self.assertRaises(RuntimeError):
+            hl_fail._get_curriculum_controller()
 
 
 if __name__ == "__main__":

@@ -258,7 +258,17 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     from miles.utils.metric_utils import compute_rollout_step, namespace_metrics
     from miles.utils.tracking_utils import tracking
 
+    _raw_hard_deadline = os.environ.get("MILES_HARD_WALL_DEADLINE_EPOCH", "").strip()
+    _hard_wall_deadline_epoch = float(_raw_hard_deadline) if _raw_hard_deadline else None
+
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
+        if _hard_wall_deadline_epoch is not None and time.time() >= _hard_wall_deadline_epoch:
+            logger.warning(
+                "[HARD-WALL-DEADLINE] Remote wall deadline reached (epoch=%.1f) before rollout_id=%d; stopping cleanly.",
+                _hard_wall_deadline_epoch,
+                rollout_id,
+            )
+            break
         _t_step_start = time.perf_counter()
         step_rollout_secs = 0.0
         step_train_secs = 0.0
