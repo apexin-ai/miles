@@ -520,7 +520,7 @@ class TestQwen38RLPhase05(unittest.TestCase):
                     iteration=6,
                     is_main_rank=True,
                     broadcast_fn=lambda d: d,
-                    register_async_finalize_fn=lambda fn: (pending_callbacks.append(fn) or True),
+                    register_async_finalize_fn=lambda fn, on_error=None: (pending_callbacks.append((fn, on_error)) or True),
                 ):
                     self.assertTrue((ple_dir / "INFLIGHT_SAVE_LEASE.json").is_file())
                 # Still held after exiting context (waiting on async finalize)!
@@ -530,8 +530,110 @@ class TestQwen38RLPhase05(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     ckpt_ns["acquire_checkpoint_write_lease"](ple_dir, iteration=7)
                 # Finalize callback fires -> releases lease!
-                pending_callbacks[0]()
+                pending_callbacks[0][0]()
                 self.assertFalse((ple_dir / "INFLIGHT_SAVE_LEASE.json").exists())
+
+                # RC5 Item 5: Real ForkFreeAsyncCallsQueue async error-path tests:
+                #   (a) Async writer failure -> stops caller BEFORE releasing lease + writes STOP_NEW_WRITES (no success stamp)!
+                #   (b) Async finalize_fn failure -> releases lease + writes STOP_NEW_WRITES (no success stamp)!
+                #   (c) Registration exception while pending calls exist -> MUST KEEP lease held (never release prematurely)!
+                ac_src = (REPO_ROOT / "miles" / "backends" / "megatron_utils" / "async_ckpt.py").read_text(encoding="utf-8")
+                from typing import Callable as _Callable, Dict as _Dict, List as _List, Optional as _Optional
+                ac_ns: dict[str, Any] = {
+                    "Callable": _Callable,
+                    "Dict": _Dict,
+                    "List": _List,
+                    "Optional": _Optional,
+                    "dist": types.SimpleNamespace(is_initialized=lambda: False),
+                    "logger": types.SimpleNamespace(exception=lambda *a, **k: None),
+                    "ThreadedAsyncCaller": object,
+                }
+                q_s = ac_src.index("class ForkFreeAsyncCallsQueue:")
+                q_e = ac_src.index("def has_pending_async_save(")
+                exec(compile(ac_src[q_s:q_e], "async_ckpt.py", "exec"), ac_ns)
+
+                # (a) Writer failure path
+                from collections import namedtuple as _nt
+                _Active = _nt("_Active", ["idx", "async_caller", "async_request"])
+                q_wf = ac_ns["ForkFreeAsyncCallsQueue"]()
+                events_wf: list[str] = []
+
+                class _FailWriterCaller:
+                    def is_current_async_call_done(self, blocking, no_dist):
+                        raise RuntimeError("async writer IO error")
+
+                    def close(self, abort=False):
+                        events_wf.append(f"close_abort={abort}")
+                        # Lease MUST STILL BE HELD until after writer stops!
+                        assert (ple_dir / "INFLIGHT_SAVE_LEASE.json").is_file()
+
+                q_wf.async_calls.append(_Active(1, _FailWriterCaller(), types.SimpleNamespace(finalize_fns=[])))
+                with ckpt_ns["checkpoint_write_guard"](
+                    ple_dir,
+                    iteration=7,
+                    is_main_rank=True,
+                    broadcast_fn=lambda d: d,
+                    register_async_finalize_fn=lambda fn, on_error=None: q_wf.register_post_finalize_fn(fn, on_error=on_error),
+                    has_pending_async_save_fn=lambda: q_wf.get_num_unfinalized_calls() > 0,
+                ):
+                    pass
+                self.assertTrue((ple_dir / "INFLIGHT_SAVE_LEASE.json").is_file())
+                with self.assertRaises(RuntimeError):
+                    q_wf.maybe_finalize_async_calls(blocking=True, no_dist=True)
+                self.assertEqual(events_wf, ["close_abort=True"])
+                self.assertFalse((ple_dir / "INFLIGHT_SAVE_LEASE.json").exists())
+                self.assertTrue((ple_dir / "STOP_NEW_WRITES").is_file())
+                (ple_dir / "STOP_NEW_WRITES").unlink()
+
+                # (b) Finalize_fn failure path
+                q_ff = ac_ns["ForkFreeAsyncCallsQueue"]()
+
+                class _OkWriterCaller:
+                    def is_current_async_call_done(self, blocking, no_dist):
+                        return True
+
+                    def close(self, abort=False):
+                        pass
+
+                def _boom_finalize():
+                    raise OSError("tracker finalize failed")
+
+                q_ff.async_calls.append(
+                    _Active(2, _OkWriterCaller(), types.SimpleNamespace(finalize_fns=[_boom_finalize]))
+                )
+                with ckpt_ns["checkpoint_write_guard"](
+                    ple_dir,
+                    iteration=8,
+                    is_main_rank=True,
+                    broadcast_fn=lambda d: d,
+                    register_async_finalize_fn=lambda fn, on_error=None: q_ff.register_post_finalize_fn(fn, on_error=on_error),
+                    has_pending_async_save_fn=lambda: q_ff.get_num_unfinalized_calls() > 0,
+                ):
+                    pass
+                self.assertTrue((ple_dir / "INFLIGHT_SAVE_LEASE.json").is_file())
+                with self.assertRaises(OSError):
+                    q_ff.maybe_finalize_async_calls(blocking=True, no_dist=True)
+                self.assertFalse((ple_dir / "INFLIGHT_SAVE_LEASE.json").exists())
+                self.assertTrue((ple_dir / "STOP_NEW_WRITES").is_file())
+                (ple_dir / "STOP_NEW_WRITES").unlink()
+
+                # (c) Registration raises while pending async save exists -> MUST KEEP lease held!
+                def _boom_register(fn, on_error=None):
+                    raise RuntimeError("async queue registration failed")
+
+                with self.assertRaises(RuntimeError):
+                    with ckpt_ns["checkpoint_write_guard"](
+                        ple_dir,
+                        iteration=9,
+                        is_main_rank=True,
+                        broadcast_fn=lambda d: d,
+                        register_async_finalize_fn=_boom_register,
+                        has_pending_async_save_fn=lambda: True,
+                    ):
+                        pass
+                # Lease MUST STILL BE HELD because async writer is still pending!
+                self.assertTrue((ple_dir / "INFLIGHT_SAVE_LEASE.json").is_file())
+                ckpt_ns["release_checkpoint_write_lease"](ple_dir / "INFLIGHT_SAVE_LEASE.json")
             finally:
                 if prev_ms_ple is None:
                     os.environ.pop("MILES_CPFS_MAX_SLOTS", None)
@@ -1078,16 +1180,18 @@ class TestQwen38RLPhase05(unittest.TestCase):
         self.assertAlmostEqual(collected_single["rollout/raw_leaf_reward_unfiltered"], 2.0 / 9.0)
 
         # Add a dropped all-1 group (8/8) on the SAME bench tb40 -> BOTH global & tb40 raw MUST be 9/16,
-        # and RC4 Item 6 pre_dynamic_filter_sample_count=16 + filtered_sample_ratio=0.5!
+        # and RC4/RC5 Item 6 pre_dynamic_filter_sample_count=16, post_dynamic_filter_sample_count=8, filtered_sample_ratio=0.5!
         grp_all1 = [_FakeSample(index=20 + k, group_index=1, rollout_id=20 + k, reward=1.0, metadata={"benchmark": "tb40"}) for k in range(8)]
         mg.on_group_before_dynamic_filter(Namespace(reward_key=None), grp_all1)
+        mg.on_dynamic_filter_drop("zero_std")
         collected_both = mg.collect()
         self.assertAlmostEqual(collected_both["rollout/raw_reward_unfiltered"], 9.0 / 16.0)
         self.assertAlmostEqual(collected_both["rollout/raw_per_bench_reward_unfiltered/tb40"], 9.0 / 16.0)
         self.assertAlmostEqual(collected_both["rollout/pre_dynamic_filter_sample_count"], 16.0)
+        self.assertAlmostEqual(collected_both["rollout/post_dynamic_filter_sample_count"], 8.0)
 
-        # Verify _compute_tc03_observability_metrics consumes rollout/pre_dynamic_filter_sample_count ->
-        # pre_dynamic_filter_sample_count=16.0, post_filter_sample_count=8.0, filtered_sample_ratio=0.5!
+        # Verify _compute_tc03_observability_metrics consumes pre/post_dynamic_filter_sample_count ->
+        # pre=16.0, post_dynamic=8.0, consumed=8.0, filtered_sample_ratio=0.5!
         m_src = (REPO_ROOT / "miles" / "ray" / "rollout" / "metrics.py").read_text(encoding="utf-8")
         import math as _m_math
         import re as _m_re
@@ -1114,10 +1218,33 @@ class TestQwen38RLPhase05(unittest.TestCase):
             Namespace(reward_key=None, n_samples_per_prompt=8), kept_mixed_only, collected_both
         )
         self.assertAlmostEqual(tc03_cross["pre_dynamic_filter_sample_count"], 16.0)
+        self.assertAlmostEqual(tc03_cross["post_dynamic_filter_sample_count"], 8.0)
         self.assertAlmostEqual(tc03_cross["post_filter_sample_count"], 8.0)
+        self.assertAlmostEqual(tc03_cross["consumed_sample_count"], 8.0)
         self.assertAlmostEqual(tc03_cross["filtered_sample_ratio"], 0.5)
         self.assertAlmostEqual(tc03_cross["raw_mean_reward"], 9.0 / 16.0)
         self.assertAlmostEqual(tc03_cross["raw_per_bench_reward/tb40"], 9.0 / 16.0)
+
+        # RC5 Item 6 exact counterexample: TWO mixed groups BOTH pass dynamic filter (0 dropped),
+        # buffer backlog causes current step to consume ONLY Group 1 (8 rollouts) ->
+        # filtered_sample_ratio MUST be 0.0 (NOT misreported as 0.5!), while consumed_sample_count == 8.0!
+        mg_backlog = bt_ns["MetricGatherer"]()
+        grp_m1 = [_FakeSample(index=k, group_index=0, rollout_id=100 + k, reward=(1.0 if k < 4 else 0.0), metadata={"benchmark": "tb40"}) for k in range(8)]
+        grp_m2 = [_FakeSample(index=10 + k, group_index=1, rollout_id=200 + k, reward=(1.0 if k < 4 else 0.0), metadata={"benchmark": "tb40"}) for k in range(8)]
+        mg_backlog.on_group_before_dynamic_filter(Namespace(reward_key=None), grp_m1)
+        mg_backlog.on_group_after_dynamic_filter(kept=True)
+        mg_backlog.on_group_before_dynamic_filter(Namespace(reward_key=None), grp_m2)
+        mg_backlog.on_group_after_dynamic_filter(kept=True)
+        collected_bl = mg_backlog.collect()
+        self.assertAlmostEqual(collected_bl["rollout/pre_dynamic_filter_sample_count"], 16.0)
+        self.assertAlmostEqual(collected_bl["rollout/post_dynamic_filter_sample_count"], 16.0)
+        tc03_bl = m_ns["_compute_tc03_observability_metrics"](
+            Namespace(reward_key=None, n_samples_per_prompt=8), grp_m1, collected_bl
+        )
+        self.assertAlmostEqual(tc03_bl["pre_dynamic_filter_sample_count"], 16.0)
+        self.assertAlmostEqual(tc03_bl["post_dynamic_filter_sample_count"], 16.0)
+        self.assertAlmostEqual(tc03_bl["consumed_sample_count"], 8.0)
+        self.assertAlmostEqual(tc03_bl["filtered_sample_ratio"], 0.0)
 
         # (B) Direct execution of P0-2 [1,1,1,0,0,infra=0] counterexample (k=6, G=8):
         # MUST NOT dispatch after 6 completions (only 5 valid < k=6) and MUST NOT cache 0.5 baseline!
@@ -1329,6 +1456,32 @@ class TestQwen38RLPhase05(unittest.TestCase):
             self.assertEqual(len(out_puts), 2)
             self.assertNotIn("te-5", [s.metadata["session_id"] for s in out_puts[0].group])
             self.assertEqual(out_puts[1].group[0].metadata["session_id"], "te-7")
+
+            # Case 8 (RC5 Item 3): Exact RC4 counterexample!
+            # Outer status="completed" with metadata.exit_status="TimeLimitExceeded" or "SequenceLengthLimitExceeded"
+            # AND unmaskable loss_mask=[] / loss_mask=None(response_length=0) -> MUST NOT count toward k=6!
+            for cutoff_exit, bad_rlen, bad_mask in (
+                ("TimeLimitExceeded", 1, []),
+                ("TimeLimitExceeded", 0, None),
+                ("SequenceLengthLimitExceeded", 1, []),
+                ("SequenceLengthLimitExceeded", 0, None),
+            ):
+                out_puts.clear()
+                seq_cutoff = seq_trunc_empty_mask[:5] + [
+                    _FakeSample(
+                        index=5,
+                        rollout_id=5,
+                        status="completed",
+                        reward=0.0,
+                        response_length=bad_rlen,
+                        loss_mask=bad_mask,
+                        metadata={"has_verdict": True, "session_id": f"co-{cutoff_exit}", "exit_status": cutoff_exit},
+                    )
+                ]
+                d_co, b_co = _asyncio.run(exec_ns["run_seq"](mr, pg, seq_cutoff))
+                self.assertFalse(d_co, f"Should NOT early-dispatch for exit_status={cutoff_exit}, mask={bad_mask}")
+                self.assertIsNone(b_co)
+                self.assertEqual(len(out_puts), 0)
         finally:
             if orig_cf is None:
                 _sys.modules.pop("miles.rollout.filter_hub.common_filters", None)

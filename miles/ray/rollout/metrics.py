@@ -226,12 +226,20 @@ def _compute_tc03_observability_metrics(
 
     metrics["raw_sample_count"] = float(len(samples))
     metrics["post_filter_sample_count"] = float(post_sample_count)
+    metrics["consumed_sample_count"] = float(post_sample_count)
     pre_dyn_cnt = extra.get("rollout/pre_dynamic_filter_sample_count")
+    post_dyn_cnt = extra.get("rollout/post_dynamic_filter_sample_count")
     if isinstance(pre_dyn_cnt, Number) and not isinstance(pre_dyn_cnt, bool) and float(pre_dyn_cnt) > 0.0:
         pre_cnt_f = float(pre_dyn_cnt)
-        post_rollout_cnt = float(len(post_means)) if post_means else float(post_sample_count)
         metrics["pre_dynamic_filter_sample_count"] = pre_cnt_f
-        metrics["filtered_sample_ratio"] = max(0.0, pre_cnt_f - post_rollout_cnt) / pre_cnt_f
+        if isinstance(post_dyn_cnt, Number) and not isinstance(post_dyn_cnt, bool) and float(post_dyn_cnt) >= 0.0:
+            # Exact same-window dynamic filter ratio — strictly decoupled from async buffer backlog!
+            post_dyn_f = float(post_dyn_cnt)
+            metrics["post_dynamic_filter_sample_count"] = post_dyn_f
+            metrics["filtered_sample_ratio"] = max(0.0, pre_cnt_f - post_dyn_f) / pre_cnt_f
+        else:
+            post_rollout_cnt = float(len(post_means)) if post_means else float(post_sample_count)
+            metrics["filtered_sample_ratio"] = max(0.0, pre_cnt_f - post_rollout_cnt) / pre_cnt_f
     else:
         metrics["filtered_sample_ratio"] = float(len(samples) - post_sample_count) / float(len(samples))
 

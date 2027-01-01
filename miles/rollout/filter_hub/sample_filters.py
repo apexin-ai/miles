@@ -146,6 +146,23 @@ def _is_valid_scalar_reward(value: Any, *, min_reward: float, max_reward: float)
     return math.isfinite(fval) and (min_reward <= fval <= max_reward)
 
 
+def is_truncated_sample(sample: Any) -> bool:
+    """Authoritative side-effect-free truncation predicate shared between ``sample_filters.py``,
+    ``common_filters.py``, and ``fully_async_rollout.py``.
+
+    Covers explicit ``truncated=True``, truncated ``status`` tokens, AND Harbor/agent cutoff
+    ``metadata["exit_status"]`` values (``TimeLimitExceeded``, ``SequenceLengthLimitExceeded``).
+    """
+    if _extract_meta(sample, "truncated", False) is True:
+        return True
+    status_tokens = _normalize_status_tokens(_extract_meta(sample, "status", None))
+    if status_tokens & VALID_TRUNCATED_STATUSES:
+        return True
+    if _extract_meta(sample, "exit_status", None) in CUT_OFF_EXIT_STATUSES:
+        return True
+    return False
+
+
 def can_zero_loss_mask_on_truncated(sample: Any) -> bool:
     """Side-effect-free predicate determining whether a truncated zero-reward sample
     can safely have its ``loss_mask`` zeroed (matches ``_zero_loss_mask_on_truncated``).
@@ -357,9 +374,7 @@ def _evaluate_sample(
         counters["dropped_infra"] += 1
         return False
 
-    is_truncated = bool(_extract_meta(sample, "truncated", False) is True) or bool(
-        status_tokens & VALID_TRUNCATED_STATUSES
-    ) or bool(_extract_meta(sample, "exit_status", None) in CUT_OFF_EXIT_STATUSES)
+    is_truncated = is_truncated_sample(sample)
     is_completed = bool(status_tokens & VALID_COMPLETED_STATUSES)
     if not (is_completed or is_truncated):
         counters["dropped_invalid_status"] += 1

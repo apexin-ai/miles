@@ -41,6 +41,8 @@ class MetricGatherer:
         self._dynamic_filter_drop_reason_count = defaultdict(lambda: 0)
         self._unfiltered_rollout_reward_sum = 0.0
         self._unfiltered_rollout_reward_count = 0
+        self._post_dynamic_filter_rollout_count = 0
+        self._pending_group_rollout_count = 0
         self._unfiltered_leaf_reward_sum = 0.0
         self._unfiltered_leaf_reward_count = 0
         self._unfiltered_bench_reward_sum = defaultdict(float)
@@ -71,7 +73,13 @@ class MetricGatherer:
                 return cleaned or "unknown"
         return None
 
+    def _flush_pending_group_as_kept(self) -> None:
+        if self._pending_group_rollout_count > 0:
+            self._post_dynamic_filter_rollout_count += self._pending_group_rollout_count
+            self._pending_group_rollout_count = 0
+
     def on_group_before_dynamic_filter(self, args: argparse.Namespace, group: list) -> None:
+        self._flush_pending_group_as_kept()
         by_rollout: dict[tuple[str, int | None, int | str], list[float]] = {}
         bench_by_rollout: dict[tuple[str, int | None, int | str], str] = {}
         for position, sample in enumerate(_iter_group_samples(group)):
@@ -97,13 +105,23 @@ class MetricGatherer:
                 bkey = bench_by_rollout[rkey]
                 self._unfiltered_bench_reward_sum[bkey] += rmean
                 self._unfiltered_bench_reward_count[bkey] += 1
+        self._pending_group_rollout_count = len(by_rollout)
+
+    def on_group_after_dynamic_filter(self, kept: bool) -> None:
+        if kept:
+            self._flush_pending_group_as_kept()
+        else:
+            self._pending_group_rollout_count = 0
 
     def on_dynamic_filter_drop(self, reason: str | None):
+        if self._pending_group_rollout_count > 0:
+            self._pending_group_rollout_count = 0
         if not reason:
             return
         self._dynamic_filter_drop_reason_count[reason] += 1
 
     def collect(self):
+        self._flush_pending_group_as_kept()
         metrics = {
             f"rollout/dynamic_filter/drop_{reason}": count
             for reason, count in self._dynamic_filter_drop_reason_count.items()
@@ -113,6 +131,7 @@ class MetricGatherer:
                 self._unfiltered_rollout_reward_sum / self._unfiltered_rollout_reward_count
             )
             metrics["rollout/pre_dynamic_filter_sample_count"] = float(self._unfiltered_rollout_reward_count)
+            metrics["rollout/post_dynamic_filter_sample_count"] = float(self._post_dynamic_filter_rollout_count)
         if self._unfiltered_leaf_reward_count:
             metrics["rollout/raw_leaf_reward_unfiltered"] = (
                 self._unfiltered_leaf_reward_sum / self._unfiltered_leaf_reward_count

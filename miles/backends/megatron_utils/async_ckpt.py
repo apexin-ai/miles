@@ -651,6 +651,7 @@ class ForkFreeAsyncCallsQueue:
         self.persistent: bool = False
         self.persistent_caller = None
         self._post_finalize_fns: Dict[int, List[Callable[[], None]]] = {}
+        self._on_error_fns: Dict[int, List[Callable[[], None]]] = {}
 
     def _get_async_caller(self) -> ThreadedAsyncCaller:
         return ThreadedAsyncCaller()
@@ -667,17 +668,33 @@ class ForkFreeAsyncCallsQueue:
         self.async_calls.append(_ActiveAsyncRequest(self.call_idx, async_caller, async_request))
         return self.call_idx
 
-    def register_post_finalize_fn(self, fn: Callable[[], None]) -> bool:
-        """Attach ``fn`` to run immediately after the latest queued async save finishes finalization.
+    def register_post_finalize_fn(
+        self,
+        fn: Callable[[], None],
+        *,
+        on_error: Optional[Callable[[], None]] = None,
+    ) -> bool:
+        """Attach ``fn`` (and optional ``on_error``) to the latest queued async save.
 
-        Returns True if attached to an active async save, or False if the queue is empty (caller
-        should execute ``fn`` immediately).
+        ``fn`` runs ONLY after the async writer AND all finalize_fns succeed.
+        ``on_error`` runs ONLY if the async writer fails, finalize_fns fail, or the queue is aborted
+        (strictly AFTER ``async_caller.close(abort=True)`` confirms the writer has stopped).
+        Returns True if attached to an active async save, or False if the queue is empty.
         """
         if not self.async_calls:
             return False
         latest_idx = self.async_calls[-1].idx
         self._post_finalize_fns.setdefault(latest_idx, []).append(fn)
+        if on_error is not None:
+            self._on_error_fns.setdefault(latest_idx, []).append(on_error)
         return True
+
+    def _run_error_callbacks(self, err_fns: List[Callable[[], None]]) -> None:
+        for err_fn in err_fns:
+            try:
+                err_fn()
+            except Exception:
+                logger.exception("Error while running async checkpoint on_error callback")
 
     def maybe_finalize_async_calls(self, blocking: bool = False, no_dist: bool = False) -> List[int]:
         call_idx_finalized: List[int] = []
@@ -685,25 +702,34 @@ class ForkFreeAsyncCallsQueue:
             try:
                 next_async_done = self.async_calls[0].async_caller.is_current_async_call_done(blocking, no_dist)
             except BaseException:
-                # Fail closed: discard the failed save so finalize_fns (.metadata / latest_checkpointed_iteration.txt)
-                # and post_save hooks NEVER run on a partial/failed distcp write.
+                # Fail closed: stop writer first, discard post_finalize_fns (never publish success),
+                # then run on_error callbacks to release leases and notify guard!
                 failed_item = self.async_calls.popleft()
                 self._post_finalize_fns.pop(failed_item.idx, None)
-                failed_item.async_caller.close(abort=True)
+                err_fns = self._on_error_fns.pop(failed_item.idx, [])
+                try:
+                    failed_item.async_caller.close(abort=True)
+                finally:
+                    self._run_error_callbacks(err_fns)
                 raise
             if not next_async_done:
                 break
             call_idx, _, async_request = self.async_calls.popleft()
             post_fns = self._post_finalize_fns.pop(call_idx, [])
-            for finalize_fn in async_request.finalize_fns:
-                finalize_fn()
-            if not no_dist and dist.is_initialized():
-                ten = torch.tensor([call_idx], dtype=torch.int32, device=_dist_sync_device())
-                dist.all_reduce(ten, op=dist.ReduceOp.MAX)
-                assert int(ten.item()) == call_idx, (
-                    f"Unmatched async calls (local={call_idx}, max={int(ten.item())}). "
-                    "Not all ranks are participating in async finalization."
-                )
+            err_fns = self._on_error_fns.pop(call_idx, [])
+            try:
+                for finalize_fn in async_request.finalize_fns:
+                    finalize_fn()
+                if not no_dist and dist.is_initialized():
+                    ten = torch.tensor([call_idx], dtype=torch.int32, device=_dist_sync_device())
+                    dist.all_reduce(ten, op=dist.ReduceOp.MAX)
+                    assert int(ten.item()) == call_idx, (
+                        f"Unmatched async calls (local={call_idx}, max={int(ten.item())}). "
+                        "Not all ranks are participating in async finalization."
+                    )
+            except BaseException:
+                self._run_error_callbacks(err_fns)
+                raise
             for post_fn in post_fns:
                 post_fn()
             call_idx_finalized.append(call_idx)
@@ -717,28 +743,56 @@ class ForkFreeAsyncCallsQueue:
             self.maybe_finalize_async_calls(blocking=True)
         else:
             while self.async_calls:
-                _, caller, _ = self.async_calls.popleft()
-                caller.close(abort=True)
+                idx, caller, _ = self.async_calls.popleft()
+                self._post_finalize_fns.pop(idx, None)
+                err_fns = self._on_error_fns.pop(idx, [])
+                try:
+                    caller.close(abort=True)
+                finally:
+                    self._run_error_callbacks(err_fns)
             self._post_finalize_fns.clear()
+            self._on_error_fns.clear()
 
 
-def register_post_save_finalize_fn(fn: Callable[[], None]) -> bool:
-    """Register ``fn`` on the active Megatron async save queue if an async save is pending.
-
-    Returns True if deferred onto the pending async save, or False if no async save is pending.
-    """
+def has_pending_async_save() -> bool:
+    """Return True if Megatron's async checkpoint queue currently has unfinalized calls."""
     try:
         import megatron.training.async_utils as mt_async
     except Exception:
+        return False
+    q = getattr(mt_async, "_async_calls_queue", None)
+    if q is None:
+        return False
+    try:
+        return int(q.get_num_unfinalized_calls()) > 0
+    except Exception:
+        return True  # fail closed: assume pending if unreadable
+
+
+def register_post_save_finalize_fn(
+    fn: Callable[[], None],
+    *,
+    on_error: Optional[Callable[[], None]] = None,
+) -> bool:
+    """Register ``fn`` (and optional ``on_error``) on the active Megatron async save queue.
+
+    Returns True if attached to a pending async save, or False ONLY when no async save is pending.
+    Propagates registration errors when pending calls exist so callers NEVER release leases prematurely!
+    """
+    try:
+        import megatron.training.async_utils as mt_async
+    except ImportError:
         return False
 
     q = getattr(mt_async, "_async_calls_queue", None)
     if q is None or q.get_num_unfinalized_calls() == 0:
         return False
     if hasattr(q, "register_post_finalize_fn"):
-        return q.register_post_finalize_fn(fn)
-    # Fallback for vanilla Megatron AsyncCallsQueue: attach via side wrapper on finalize_fns list
-    # (note: AsyncRequest.finalize_fns is a mutable list inside the NamedTuple even when frozen).
+        try:
+            return bool(q.register_post_finalize_fn(fn, on_error=on_error))
+        except TypeError:
+            return bool(q.register_post_finalize_fn(fn))
+    # Fallback for vanilla Megatron AsyncCallsQueue: attach via finalize_fns list
     q.async_calls[-1].async_request.finalize_fns.append(fn)
     return True
 

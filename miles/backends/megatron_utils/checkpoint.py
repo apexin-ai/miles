@@ -336,13 +336,38 @@ def _broadcast_checkpoint_write_decision(
     return bool(local_decision[0]), str(local_decision[1])
 
 
-def _default_register_async_finalize(fn: Any) -> bool:
+def _default_register_async_finalize(fn: Any, *, on_error: Any | None = None) -> bool:
     try:
         from miles.backends.megatron_utils.async_ckpt import register_post_save_finalize_fn
-
-        return bool(register_post_save_finalize_fn(fn))
-    except Exception:  # noqa: BLE001
+    except ImportError:
         return False
+    return bool(register_post_save_finalize_fn(fn, on_error=on_error))
+
+
+def _default_has_pending_async_save() -> bool:
+    try:
+        from miles.backends.megatron_utils.async_ckpt import has_pending_async_save
+    except ImportError:
+        return False
+    return bool(has_pending_async_save())
+
+
+def _notify_guard_async_save_failed(save_dir: str | Path | None, iteration: int | None) -> None:
+    """Write ``STOP_NEW_WRITES`` sentinel on async save failure so retention guard is notified
+    and the failed unfinalized slot stays non-releasable until inspected/cleaned.
+    """
+    if not save_dir:
+        return
+    try:
+        base = Path(save_dir)
+        base.mkdir(parents=True, exist_ok=True)
+        sentinel = base / STOP_NEW_WRITES_SENTINEL
+        sentinel.write_text(
+            f"Async checkpoint save failed at iteration={iteration}; failed slot kept unfinalized.\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
 
 
 @_contextmanager
@@ -354,6 +379,7 @@ def checkpoint_write_guard(
     is_main_rank: bool = True,
     broadcast_fn: Any | None = None,
     register_async_finalize_fn: Any | None = None,
+    has_pending_async_save_fn: Any | None = None,
 ):
     """Unified save-path guard covering PLE ``before_save``, full-parameter, and LoRA saves:
       1. BEFORE any rank creates ``iter_XXXXXXX`` (including ``ple_provenance.before_save``),
@@ -361,10 +387,14 @@ def checkpoint_write_guard(
          ``INFLIGHT_SAVE_LEASE.json``, then broadcasts ``(allowed, err_msg)`` to all ranks.
       2. If running in isolated-verification mode, main rank stamps
          ``NON_RELEASABLE_ISOLATED_VERIFICATION.json`` into BOTH ``save_dir`` and
-         ``iter_XXXXXXX`` BEFORE tracker/release publication (and re-stamps on finalize).
-      3. In async-save mode, defers marker re-stamp + lease release onto Megatron's async
-         finalize callback instead of releasing prematurely in ``finally``. On exception,
-         releases the lease immediately.
+         ``iter_XXXXXXX`` BEFORE tracker/release publication (and re-stamps on success finalize).
+      3. Distinguishes three post-body outcomes on main rank:
+         (a) Synchronous (no pending async call): re-stamps isolated marker and releases lease.
+         (b) Async callback attached: attaches BOTH ``on_success`` (re-stamp + release) AND
+             ``on_error`` (notify guard via STOP_NEW_WRITES, skip success re-stamp, release lease
+             only after writer stopped).
+         (c) Callback registration raises while async calls are pending: NEVER releases lease
+             prematurely; re-raises so lease holds until async queue drains/aborts!
     """
     lease_path: Path | None = None
     isolated = is_isolated_verification_run(args)
@@ -389,26 +419,50 @@ def checkpoint_write_guard(
             release_checkpoint_write_lease(lease_path)
             raise
 
-    deferred_to_async = False
     try:
         yield lease_path
     except BaseException:
         if is_main_rank:
-            release_checkpoint_write_lease(lease_path)
+            has_pending_fn = _default_has_pending_async_save if has_pending_async_save_fn is None else has_pending_async_save_fn
+            if not has_pending_fn():
+                release_checkpoint_write_lease(lease_path)
         raise
 
     if is_main_rank:
-        def _finalize_guard() -> None:
+        def _on_success() -> None:
             try:
                 if isolated:
                     mark_non_releasable_isolated_verification(save_dir, iteration=iteration)
             finally:
                 release_checkpoint_write_lease(lease_path)
 
+        def _on_error() -> None:
+            try:
+                _notify_guard_async_save_failed(save_dir, iteration)
+            finally:
+                release_checkpoint_write_lease(lease_path)
+
         reg_fn = _default_register_async_finalize if register_async_finalize_fn is None else register_async_finalize_fn
-        deferred_to_async = bool(reg_fn(_finalize_guard))
+        has_pending_fn = _default_has_pending_async_save if has_pending_async_save_fn is None else has_pending_async_save_fn
+        try:
+            try:
+                deferred_to_async = bool(reg_fn(_on_success, on_error=_on_error))
+            except TypeError:
+                deferred_to_async = bool(reg_fn(_on_success))
+        except Exception:
+            # Fail closed: if async queue still has pending writers (or status unknown),
+            # NEVER release INFLIGHT_SAVE_LEASE.json prematurely!
+            if not has_pending_fn():
+                release_checkpoint_write_lease(lease_path)
+            raise
+
         if not deferred_to_async:
-            _finalize_guard()
+            if has_pending_fn():
+                raise RuntimeError(
+                    "Pending async checkpoint save detected but post-finalize callback was not attached; "
+                    "keeping INFLIGHT_SAVE_LEASE.json held to prevent premature release."
+                )
+            _on_success()
 
 
 def assert_checkpoint_writes_allowed(save_dir: str | Path | None) -> None:

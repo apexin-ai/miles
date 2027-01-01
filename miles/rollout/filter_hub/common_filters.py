@@ -131,11 +131,22 @@ _VALID_COMPLETED_OR_TRUNC_STATUSES = frozenset(
     {"completed", "finished", "ok", "success", "done", "truncated", "max_turns", "length_limit", "overlong"}
 )
 _TRUNCATED_STATUS_TOKENS = frozenset({"truncated", "max_turns", "length_limit", "overlong"})
-_CUT_OFF_EXIT_STATUSES = frozenset({"max_turns", "max_length", "context_length_exceeded", "token_limit"})
+_CUT_OFF_EXIT_STATUSES = frozenset(
+    {"TimeLimitExceeded", "SequenceLengthLimitExceeded", "max_turns", "max_length", "context_length_exceeded", "token_limit"}
+)
 
 
 def is_truncated_sample(sample: Any) -> bool:
-    """Side-effect-free predicate matching ``sample_filters.py`` truncation detection."""
+    """Side-effect-free predicate delegating to ``sample_filters.is_truncated_sample`` (covering
+    ``TimeLimitExceeded`` & ``SequenceLengthLimitExceeded``), with identical fallback for AST tests.
+    """
+    try:
+        from miles.rollout.filter_hub.sample_filters import is_truncated_sample as _sf_is_trunc
+
+        if _sf_is_trunc(sample):
+            return True
+    except ImportError:
+        pass
     if _sample_meta_field(sample, "truncated", False) is True:
         return True
     st_tokens = _status_tokens(_sample_meta_field(sample, "status", None))

@@ -228,6 +228,7 @@ class DefaultDataBuffer(DataBuffer):
                 args=self._args, samples=input.prompt_group, reason="dynamic_filter"
             )
             return False
+        self._metric_gatherer.on_group_after_dynamic_filter(kept=True)
         return True
 
     async def get(self, *, num_groups: int, current_version: int | None = None, **_) -> list[DataBufferInput]:
