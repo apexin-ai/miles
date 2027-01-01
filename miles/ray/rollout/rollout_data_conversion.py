@@ -14,12 +14,17 @@ def postprocess_rollout_data(
     args: Any, data: list[Any], train_parallel_config: TrainParallelConfig | None
 ) -> tuple[list[Sample], dict[str, Any]]:
     metadata = {}
+    if not data:
+        return [], metadata
 
     validate_compact_rollout_ids(data)
 
     # flatten the data if it is a list of lists
-    while isinstance(data[0], list):
+    while data and isinstance(data[0], list):
         data = list(itertools.chain.from_iterable(data))
+
+    if not data:
+        return [], metadata
 
     # Compact rollouts must not be trimmed by sample count; the schedule drops
     # whole trailing rollouts instead.

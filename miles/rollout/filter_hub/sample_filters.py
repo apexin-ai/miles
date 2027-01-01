@@ -206,6 +206,46 @@ def _distinct_rollout_key(sample: Any) -> tuple[str, Any]:
     return ("id", id(sample))
 
 
+def _mark_sample_excluded_in_place(sample: Any, *, reason: str) -> None:
+    """Exclude *sample* from both group reward normalization AND policy loss while preserving its batch slot.
+
+    Used in fixed ``global_batch_size`` mode so dropping 1 infra sample out of 128 does NOT shrink
+    the batch to 127 and crash fixed-GBS divisibility, while guaranteeing:
+      - ``metadata["exclude_from_group_norm"] = True`` (skipped by ``_normalize_rewards_by_rollout``)
+      - ``remove_sample = True`` + zeroed ``loss_mask`` (zero policy gradient & zero loss tokens)
+      - safe finite scalar ``reward = 0.0`` (prevents ``None``/``NaN`` crashes in downstream readers)
+    """
+    if isinstance(sample, dict):
+        meta = sample.setdefault("metadata", {})
+        if isinstance(meta, dict):
+            meta["exclude_from_group_norm"] = True
+            meta["filter_exclude_reason"] = reason
+        sample["remove_sample"] = True
+        sample["reward"] = 0.0
+        mask = sample.get("loss_mask")
+        if isinstance(mask, list) and mask:
+            sample["loss_mask"] = [0] * len(mask)
+        else:
+            resp_len = int(sample.get("response_length", 1) or 1)
+            sample["loss_mask"] = [0] * max(1, resp_len)
+        return
+
+    if sample.metadata is None:
+        sample.metadata = {}
+    sample.metadata["exclude_from_group_norm"] = True
+    sample.metadata["filter_exclude_reason"] = reason
+    sample.remove_sample = True
+    sample.reward = 0.0
+    if not getattr(sample, "tokens", None):
+        sample.tokens = [0, 0]
+        sample.response_length = 1
+    resp_len = int(getattr(sample, "response_length", 0) or 0)
+    if resp_len <= 0:
+        resp_len = 1
+        sample.response_length = 1
+    sample.loss_mask = [0] * resp_len
+
+
 def _prune_dropped_groups(item: Any, dropped_group_keys: set[tuple[str, Any]], top_idx: int) -> Any | None:
     if not isinstance(item, list):
         return None if _prompt_group_key(item, top_idx) in dropped_group_keys else item
@@ -329,6 +369,14 @@ def filter_infra_and_truncated_groups(args: Namespace | None, data: list[Any]) -
     n_per_prompt = int(getattr(args, "n_samples_per_prompt", 1) or 1) if args is not None else 1
     default_min_group = 2 if n_per_prompt > 1 else 1
     min_group_size = int(getattr(args, "min_valid_group_size", default_min_group)) if args is not None else 1
+    # In fixed global_batch_size mode (use_dynamic_global_batch_size=False and global_batch_size set),
+    # preserve batch slots via exclude_from_group_norm + remove_sample + zero loss_mask so dropping
+    # 1 infra sample out of 128 does NOT shrink the batch to 127 and crash fixed-GBS divisibility!
+    preserve_fixed_slots = bool(
+        args is not None
+        and not getattr(args, "use_dynamic_global_batch_size", False)
+        and getattr(args, "global_batch_size", None) is not None
+    )
 
     counters = {
         "total_samples": 0,
@@ -345,29 +393,89 @@ def filter_infra_and_truncated_groups(args: Namespace | None, data: list[Any]) -
     if not data:
         return PreGroupFilterStats(**counters)
 
-    # Flat layout: list[Sample]
-    if all(_is_sample_leaf(x) for x in data):
-        kept_flat = [
-            x
-            for x in data
-            if _evaluate_sample(args, x, min_reward=min_reward, max_reward=max_reward, counters=counters)
-        ]
-        data[:] = kept_flat
+    if preserve_fixed_slots:
+        # Fixed-GBS mode: evaluate every leaf in place, mark invalid leaves excluded from both
+        # group normalization and loss without shrinking `len(data)`. If any sibling sharing the
+        # same rollout_id fails validation, exclude the entire rollout so no half-corrupt rollout survives.
+        failed_rollout_keys: set[tuple[tuple[str, Any], tuple[str, Any]]] = set()
+        valid_rollouts_by_group: dict[tuple[str, Any], set[tuple[str, Any]]] = {}
+        valid_leaves_by_group: dict[tuple[str, Any], list[Any]] = {}
+        for top_idx, item in enumerate(data):
+            for leaf in _iter_leaf_samples(item):
+                gkey = _prompt_group_key(leaf, top_idx)
+                rkey = _distinct_rollout_key(leaf)
+                if _evaluate_sample(args, leaf, min_reward=min_reward, max_reward=max_reward, counters=counters):
+                    valid_rollouts_by_group.setdefault(gkey, set()).add(rkey)
+                    valid_leaves_by_group.setdefault(gkey, []).append(leaf)
+                else:
+                    failed_rollout_keys.add((gkey, rkey))
+                    _mark_sample_excluded_in_place(leaf, reason="invalid_or_infra")
+
+        # Propagate rollout-level failure to sibling segments sharing the same (gkey, rkey)
+        if failed_rollout_keys:
+            for gkey, leaves in list(valid_leaves_by_group.items()):
+                surviving = []
+                for leaf in leaves:
+                    rkey = _distinct_rollout_key(leaf)
+                    if (gkey, rkey) in failed_rollout_keys:
+                        counters["kept_samples"] -= 1
+                        valid_rollouts_by_group.get(gkey, set()).discard(rkey)
+                        _mark_sample_excluded_in_place(leaf, reason="sibling_branch_failed")
+                    else:
+                        surviving.append(leaf)
+                valid_leaves_by_group[gkey] = surviving
+
+        for gkey, valid_leaves in valid_leaves_by_group.items():
+            if len(valid_rollouts_by_group.get(gkey, ())) < min_group_size:
+                if valid_leaves:
+                    counters["dropped_undersized_groups"] += 1
+                    counters["kept_samples"] -= len(valid_leaves)
+                    for leaf in valid_leaves:
+                        _mark_sample_excluded_in_place(leaf, reason="undersized_group")
     else:
-        # Grouped / branch-nested layout: supports [[Sample, ...]], [[[Sample], ...]],
-        # and G=8 single-sample-branch layouts [[[s0]], ..., [[s7]]] sharing group_index.
-        # Pass 1: recursively filter invalid/infra samples while preserving structure.
+        # Dynamic / physical-drop mode: handles flat [Sample], grouped [[Sample]],
+        # and branch-nested [[[s0]], ..., [[s7]]] uniformly with prompt-group min_group_size
+        # and rollout-level sibling consistency.
+        failed_rollout_keys = set()
         pass1_items: list[tuple[int, Any]] = []
         for top_idx, item in enumerate(data):
+            for leaf in _iter_leaf_samples(item):
+                # Track rollout keys before recursive pruning so bad sibling invalidates whole rollout
+                pass
             res = _filter_branch_or_sample(
                 args, item, min_reward=min_reward, max_reward=max_reward, counters=counters
             )
+            # Identify any rollout_id that had a leaf fail in this top_idx
+            kept_ids = {id(l) for l in (_iter_leaf_samples(res) if res is not None else ())}
+            for leaf in _iter_leaf_samples(item):
+                if id(leaf) not in kept_ids:
+                    failed_rollout_keys.add((_prompt_group_key(leaf, top_idx), _distinct_rollout_key(leaf)))
             if res is not None:
                 pass1_items.append((top_idx, res))
 
-        # Pass 2: count distinct valid rollouts per prompt group across all branches,
-        # so single-sample branches [[[s0]], ..., [[s7]]] aggregate under their prompt group
-        # instead of being dropped individually as size-1 branches!
+        # Remove surviving sibling segments of any partially-failed rollout
+        def _strip_failed_rollouts(node: Any, top_idx: int) -> Any | None:
+            if not isinstance(node, list):
+                if (_prompt_group_key(node, top_idx), _distinct_rollout_key(node)) in failed_rollout_keys:
+                    counters["kept_samples"] -= 1
+                    return None
+                return node
+            kept_n = []
+            for ch in node:
+                r = _strip_failed_rollouts(ch, top_idx)
+                if r is not None:
+                    kept_n.append(r)
+            return kept_n if kept_n else None
+
+        if failed_rollout_keys:
+            cleaned_pass1: list[tuple[int, Any]] = []
+            for top_idx, item in pass1_items:
+                cleaned = _strip_failed_rollouts(item, top_idx)
+                if cleaned is not None:
+                    cleaned_pass1.append((top_idx, cleaned))
+            pass1_items = cleaned_pass1
+
+        # Pass 2: count distinct valid rollouts per prompt group across all branches (also applies to flat lists!).
         rollouts_by_group: dict[tuple[str, Any], set[tuple[str, Any]]] = {}
         leaves_by_group: dict[tuple[str, Any], int] = {}
         for top_idx, item in pass1_items:

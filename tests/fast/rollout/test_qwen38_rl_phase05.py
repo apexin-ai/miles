@@ -62,6 +62,10 @@ class _FakeSample:
     remove_sample: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
     rollout_log_probs: list[float] | None = None
+    rollout_topk_token_ids: list[Any] | None = None
+    rollout_topk_log_probs: list[Any] | None = None
+    rollout_sampling_mask: Any = None
+    rollout_store_plan: Any = None
     teacher_log_probs: list[float] | None = None
     opd_reverse_kl: list[float] | None = None
     rollout_routed_experts: list[Any] | None = None
@@ -214,6 +218,7 @@ class TestQwen38RLPhase05(unittest.TestCase):
         self.assertIn('QWEN4_EXP_V4 = "qwen4exp_v4"', src)
         self.assertIn("class Qwen4ExpV4TITOTokenizer", src)
         self.assertIn('template="qwen3.8_decide_v4_fixed.jinja"', src)
+        self.assertIn('request_args.pop("reasoning_effort", None)', src)
         self.assertIn('kwargs.pop("reasoning_effort", None)', src)
 
         # Verify V19 E09 real </think> token ID is 248069 (NOT DSv4.1 128822) and loss_mask spans response
@@ -242,16 +247,61 @@ class TestQwen38RLPhase05(unittest.TestCase):
                 metadata=meta,
             )
 
-        # Case A: Flat list[Sample]
+        # Case A: Flat list[Sample] obeys min_valid_group_size too!
+        args_flat_min1 = Namespace(n_samples_per_prompt=1, min_valid_group_size=1, min_valid_reward=0.0, max_valid_reward=1.0)
         flat = [mk(1, reward=1.0), mk(2, reward=0.0, infra=True), mk(3, reward=1.0, has_verdict=None)]
-        st_flat = sf.filter_infra_and_truncated_groups(args, flat)
+        st_flat = sf.filter_infra_and_truncated_groups(args_flat_min1, flat)
         self.assertEqual([s.index for s in flat], [1])
         self.assertEqual(st_flat.dropped_infra, 1)
         self.assertEqual(st_flat.dropped_no_verdict, 1)
 
+        # Flat single sample with min_valid_group_size=2 MUST be dropped
+        flat_under = [mk(1, reward=1.0)]
+        st_fu = sf.filter_infra_and_truncated_groups(args, flat_under)
+        self.assertEqual(flat_under, [])
+        self.assertEqual(st_fu.dropped_undersized_groups, 1)
+
+        # Case A2 (RL-REV-CX-P05 P0-3): Fixed GBS=128 (16x8) with 1 infra failure keeps len==128!
+        args_fixed_gbs = Namespace(
+            n_samples_per_prompt=8,
+            min_valid_group_size=6,
+            global_batch_size=128,
+            use_dynamic_global_batch_size=False,
+        )
+        batch_128 = []
+        for g in range(16):
+            grp = []
+            for k in range(8):
+                s = mk(g * 8 + k, reward=float(k % 2), infra=(g == 0 and k == 0))
+                s.group_index = g
+                grp.append(s)
+            batch_128.append(grp)
+        st_128 = sf.filter_infra_and_truncated_groups(args_fixed_gbs, batch_128)
+        flat_128 = [s for grp in batch_128 for s in grp]
+        self.assertEqual(len(flat_128), 128)  # Fixed GBS preserved!
+        self.assertEqual(st_128.dropped_infra, 1)
+        self.assertEqual(st_128.kept_samples, 127)
+        self.assertTrue(flat_128[0].remove_sample)
+        self.assertTrue(flat_128[0].metadata["exclude_from_group_norm"])
+        self.assertEqual(flat_128[0].loss_mask, [0, 0])
+        self.assertFalse(flat_128[1].remove_sample)
+
+        # Case A3: Sibling branch sharing rollout_id with a failed branch is also excluded!
+        s_sib_ok = mk(501, reward=1.0)
+        s_sib_ok.group_index = 50
+        s_sib_ok.rollout_id = 9001
+        s_sib_bad = mk(502, reward=0.0, infra=True)
+        s_sib_bad.group_index = 50
+        s_sib_bad.rollout_id = 9001
+        s_other = mk(503, reward=0.0)
+        s_other.group_index = 50
+        s_other.rollout_id = 9002
+        sib_data = [[s_sib_ok, s_sib_bad, s_other]]
+        sf.filter_infra_and_truncated_groups(args_min1 := Namespace(n_samples_per_prompt=1, min_valid_group_size=1), sib_data)
+        self.assertEqual([s.index for s in sib_data[0]], [503])
+
         # Case B: Standard grouped [[Sample, ...]] (RL-REV-CX R4 P1-1 regression!)
         # Single valid sample inside [[sample]] with min_valid_group_size=1 MUST be kept (not misclassified as dropped_no_verdict!)
-        args_min1 = Namespace(n_samples_per_prompt=1, min_valid_group_size=1)
         single_grouped = [[mk(10, reward=1.0)]]
         st_sg = sf.filter_infra_and_truncated_groups(args_min1, single_grouped)
         self.assertEqual(len(single_grouped), 1)
@@ -349,8 +399,30 @@ class TestQwen38RLPhase05(unittest.TestCase):
         self.assertIn("def enforce_max_train_seq_len(", conv_src)
         self.assertIn("enforce_max_train_seq_len(args, samples)", conv_src)
         self.assertIn("def _is_excluded_from_group_norm(", conv_src)
+        self.assertIn('"max_train_seq_len",', conv_src)  # Verified preserved in _package_shards!
         self.assertIn("max_train_seq_len: A[", data_cfg_src)
         self.assertIn("Final padded microbatch sequence length", rollout_src)
+
+        # Verify empty-batch guard in rollout_data_conversion.py and STOP_NEW_WRITES consumer in checkpoint.py & train_async.py
+        rdc_src = (REPO_ROOT / "miles" / "ray" / "rollout" / "rollout_data_conversion.py").read_text(encoding="utf-8")
+        ckpt_src = (REPO_ROOT / "miles" / "backends" / "megatron_utils" / "checkpoint.py").read_text(encoding="utf-8")
+        model_src = (REPO_ROOT / "miles" / "backends" / "megatron_utils" / "model.py").read_text(encoding="utf-8")
+        self.assertIn("if not data:\n        return [], metadata", rdc_src)
+        self.assertIn("def assert_checkpoint_writes_allowed(", ckpt_src)
+        self.assertIn("assert_checkpoint_writes_allowed(", model_src)
+
+        # Execute assert_checkpoint_writes_allowed directly on a temp dir with STOP_NEW_WRITES sentinel!
+        ckpt_ns: dict[str, Any] = {"Path": Path, "STOP_NEW_WRITES_SENTINEL": "STOP_NEW_WRITES"}
+        s_i = ckpt_src.index("def assert_checkpoint_writes_allowed(")
+        e_i = ckpt_src.index("class _CheckpointLoadResult(")
+        exec(compile(ckpt_src[s_i:e_i], "checkpoint.py", "exec"), ckpt_ns)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sdir = Path(tmpdir) / "checkpoints"
+            sdir.mkdir()
+            ckpt_ns["assert_checkpoint_writes_allowed"](sdir)  # Clean -> passes
+            (sdir / "STOP_NEW_WRITES").write_text("CPFS < 15.0 TiB\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                ckpt_ns["assert_checkpoint_writes_allowed"](sdir)
 
         # Execute the exact enforce_max_train_seq_len logic directly via AST/exec on isolated namespace
         ns: dict[str, Any] = {"logger": types.SimpleNamespace(warning=lambda *a, **k: None), "Any": Any, "Sample": _FakeSample}
@@ -374,7 +446,12 @@ class TestQwen38RLPhase05(unittest.TestCase):
             response_length=2000,
             loss_mask=[1] * 2000,
             rollout_log_probs=[-0.1] * 2000,
+            rollout_topk_token_ids=[[1, 2]] * 2000,
+            rollout_topk_log_probs=[[-0.1, -0.2]] * 2000,
+            rollout_sampling_mask={"dummy": True},
+            rollout_store_plan={"dummy": True},
             rollout_routed_experts=list(range(131072)),
+            weight_versions=[{"v": 1}],
             reward=0.0,
         )
         s_huge_prompt = _FakeSample(
@@ -396,6 +473,11 @@ class TestQwen38RLPhase05(unittest.TestCase):
         self.assertEqual(len(s_over.loss_mask or []), s_over.response_length)
         self.assertEqual(sum(s_over.loss_mask or []), 0)
         self.assertEqual(len(s_over.rollout_log_probs or []), s_over.response_length)
+        self.assertEqual(len(s_over.rollout_topk_token_ids or []), s_over.response_length)
+        self.assertEqual(len(s_over.rollout_topk_log_probs or []), s_over.response_length)
+        self.assertIsNone(s_over.rollout_sampling_mask)
+        self.assertIsNone(s_over.rollout_store_plan)
+        self.assertEqual(s_over.weight_versions, [])
         self.assertEqual(len(s_over.rollout_routed_experts or []), len(s_over.tokens) - 1)
         self.assertTrue(s_over.metadata["exceeded_max_train_seq_len"])
         self.assertEqual(s_over.reward, 0.0)  # Group reward preserved!
@@ -467,11 +549,23 @@ class TestQwen38RLPhase05(unittest.TestCase):
         self.assertAlmostEqual(tc03["off_policy_lag"], 2.0)
         self.assertAlmostEqual(tc03["off_policy_lag_max"], 3.0)
 
-        wall = ns["build_step_wall_time_metrics"](rollout_secs=12.5, train_secs=7.0, sync_secs=2.5, save_secs=1.0)
-        self.assertAlmostEqual(wall["perf/step_wall_time"], 23.0)
+        wall = ns["build_step_wall_time_metrics"](
+            rollout_secs=12.5, train_secs=7.0, sync_secs=2.5, save_secs=1.0, total_wall_secs=25.0
+        )
+        self.assertAlmostEqual(wall["perf/step_wall_time"], 25.0)
+        self.assertAlmostEqual(wall["perf/step_overhead_time"], 2.0)
         self.assertAlmostEqual(wall["perf/step_rollout_time"], 12.5)
         self.assertAlmostEqual(wall["perf/step_train_time"], 7.0)
         self.assertAlmostEqual(wall["perf/step_sync_time"], 2.5)
+
+        # Unobserved lag MUST emit off_policy_lag_observed=0.0 instead of fabricating lag=0.0
+        tc03_nolag = ns["_compute_tc03_observability_metrics"](
+            Namespace(reward_key=None),
+            [_FakeSample(index=99, group_index=0, reward=1.0, metadata={"benchmark": "tb_science_ae"})],
+            {},
+        )
+        self.assertEqual(tc03_nolag["off_policy_lag_observed"], 0.0)
+        self.assertNotIn("off_policy_lag", tc03_nolag)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             jpath = Path(tmpdir) / "metrics.jsonl"
@@ -488,7 +582,7 @@ class TestQwen38RLPhase05(unittest.TestCase):
             self.assertEqual(len(lines), 1)
             loaded = json.loads(lines[0])
             self.assertAlmostEqual(loaded["mean_reward"], 0.75)
-            self.assertAlmostEqual(loaded["perf/step_wall_time"], 23.0)
+            self.assertAlmostEqual(loaded["perf/step_wall_time"], 25.0)
 
 
 if __name__ == "__main__":

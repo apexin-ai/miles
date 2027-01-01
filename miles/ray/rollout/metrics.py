@@ -176,9 +176,13 @@ def _compute_tc03_observability_metrics(
                 if (plag := getattr(call, "prefill_lag", None)) is not None:
                     lags.append(float(plag))
 
+    extra = rollout_extra_metrics or {}
     rollout_means = {rkey: sum(vals) / len(vals) for rkey, vals in rewards_by_rollout.items() if vals}
     if rollout_means:
         metrics["mean_reward"] = sum(rollout_means.values()) / len(rollout_means)
+        metrics["raw_mean_reward"] = metrics["mean_reward"]
+    if isinstance(extra.get("rollout/raw_reward_unfiltered"), Number):
+        metrics["raw_mean_reward"] = float(extra["rollout/raw_reward_unfiltered"])
 
     per_bench: dict[str, list[float]] = {}
     for rkey, rval in rollout_means.items():
@@ -187,7 +191,6 @@ def _compute_tc03_observability_metrics(
     for bench, vals in sorted(per_bench.items()):
         metrics[f"per_bench_reward/{bench}"] = sum(vals) / len(vals)
 
-    extra = rollout_extra_metrics or {}
     # Prefer dynamic-filter zero-std drop ratio when available; otherwise fall back to in-batch zero_std fraction.
     drop_zero_std = 0.0
     for k, v in extra.items():
@@ -203,12 +206,13 @@ def _compute_tc03_observability_metrics(
     if lags:
         metrics["off_policy_lag"] = sum(lags) / len(lags)
         metrics["off_policy_lag_max"] = max(lags)
+        metrics["off_policy_lag_observed"] = 1.0
     elif isinstance(extra.get("off_policy_lag"), Number):
         metrics["off_policy_lag"] = float(extra["off_policy_lag"])
         metrics["off_policy_lag_max"] = float(extra.get("off_policy_lag_max", extra["off_policy_lag"]))
+        metrics["off_policy_lag_observed"] = 1.0
     else:
-        metrics["off_policy_lag"] = 0.0
-        metrics["off_policy_lag_max"] = 0.0
+        metrics["off_policy_lag_observed"] = 0.0
 
     return metrics
 
@@ -219,18 +223,22 @@ def build_step_wall_time_metrics(
     train_secs: float,
     sync_secs: float,
     save_secs: float = 0.0,
+    total_wall_secs: float | None = None,
 ) -> dict[str, float]:
-    """Build TC-03 per-step wall-clock breakdown metrics (rollout / train / sync / save)."""
+    """Build TC-03 per-step wall-clock breakdown metrics (rollout / train / sync / save / overhead / total)."""
     r_s = max(0.0, float(rollout_secs))
     t_s = max(0.0, float(train_secs))
     s_s = max(0.0, float(sync_secs))
     sv_s = max(0.0, float(save_secs))
+    parts_sum = r_s + t_s + s_s + sv_s
+    wall = max(parts_sum, float(total_wall_secs)) if total_wall_secs is not None else parts_sum
     return {
-        "perf/step_wall_time": r_s + t_s + s_s + sv_s,
+        "perf/step_wall_time": wall,
         "perf/step_rollout_time": r_s,
         "perf/step_train_time": t_s,
         "perf/step_sync_time": s_s,
         "perf/step_save_time": sv_s,
+        "perf/step_overhead_time": max(0.0, wall - parts_sum),
     }
 
 

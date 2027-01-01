@@ -115,7 +115,34 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["save_checkpoint", "save_checkpoint_with_lora", "load_checkpoint"]
+__all__ = ["assert_checkpoint_writes_allowed", "save_checkpoint", "save_checkpoint_with_lora", "load_checkpoint"]
+
+STOP_NEW_WRITES_SENTINEL = "STOP_NEW_WRITES"
+
+
+def assert_checkpoint_writes_allowed(save_dir: str | Path | None) -> None:
+    """Fail-closed CPFS guard consumed by Miles prior to writing any checkpoint bytes.
+
+    If ``checkpoint_retention_guard.py`` (or an operator) placed a ``STOP_NEW_WRITES``
+    sentinel inside ``save_dir`` or its immediate parent directory (e.g. when CPFS headroom
+    drops below 15.0 TiB or ``statvfs`` fails), raise ``RuntimeError`` immediately before
+    invoking Megatron ``save_checkpoint`` or LoRA save.
+    """
+    if not save_dir:
+        return
+    base = Path(save_dir)
+    for candidate in (base / STOP_NEW_WRITES_SENTINEL, base.parent / STOP_NEW_WRITES_SENTINEL):
+        if candidate.exists() or candidate.is_symlink():
+            detail = ""
+            try:
+                if candidate.is_file() and not candidate.is_symlink():
+                    detail = candidate.read_text(encoding="utf-8").strip()
+            except OSError:
+                detail = "<unreadable sentinel>"
+            raise RuntimeError(
+                f"CPFS STOP_NEW_WRITES sentinel active at {candidate} ({detail}); "
+                "refusing checkpoint write to protect CPFS 15.0 TiB hard floor."
+            )
 
 
 class _CheckpointLoadResult(NamedTuple):
@@ -198,6 +225,7 @@ def save_checkpoint_with_lora(
     publisher: SnapshotPublisher | None = None,
 ):
     """Extended save that handles LoRA adapters separately."""
+    assert_checkpoint_writes_allowed(getattr(args.backend, "save", None))
 
     if is_lora_model(model):
         assert (

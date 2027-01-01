@@ -490,6 +490,8 @@ class Qwen4ExpV4TITOTokenizer(Qwen3TITOTokenizer):
         turn_args: dict[str, Any] | None,
     ) -> None:
         super().resolve_template_kwargs(request_args, request_source=request_source, turn_args=turn_args)
+        # Strip reasoning_effort at BOTH top-level and nested chat_template_kwargs (decide-v4 has no effort injection).
+        request_args.pop("reasoning_effort", None)
         kwargs = request_args.get("chat_template_kwargs")
         if isinstance(kwargs, dict):
             kwargs.pop("reasoning_effort", None)

@@ -922,15 +922,16 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
 
             data.append(entry.group)
 
-        sample = first_sample(data[-1])
-        logger.info(
-            "Finish rollout: text_preview=%s, label=%s, reward_summary=%s",
-            sample_text_preview(sample),
-            str(sample.label)[:100],
-            reward_log_summary(sample.reward),
-        )
+        if data:
+            sample = first_sample(data[-1])
+            logger.info(
+                "Finish rollout: text_preview=%s, label=%s, reward_summary=%s",
+                sample_text_preview(sample),
+                str(sample.label)[:100],
+                reward_log_summary(sample.reward),
+            )
 
-        data.sort(key=lambda group: first_sample(group).index)
+            data.sort(key=lambda group: first_sample(group).index)
 
         before_filter = SampleOwnershipRecorder.flatten_samples(data)
         if self._sample_filter is not None:

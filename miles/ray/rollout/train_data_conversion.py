@@ -140,11 +140,23 @@ def enforce_max_train_seq_len(
                 else:
                     setattr(sample, field_name, list(arr) + [0.0] * (new_r - len(arr)))
 
+        for topk_field in ("rollout_topk_token_ids", "rollout_topk_log_probs"):
+            arr = getattr(sample, topk_field, None)
+            if arr is not None and len(arr) > new_r:
+                setattr(sample, topk_field, arr[:new_r])
+
         new_t_minus_1 = max(0, len(sample.tokens) - 1)
         for replay_field in ("rollout_routed_experts", "rollout_indexer_topk"):
             arr = getattr(sample, replay_field, None)
             if arr is not None and len(arr) > new_t_minus_1:
                 setattr(sample, replay_field, arr[:new_t_minus_1])
+
+        # Clear auxiliary structures whose offsets cannot be safely sliced in-place (sample is already zero-loss masked).
+        for unslicable in ("rollout_sampling_mask", "rollout_store_plan"):
+            if getattr(sample, unslicable, None) is not None:
+                setattr(sample, unslicable, None)
+        if getattr(sample, "weight_versions", None):
+            sample.weight_versions = []
 
     if clamped:
         logger.warning(
@@ -160,8 +172,22 @@ def enforce_max_train_seq_len(
 
 
 def _is_excluded_from_group_norm(sample: Sample) -> bool:
+    import math as _math
+
     meta = sample.metadata if isinstance(sample.metadata, dict) else {}
-    return bool(meta.get("infra_api_error") is True or meta.get("exclude_from_group_norm") is True)
+    if meta.get("infra_api_error") is True or meta.get("exclude_from_group_norm") is True:
+        return True
+    if "has_verdict" in meta and meta.get("has_verdict") is not True:
+        return True
+    status_name = str(getattr(getattr(sample, "status", None), "name", getattr(sample, "status", "")) or "").lower()
+    if status_name in ("aborted", "failed", "timeout", "cancelled", "canceled", "infra_error"):
+        return True
+    rew = getattr(sample, "reward", None)
+    if rew is None:
+        return True
+    if isinstance(rew, (int, float)) and not isinstance(rew, bool) and not _math.isfinite(float(rew)):
+        return True
+    return False
 
 
 def convert_samples_to_train_data(
@@ -177,6 +203,22 @@ def convert_samples_to_train_data(
     if (f := custom_convert_samples_to_train_data_func) is not None:
         fn_args = compute_custom_function_config(args, args.custom_convert_samples_to_train_data_path)
         return f(fn_args, samples)
+
+    if not samples:
+        empty_data: dict[str, Any] = {
+            "tokens": [],
+            "response_lengths": [],
+            "rewards": [],
+            "raw_reward": [],
+            "truncated": [],
+            "sample_indices": [],
+            "rollout_ids": [],
+            "loss_masks": [],
+            "rollout_mask_sums": [],
+        }
+        if (max_train_seq_len := getattr(args, "max_train_seq_len", None)) is not None:
+            empty_data["max_train_seq_len"] = int(max_train_seq_len)
+        return empty_data
 
     enforce_max_train_seq_len(args, samples)
 
@@ -502,16 +544,20 @@ def _normalize_rewards_by_rollout(
             continue
 
         rollout_rewards = torch.tensor(shared_rewards, dtype=torch.float)
-        # Zero-FLOP-waste Partial-Group Async (RLOO baseline): late straggler trajectories
-        # carry the scalar mean cached in CPU memory when the first k/N chunk departed,
-        # so the first k trajectories never re-enter GPU training.
-        partial_baselines = [
-            samples[segment_index].metadata.get("partial_group_baseline")
-            for segment_index in prompt_segments
-            if not _is_excluded_from_group_norm(samples[segment_index])
-            and isinstance(samples[segment_index].metadata, dict)
-            and samples[segment_index].metadata.get("partial_group_baseline") is not None
-        ]
+        # Zero-FLOP-waste Partial-Group Async (RLOO baseline): only trust cached partial_group_baseline
+        # when NO sample in this prompt group was excluded for infra/invalid verdict (otherwise recompute
+        # baseline strictly from the valid rollouts to avoid inheriting polluted mean!).
+        any_excluded_in_group = any(_is_excluded_from_group_norm(samples[seg_idx]) for seg_idx in prompt_segments)
+        partial_baselines = (
+            []
+            if any_excluded_in_group
+            else [
+                samples[segment_index].metadata.get("partial_group_baseline")
+                for segment_index in prompt_segments
+                if isinstance(samples[segment_index].metadata, dict)
+                and samples[segment_index].metadata.get("partial_group_baseline") is not None
+            ]
+        )
         if partial_baselines:
             baseline = float(partial_baselines[0])
             normalized_rollout_rewards = rollout_rewards - baseline
@@ -729,6 +775,7 @@ def _package_shards(args, data: dict[str, Any], partitions) -> list[dict[str, An
             "raw_reward",
             "total_lengths",
             "dynamic_global_batch_size",
+            "max_train_seq_len",
             "prompt_group_sizes",
             "loss_fn",
             "loss_fn_config",

@@ -253,11 +253,13 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 logger.warning("[EXTERNAL-ENGINE-RESYNC] Pending-engine resync check failed", exc_info=True)
         return await fut
 
+    from miles.backends.megatron_utils.checkpoint import assert_checkpoint_writes_allowed
     from miles.ray.rollout.metrics import append_metrics_jsonl, build_step_wall_time_metrics
     from miles.utils.metric_utils import compute_rollout_step, namespace_metrics
     from miles.utils.tracking_utils import tracking
 
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
+        _t_step_start = time.perf_counter()
         step_rollout_secs = 0.0
         step_train_secs = 0.0
         step_sync_secs = 0.0
@@ -310,6 +312,8 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
 
         external_save = args.save_trigger_sentinel is not None and os.path.exists(args.save_trigger_sentinel)
         if external_save or should_save(args, rollout_id, num_rollout_per_epoch):
+            # Fail-closed CPFS guard before periodic, final, or sentinel-triggered checkpoint writes.
+            assert_checkpoint_writes_allowed(getattr(args, "save", None))
             _t_save = time.perf_counter()
             is_debug_exit_step = (
                 args.debug_exit_after_rollout is not None
@@ -343,12 +347,13 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             if defer_next_drain and not args.colocate:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
 
-        # TC-03 Day-1 per-step wall-time breakdown (rollout / train / sync / save) to W&B & JSONL.
+        # TC-03 Day-1 per-step wall-time breakdown (rollout / train / sync / save / overhead / total) to W&B & JSONL.
         wall_metrics = build_step_wall_time_metrics(
             rollout_secs=step_rollout_secs,
             train_secs=step_train_secs,
             sync_secs=step_sync_secs,
             save_secs=step_save_secs,
+            total_wall_secs=time.perf_counter() - _t_step_start,
         )
         step = compute_rollout_step(args, rollout_id)
         ns_wall, step_key = namespace_metrics(wall_metrics, trainer_model_id=None, step_name="rollout/step", step=step)

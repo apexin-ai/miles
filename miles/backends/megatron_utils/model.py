@@ -60,7 +60,13 @@ from miles.utils.types import SampleLineage
 
 from ...utils.misc import filter_keys
 from ..training_utils.parallel import get_parallel_state
-from .checkpoint import is_release_checkpoint, load_checkpoint, save_checkpoint, save_checkpoint_with_lora
+from .checkpoint import (
+    assert_checkpoint_writes_allowed,
+    is_release_checkpoint,
+    load_checkpoint,
+    save_checkpoint,
+    save_checkpoint_with_lora,
+)
 from .ci_utils import (
     check_model_hashes,
     check_peak_gpu_memory_after_load,
@@ -1935,6 +1941,7 @@ def save(
             else _contextlib.nullcontext()
         )
         with eplb_ctx:
+            assert_checkpoint_writes_allowed(getattr(args.backend, "save", None))
             if is_lora_model(model):
                 save_checkpoint_with_lora(
                     iteration, model, optimizer, opt_param_scheduler, args=args, publisher=snapshot_publisher
