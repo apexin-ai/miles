@@ -403,7 +403,7 @@ def _resolve_verify_vision_scope(
 ) -> str | None:
     """Resolve and validate the single mode source across receipt, verify_export(), and CLI (P1-B2R2-02)."""
     model_type = checkpoint_model_type(base_dir)
-    is_dsv41 = model_type in ("deepseek_v4", "deepseek_v41")
+    is_dsv41 = model_type == "deepseek_v41"
     receipt_scope = receipt.get("dsv41_vision_trainable")
 
     if not is_dsv41 and caller_scope is None and receipt_scope is None:
