@@ -1734,6 +1734,15 @@ def miles_validate_args(args):
         assert (
             args.use_dynamic_batch_size is False
         ), "Dynamic batch size is not supported for bshd format. Please specify --micro-batch-size instead."
+    if args.bshd_per_microbatch_pad:
+        if args.qkv_format != "bshd":
+            raise ValueError("--bshd-per-microbatch-pad requires --qkv-format bshd")
+        if args.micro_batch_size != 1:
+            raise ValueError(
+                f"--bshd-per-microbatch-pad strictly requires --micro-batch-size 1 (got {args.micro_batch_size})"
+            )
+        if args.use_dynamic_batch_size:
+            raise ValueError("--bshd-per-microbatch-pad cannot be combined with --use-dynamic-batch-size")
 
     if args.skip_actor_forward_only:
         validate_skip_actor_forward_only(args)

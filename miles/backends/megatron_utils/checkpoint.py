@@ -162,6 +162,8 @@ def load_checkpoint(
         elif not has_local_checkpoint_manager and _has_replicated_gdn(ddp_model):
             assert_checkpoint_has_replicated_gdn_layout(checkpoint_path)
         use_v41_base_dcp_init = bool(args.dsv41_init_from_base_dcp)
+        v41_projected_keys: set[str] | None = None
+        v41_schema = None
         if use_v41_base_dcp_init:
             if has_local_checkpoint_manager or not is_release_checkpoint(load_path, ckpt_step):
                 raise ValueError(
@@ -170,9 +172,27 @@ def load_checkpoint(
                 )
             if not args.backend.finetune:
                 raise ValueError("--dsv41-init-from-base-dcp requires --finetune (base release init only)")
-            load_guard = _hide_v41_base_dcp_whitelist(ddp_model)
+            from miles_plugins.models.deepseek_v4_1.multimodal import build_v41_base_missing_schema
+
+            v41_schema = build_v41_base_missing_schema(
+                args.hf_checkpoint,
+                hidden_size=int(args.backend.hidden_size),
+                num_layers=int(args.backend.num_layers),
+                num_experts=int(args.backend.num_experts or 384),
+            )
+            v41_projected_keys = set()
+            load_guard = _hide_v41_base_dcp_whitelist(
+                ddp_model, v41_schema, projected_keys_out=v41_projected_keys
+            )
         else:
-            load_guard = nullcontext()
+            v41_resume_check = not has_local_checkpoint_manager and _is_v41_vlm_model(ddp_model)
+            if v41_resume_check:
+                _verify_v41_resume_checkpoint_complete(ddp_model, checkpoint_path, args.hf_checkpoint)
+            load_guard = (
+                _v41_resume_strict_overwrite_guard(ddp_model)
+                if (v41_resume_check and not skip_load_to_model_and_opt)
+                else nullcontext()
+            )
         with safe_globals([MegatronArgsNamespace]), args.backend.mutable(), load_guard:
             result_iteration, _ = _load_checkpoint_megatron(
                 ddp_model=ddp_model,
@@ -184,7 +204,19 @@ def load_checkpoint(
         if use_v41_base_dcp_init:
             from miles_plugins.models.deepseek_v4_1.multimodal import load_missing_v41_buffers_from_hf
 
-            load_missing_v41_buffers_from_hf(ddp_model, args.hf_checkpoint)
+            receipt = load_missing_v41_buffers_from_hf(
+                ddp_model,
+                args.hf_checkpoint,
+                schema=v41_schema,
+                expected_local_keys=v41_projected_keys,
+            )
+            if v41_projected_keys is not None and set(receipt.keys()) != v41_projected_keys:
+                raise ValueError(
+                    f"V4.1 Base DCP backfill receipt mismatch: loaded {len(receipt)} != projected {len(v41_projected_keys)}"
+                )
+            for chunk in unwrap_model(ddp_model):
+                chunk._v41_base_init_receipt = dict(receipt)
+            logger.info(f"Verified V4.1 Base DCP HF backfill: {len(receipt)} projected local keys verified post-write.")
         if ckpt_step is not None and not args.backend.finetune and result_iteration != ckpt_step:
             raise ValueError(f"Requested checkpoint step {ckpt_step}, but Megatron loaded step {result_iteration}")
         restored_trained_iteration = not args.backend.finetune
@@ -319,25 +351,118 @@ def _is_megatron_checkpoint(path: str | Path) -> bool:
     )
 
 
-@contextmanager
-def _hide_v41_base_dcp_whitelist(ddp_model):
-    """Hide ONLY the Step-0-verified 306 Base-DCP-missing V4.1 keys (266 visual.* + 40 expert_bias_vl)
-    during strict Megatron DCP load so language weights stay 100% strict=True."""
-    hidden_visual = []
-    hidden_bias_vl = []
+def _is_v41_vlm_model(ddp_model) -> bool:
     for chunk in unwrap_model(ddp_model):
         if "visual" in chunk._modules:
-            hidden_visual.append((chunk, chunk._modules.pop("visual")))
-        for module in chunk.modules():
-            if "expert_bias_vl" in module._buffers:
-                hidden_bias_vl.append((module, module._buffers.pop("expert_bias_vl")))
+            return True
+        for _, mod in chunk.named_modules():
+            if "expert_bias_vl" in mod._buffers:
+                return True
+    return False
+
+
+def _local_to_global_dcp_key(chunk, name: str) -> str:
+    m = re.match(r"^decoder\.layers\.(\d+)\.(.+)$", name)
+    if not m:
+        return name
+    local_idx = int(m.group(1))
+    rest = m.group(2)
+    decoder = chunk._modules.get("decoder")
+    layers = decoder._modules.get("layers") if decoder is not None else None
+    if layers is not None and local_idx < len(layers) and "layer_number" in layers[local_idx].__dict__:
+        global_idx = int(layers[local_idx].layer_number) - 1
+        return f"decoder.layers.{global_idx}.{rest}"
+    return name
+
+
+def _verify_v41_resume_checkpoint_complete(ddp_model, checkpoint_path: str | Path, hf_checkpoint: str | Path | None) -> None:
+    """Fail-closed trained `--resume` check: verify DCP `.metadata` contains EVERY local visual,
+    `expert_bias_vl`, and language state key (PP/VPP global-layer aware) so preloaded `wire_visual()`
+    Base weights can NEVER silently survive a missing checkpoint key."""
+    from torch.distributed.checkpoint import FileSystemReader
+
+    ckpt_dir = _checkpoint_iteration_dir(str(checkpoint_path))
+    if not (ckpt_dir / ".metadata").is_file():
+        raise ValueError(f"Trained V4.1 resume checkpoint missing DCP .metadata: {ckpt_dir}")
+    md_keys = set(FileSystemReader(str(ckpt_dir)).read_metadata().state_dict_metadata.keys())
+
+    missing: list[str] = []
+    for chunk in unwrap_model(ddp_model):
+        for name, _ in chunk.state_dict().items():
+            if name.endswith("._extra_state") or "._extra_state" in name:
+                continue
+            dcp_key = _local_to_global_dcp_key(chunk, name)
+            if dcp_key not in md_keys:
+                missing.append(dcp_key)
+    if missing:
+        raise ValueError(
+            f"Trained V4.1 --resume checkpoint {ckpt_dir} is missing {len(missing)} required local model keys "
+            f"(0 missing allowed; refusing to leave Base HF weights in place): {missing[:10]}"
+        )
+
+
+@contextmanager
+def _v41_resume_strict_overwrite_guard(ddp_model):
+    """Poison preloaded Base visual & `expert_bias_vl` tensors with NaN immediately before trained `--resume`
+    DCP load, and verify 100% finite post-load so preloaded `wire_visual()` Base weights can NEVER survive
+    if a loader silently skips any key."""
+    guarded: list[tuple[str, torch.Tensor]] = []
+    with torch.no_grad():
+        for chunk in unwrap_model(ddp_model):
+            vis = chunk._modules.get("visual")
+            if vis is not None:
+                for v_name, t in vis.state_dict().items():
+                    if t.is_floating_point():
+                        t.fill_(float("nan"))
+                        guarded.append((f"visual.{v_name}", t))
+            for b_name, buf in chunk.named_buffers():
+                if b_name.endswith("expert_bias_vl") and buf.is_floating_point():
+                    buf.fill_(float("nan"))
+                    guarded.append((b_name, buf))
+    yield
+    unloaded = [k for k, t in guarded if not torch.isfinite(t.float()).all()]
+    if unloaded:
+        raise ValueError(
+            f"Trained V4.1 --resume left {len(unloaded)} visual/expert_bias_vl tensors unloaded "
+            f"(sentinel NaN still present; Base HF fallback forbidden): {unloaded[:10]}"
+        )
+
+
+@contextmanager
+def _hide_v41_base_dcp_whitelist(
+    ddp_model,
+    schema,
+    *,
+    projected_keys_out: set[str] | None = None,
+):
+    """Hide ONLY the PP/VPP-projected exact canonical Base-DCP-missing V4.1 keys verified against `schema`.
+
+    Rejects any extra visual keys, any non-canonical `expert_bias_vl` buffer (e.g. `aux.expert_bias_vl`),
+    or any shape/dtype mismatch BEFORE hiding anything.
+    """
+    from miles_plugins.models.deepseek_v4_1.multimodal import project_v41_local_base_missing_targets
+
+    visual_chunks, bias_vl_targets = project_v41_local_base_missing_targets(ddp_model, schema)
+    if projected_keys_out is not None:
+        for _, matched_vis in visual_chunks:
+            for spec, _ in matched_vis.values():
+                projected_keys_out.add(spec.megatron_key)
+        for _, spec, _ in bias_vl_targets:
+            projected_keys_out.add(spec.megatron_key)
+
+    hidden_visual = []
+    hidden_bias_vl = []
+    for chunk, _ in visual_chunks:
+        hidden_visual.append((chunk, chunk._modules.pop("visual")))
+    for router, _, _ in bias_vl_targets:
+        hidden_bias_vl.append((router, router._buffers.pop("expert_bias_vl")))
     try:
         yield
     finally:
         for chunk, visual in hidden_visual:
             chunk.add_module("visual", visual)
-        for module, buf in hidden_bias_vl:
-            module._buffers["expert_bias_vl"] = buf
+        for router, buf in hidden_bias_vl:
+            router._buffers["expert_bias_vl"] = buf
 
 
 @contextmanager

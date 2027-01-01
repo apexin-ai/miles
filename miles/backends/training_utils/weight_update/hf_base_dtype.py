@@ -23,8 +23,19 @@ def checkpoint_model_type(directory: Path) -> str | None:
     return json.loads(config.read_text()).get("model_type") if config.is_file() else None
 
 
-def native_export_dtype(model_type: str | None, name: str, base_dtype: str) -> str | None:
-    """Wider native storage explicitly supported by both the HF writer and the verifier."""
+def native_export_dtype(
+    model_type: str | None,
+    name: str,
+    base_dtype: str,
+    *,
+    vision_trainable: str | None = None,
+) -> str | None:
+    """Wider native storage explicitly supported by both the HF writer and the verifier.
+
+    For `deepseek_v41`, widening the 65 `vision.(blocks.\\d+.norm[12]|norm).weight` tensors from
+    Base BF16 to F32 is allowed ONLY when `vision_trainable == "full"` (trained ViT norms).
+    In `none` (Phase 1A) and `projector` (frozen ViT) modes, Base BF16 bytes must be preserved.
+    """
     if (
         model_type == "qwen4_exp"
         and base_dtype in {"BF16", "F16", "F32"}
@@ -33,6 +44,7 @@ def native_export_dtype(model_type: str | None, name: str, base_dtype: str) -> s
         return "F32"
     if (
         model_type == "deepseek_v41"
+        and vision_trainable == "full"
         and base_dtype in {"BF16", "F16", "F32"}
         and re.fullmatch(r"vision\.(?:blocks\.\d+\.norm[12]|norm)\.weight", name)
     ):

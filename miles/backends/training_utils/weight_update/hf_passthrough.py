@@ -84,6 +84,7 @@ class PassthroughGroup:
 class ExportPassthrough:
     model_type: str
     groups: Mapping[str, PassthroughGroup]
+    vision_trainable: str | None = None
 
 
 _REGISTRY: dict[str, Callable[[Namespace], Mapping[str, PassthroughGroup]]] = {}
@@ -100,7 +101,8 @@ def hf_export_passthrough(model_type: str | None, args: Namespace) -> ExportPass
     """The passthrough of the model a run trains, fixed when the run starts; None: plain raw export."""
     if model_type not in _REGISTRY:
         return None
-    return ExportPassthrough(model_type, dict(_REGISTRY[model_type](args)))
+    vision_trainable = getattr(args, "dsv41_vision_trainable", None)  # config-access-exempt: optional model-specific scope
+    return ExportPassthrough(model_type, dict(_REGISTRY[model_type](args)), vision_trainable=vision_trainable)
 
 
 def read_header(path: Path) -> tuple[int, dict]:
@@ -206,7 +208,7 @@ def check_payloads(directory: Path, files) -> None:
         raise ExportIncomplete(f"{len(problems)} safetensors payload problems in {directory}: {problems[:5]}")
 
 
-def _check_dtype_and_shape(base_dir, base_map, export_dir, export_map) -> set[str]:
+def _check_dtype_and_shape(base_dir, base_map, export_dir, export_map, *, vision_trainable: str | None = None) -> set[str]:
     model_type = checkpoint_model_type(base_dir)
     widened = set()
     base_headers = _headers(base_dir, base_map.values())
@@ -218,7 +220,7 @@ def _check_dtype_and_shape(base_dir, base_map, export_dir, export_map) -> set[st
         if got["shape"] == want["shape"]:
             if got["dtype"] == want["dtype"]:
                 continue
-            if got["dtype"] == native_export_dtype(model_type, key, want["dtype"]):
+            if got["dtype"] == native_export_dtype(model_type, key, want["dtype"], vision_trainable=vision_trainable):
                 widened.add(key)
                 continue
         wrong.append(f"{key}: {got['dtype']}{got['shape']} vs base {want['dtype']}{want['shape']}")
@@ -278,7 +280,7 @@ def complete_hf_export(export_dir, base_dir, passthrough: ExportPassthrough) -> 
     base_map = weight_map(base_dir)
     export_map = json.loads((export_dir / INDEX).read_text())["weight_map"]
     passed, selected = plan(base_map, export_map, passthrough.groups)
-    _check_dtype_and_shape(base_dir, base_map, export_dir, export_map)
+    _check_dtype_and_shape(base_dir, base_map, export_dir, export_map, vision_trainable=passthrough.vision_trainable)
     check_payloads(base_dir, base_map.values())
     check_payloads(export_dir, export_map.values())
 

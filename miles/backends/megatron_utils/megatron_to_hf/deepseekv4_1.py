@@ -4,10 +4,50 @@ from miles.backends.training_utils.weight_update.hf_passthrough import Passthrou
 
 from .deepseekv4 import _packed_alphas
 
+_VALID_VISION_SCOPES = ("none", "projector", "full")
+_FROZEN_INDEXER_AND_BIAS_RESTS = frozenset({
+    "self_attention.core_attention.indexer.linear_wq_b.weight",
+    "self_attention.core_attention.indexer.linear_weights_proj.weight",
+    "self_attention.core_attention.indexer.linear_wk.weight",
+    "self_attention.core_attention.indexer.k_norm.weight",
+    "mlp.router.expert_bias",
+    "mlp.router.expert_bias_vl",
+})
+
+
+def _export_vision_scope(args) -> str | None:
+    if args is None:
+        return None
+    if "dsv41_vision_trainable" in vars(args) if hasattr(args, "__dict__") else False:  # config-access-exempt: supports SimpleNamespace and TrainerConfig
+        return getattr(args, "dsv41_vision_trainable")  # config-access-exempt: supports SimpleNamespace and TrainerConfig
+    # TrainerConfig uses properties/delegation rather than __dict__
+    try:
+        return args.dsv41_vision_trainable
+    except AttributeError:
+        return None
+
 
 def convert_deepseekv4_1_to_hf(args, name, param):
+    # Note: test_dsv41_vision.py exec()s this function standalone with scope={"re": re},
+    # so keep scope lookup & frozen key list self-contained inside this function body.
+    scope = None
+    if args is not None:
+        try:
+            scope = args.dsv41_vision_trainable
+        except AttributeError:
+            scope = None
+
     if name.startswith("module.module.visual."):
-        return [(name.removeprefix("module.module.visual."), param)]
+        hf_vis_name = name.removeprefix("module.module.visual.")
+        # Mode-aware frozen visual stripping (P1-B2-03):
+        # - scope == "none" (1A): ALL 266 visual keys come strictly from RO Base raw bytes
+        # - scope == "projector": frozen ViT ("vision.*") comes strictly from RO Base raw bytes
+        # - scope == "full": ALL 266 visual keys come strictly from trainer state
+        if scope == "none":
+            return []
+        if scope == "projector" and hf_vis_name.startswith("vision."):
+            return []
+        return [(hf_vis_name, param)]
     if name == "module.module.embedding.word_embeddings.weight":
         return [("embed.weight", param)]
     if name == "module.module.output_layer.weight":
@@ -22,6 +62,19 @@ def convert_deepseekv4_1_to_hf(args, name, param):
         raise ValueError(f"Unknown parameter name: {name}")
     layer_idx, rest = match.groups()
     prefix = f"layers.{layer_idx}"
+
+    # When running mode-aware SFT export (scope is set), NEVER emit or re-quantize frozen
+    # indexer.* or router bias/bias_vl — they come strictly from RO Base raw bytes (only_if_absent=False).
+    frozen_indexer_and_bias = (
+        "self_attention.core_attention.indexer.linear_wq_b.weight",
+        "self_attention.core_attention.indexer.linear_weights_proj.weight",
+        "self_attention.core_attention.indexer.linear_wk.weight",
+        "self_attention.core_attention.indexer.k_norm.weight",
+        "mlp.router.expert_bias",
+        "mlp.router.expert_bias_vl",
+    )
+    if scope is not None and rest in frozen_indexer_and_bias:
+        return []
 
     if rest == "self_attention_hyper_connection.mapping_proj.weight":
         return [(f"{prefix}.hc_attn_fn", param)]
@@ -97,8 +150,24 @@ def convert_deepseekv4_1_to_hf(args, name, param):
 
 
 def _dsv41_hf_export_passthrough(args) -> dict[str, PassthroughGroup]:
-    """DeepSeek-V4.1-Flash-1214 Base HF passthrough groups (verified by Step 0 96,085-key inventory)."""
-    return {
+    """Mode-aware DeepSeek-V4.1-Flash-1214 Base HF passthrough groups (P1-B2-03).
+
+    Every group has a single unambiguous source:
+      - Always frozen (`only_if_absent=False`): `engram_embed`, `mtp`, `dsa_indexer`, `router_bias`.
+      - `vision_trainable == "none"` (1A): ALL 266 `visual` keys come strictly from Base (`only_if_absent=False`).
+      - `vision_trainable == "projector"`: frozen `vision.*` encoder from Base (`only_if_absent=False`);
+        trainable `aligner.*` + `image_{start,end,newline}` strictly from trainer (NO Base fallback).
+      - `vision_trainable == "full"` (1B/2): NO visual passthrough group (ALL 266 keys strictly from trainer;
+        omitting 1 or ALL 266 fails closed with `ExportIncomplete`).
+    """
+    scope = _export_vision_scope(args)
+    if scope not in _VALID_VISION_SCOPES:
+        raise ValueError(
+            f"DeepSeek-V4.1 HF export passthrough requires explicit dsv41_vision_trainable in "
+            f"{_VALID_VISION_SCOPES}, got {scope!r}"
+        )
+
+    groups: dict[str, PassthroughGroup] = {
         "engram_embed": PassthroughGroup(
             r"layers\.\d+\.engram\.embed\.(?:weight|scale)",
             only_if_absent=False,
@@ -109,17 +178,25 @@ def _dsv41_hf_export_passthrough(args) -> dict[str, PassthroughGroup]:
         ),
         "dsa_indexer": PassthroughGroup(
             r"layers\.\d+\.attn\.indexer\..+",
-            only_if_absent=True,
+            only_if_absent=False,
         ),
         "router_bias": PassthroughGroup(
             r"layers\.\d+\.ffn\.gate\.bias(?:_vl)?",
-            only_if_absent=True,
-        ),
-        "visual": PassthroughGroup(
-            r"(?:vision|aligner)\..+|image_(?:start|end|newline)",
-            only_if_absent=True,
+            only_if_absent=False,
         ),
     }
+    if scope == "none":
+        groups["visual"] = PassthroughGroup(
+            r"(?:vision|aligner)\..+|image_(?:start|end|newline)",
+            only_if_absent=False,
+        )
+    elif scope == "projector":
+        groups["visual_encoder"] = PassthroughGroup(
+            r"vision\..+",
+            only_if_absent=False,
+        )
+    # scope == "full": intentionally NO visual passthrough -> 0 Base fallback!
+    return groups
 
 
 register_hf_export_passthrough("deepseek_v41", _dsv41_hf_export_passthrough)

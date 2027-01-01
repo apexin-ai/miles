@@ -85,6 +85,19 @@ def get_rollout_data(
             for mm_dict in rollout_data["multimodal_train_inputs"]
         ]
 
+    if args.bshd_per_microbatch_pad:
+        if args.qkv_format != "bshd":
+            raise ValueError("--bshd-per-microbatch-pad requires --qkv-format bshd")
+        if args.micro_batch_size != 1:
+            raise ValueError(
+                f"--bshd-per-microbatch-pad strictly requires --micro-batch-size 1 (got {args.micro_batch_size}) "
+                "to prevent heterogeneous BSHD slot lengths from corrupting response row indices"
+            )
+        if args.use_dynamic_batch_size:
+            raise ValueError("--bshd-per-microbatch-pad cannot be combined with --use-dynamic-batch-size")
+        if getattr(args, "packing_samples", False):  # config-access-exempt: optional packing flag across backends
+            raise ValueError("--bshd-per-microbatch-pad cannot be combined with --packing-samples")
+
     if args.qkv_format == "bshd":
         tp_pad = parallel_state.tp.size * args.data_pad_size_multiplier
         max_compress_ratio = max(args.backend.compress_ratios) if args.backend.compress_ratios else 0
@@ -257,6 +270,11 @@ def get_batch(
     cp_size = parallel_state.cp.size
 
     if qkv_format == "bshd":
+        if len(tokens) > 1 and len(set(batch["max_seq_lens"])) > 1:
+            raise ValueError(
+                f"Heterogeneous BSHD max_seq_lens {batch['max_seq_lens']} in a multi-sample micro-batch "
+                f"(len={len(tokens)}) would corrupt response row indexing; requires micro_batch_size=1"
+            )
         max_seqlen = max(batch["max_seq_lens"])
         assert max([t.size(0) for t in tokens]) <= max_seqlen
 
