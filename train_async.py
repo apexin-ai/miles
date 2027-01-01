@@ -1,6 +1,8 @@
 import asyncio
 import logging
 import os
+import signal
+import threading
 import time
 
 from miles.ray.placement_group import (
@@ -104,6 +106,57 @@ async def run_with_peer_resync_while_actor_busy(coro, *, args, inference_control
             except asyncio.CancelledError:
                 pass
             raise
+
+
+def start_hard_wall_deadline_watchdog(
+    deadline_epoch: float | None,
+    *,
+    poll_secs: float = 5.0,
+    grace_secs: float = 30.0,
+    clock_fn=time.time,
+    kill_fn=os.kill,
+    pid_fn=os.getpid,
+) -> tuple[threading.Event, threading.Thread | None]:
+    """Independent OS-thread hard-wall-deadline watchdog for remote Ray drivers.
+
+    Monitors ``MILES_HARD_WALL_DEADLINE_EPOCH`` every ``poll_secs`` independently of the
+    asyncio event loop or blocking Megatron/NCCL calls: once expired, sends SIGTERM and
+    escalates to SIGKILL after ``grace_secs`` so a disconnected launcher + blocked step can
+    NEVER overrun the allocated B300 wall-clock window.
+    """
+    stop_event = threading.Event()
+    if deadline_epoch is None:
+        return stop_event, None
+
+    def _watch() -> None:
+        while not stop_event.wait(timeout=max(0.05, float(poll_secs))):
+            if float(clock_fn()) >= float(deadline_epoch):
+                pid = int(pid_fn())
+                logger.critical(
+                    "[HARD-WALL-WATCHDOG] Deadline epoch=%.1f reached; sending SIGTERM to pid=%d",
+                    deadline_epoch,
+                    pid,
+                )
+                try:
+                    kill_fn(pid, signal.SIGTERM)
+                except OSError:
+                    return
+                if stop_event.wait(timeout=max(0.05, float(grace_secs))):
+                    return
+                logger.critical(
+                    "[HARD-WALL-WATCHDOG] Process pid=%d still alive after %.1fs grace; sending SIGKILL",
+                    pid,
+                    grace_secs,
+                )
+                try:
+                    kill_fn(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                return
+
+    thread = threading.Thread(target=_watch, name="miles-hard-wall-watchdog", daemon=True)
+    thread.start()
+    return stop_event, thread
 
 
 # The framework supports other asynchronous approaches such as fully async (see miles/rollout/fully_async_rollout.py).
@@ -260,6 +313,8 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
 
     _raw_hard_deadline = os.environ.get("MILES_HARD_WALL_DEADLINE_EPOCH", "").strip()
     _hard_wall_deadline_epoch = float(_raw_hard_deadline) if _raw_hard_deadline else None
+    _watchdog_stop, _watchdog_thread = start_hard_wall_deadline_watchdog(_hard_wall_deadline_epoch)
+    disposer.add(_watchdog_stop.set)
 
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
         if _hard_wall_deadline_epoch is not None and time.time() >= _hard_wall_deadline_epoch:

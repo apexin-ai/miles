@@ -409,28 +409,55 @@ class TestQwen38RLPhase05(unittest.TestCase):
         model_src = (REPO_ROOT / "miles" / "backends" / "megatron_utils" / "model.py").read_text(encoding="utf-8")
         self.assertIn("if not data:\n        return [], metadata", rdc_src)
         self.assertIn("def assert_checkpoint_writes_allowed(", ckpt_src)
-        self.assertIn("assert_checkpoint_writes_allowed(", model_src)
+        self.assertIn("checkpoint_write_guard(", model_src)
 
-        # Execute assert_checkpoint_writes_allowed directly on a temp dir with STOP_NEW_WRITES, GUARD_HEALTH.json, statvfs, and slot cap!
+        # Execute assert_checkpoint_writes_allowed + exclusive INFLIGHT_SAVE_LEASE + non-LoRA save marker + formal load reject!
         ckpt_ns: dict[str, Any] = {
             "Path": Path,
             "os": os,
             "STOP_NEW_WRITES_SENTINEL": "STOP_NEW_WRITES",
             "GUARD_HEALTH_FILENAME": "GUARD_HEALTH.json",
+            "INFLIGHT_SAVE_LEASE_FILENAME": "INFLIGHT_SAVE_LEASE.json",
             "NON_RELEASABLE_ISOLATED_MARKER": "NON_RELEASABLE_ISOLATED_VERIFICATION.json",
         }
         s_i = ckpt_src.index("def _resolve_existing_statvfs_target(")
         e_i = ckpt_src.index("class _CheckpointLoadResult(")
         exec(compile(ckpt_src[s_i:e_i], "checkpoint.py", "exec"), ckpt_ns)
+        self.assertIn("with eplb_ctx, checkpoint_write_guard(", model_src)
+        self.assertIn("assert_checkpoint_load_allowed(load_path, args=args)", ckpt_src)
         with tempfile.TemporaryDirectory() as tmpdir:
             sdir = Path(tmpdir) / "checkpoints"
             sdir.mkdir()
             ckpt_ns["assert_checkpoint_writes_allowed"](sdir)  # Clean -> passes
-            # Isolated verification checkpoint marker check
-            (sdir / "iter_0000001").mkdir()
-            ckpt_ns["mark_non_releasable_isolated_verification"](sdir, iteration=1)
-            self.assertTrue((sdir / "NON_RELEASABLE_ISOLATED_VERIFICATION.json").is_file())
-            self.assertTrue((sdir / "iter_0000001" / "NON_RELEASABLE_ISOLATED_VERIFICATION.json").is_file())
+
+            # RC2 Item 1 & 4: non-LoRA full-param checkpoint_write_guard stamps NON_RELEASABLE_ISOLATED_VERIFICATION.json
+            # BEFORE save publishes tracker, acquires exclusive INFLIGHT_SAVE_LEASE.json (blocking 2nd overlapping auth!),
+            # releases lease on exit, AND formal load rejects the isolated checkpoint!
+            iso_args = Namespace(allow_isolated_verification_samples=True)
+            prev_rc_ckpt = os.environ.get("Q38_RL_RUN_CLASS")
+            os.environ["Q38_RL_RUN_CLASS"] = "isolated_verification"
+            try:
+                with ckpt_ns["checkpoint_write_guard"](sdir, args=iso_args, iteration=1, is_main_rank=True):
+                    # Active lease exists while saving -> 2nd overlapping authorization MUST fail!
+                    self.assertTrue((sdir / "INFLIGHT_SAVE_LEASE.json").is_file())
+                    with self.assertRaises(RuntimeError):
+                        ckpt_ns["acquire_checkpoint_write_lease"](sdir, iteration=2)
+                    # Marker already written to BOTH save_dir and iter_0000001 BEFORE tracker publication!
+                    self.assertTrue((sdir / "NON_RELEASABLE_ISOLATED_VERIFICATION.json").is_file())
+                    self.assertTrue((sdir / "iter_0000001" / "NON_RELEASABLE_ISOLATED_VERIFICATION.json").is_file())
+                # Lease released cleanly after save completes!
+                self.assertFalse((sdir / "INFLIGHT_SAVE_LEASE.json").exists())
+                # Isolated mode MAY load its own checkpoint
+                ckpt_ns["assert_checkpoint_load_allowed"](sdir, args=iso_args)
+                # Formal mode MUST REFUSE to load isolated checkpoint!
+                os.environ["Q38_RL_RUN_CLASS"] = "formal_training"
+                with self.assertRaises(RuntimeError):
+                    ckpt_ns["assert_checkpoint_load_allowed"](sdir, args=Namespace(allow_isolated_verification_samples=False))
+            finally:
+                if prev_rc_ckpt is None:
+                    os.environ.pop("Q38_RL_RUN_CLASS", None)
+                else:
+                    os.environ["Q38_RL_RUN_CLASS"] = prev_rc_ckpt
             # Atomic slot cap check: 1 existing iter_* slot with MILES_CPFS_MAX_SLOTS=1 -> blocked!
             prev_ms = os.environ.get("MILES_CPFS_MAX_SLOTS")
             os.environ["MILES_CPFS_MAX_SLOTS"] = "1"
@@ -898,7 +925,9 @@ class TestQwen38RLPhase05(unittest.TestCase):
         import asyncio as _asyncio
         from collections import defaultdict as _defaultdict, deque as _deque
 
-        # (A) MetricGatherer unified rollout-deduplicated raw denominator vs raw_leaf_reward_unfiltered
+        # (A) MetricGatherer same-window rollout-deduplicated raw_mean_reward AND raw_per_bench_reward/<bench>!
+        # RC2 Item 7 exact counterexample: 1 mixed group (1/8) + 1 dropped all-1 group (8/8) on same bench tb40 ->
+        # BOTH global raw_mean_reward AND raw_per_bench_reward/tb40 MUST equal 9/16!
         bt_src = (REPO_ROOT / "miles" / "rollout" / "filter_hub" / "base_types.py").read_text(encoding="utf-8")
         bt_ns: dict[str, Any] = {
             "argparse": types.SimpleNamespace(Namespace=Namespace),
@@ -911,13 +940,21 @@ class TestQwen38RLPhase05(unittest.TestCase):
         exec(compile(bt_src[s_bt:], "base_types.py", "exec"), bt_ns)
         mg = bt_ns["MetricGatherer"]()
         grp_split = [
-            _FakeSample(index=0, group_index=0, rollout_id=10, reward=1.0),
-            _FakeSample(index=1, group_index=0, rollout_id=10, reward=1.0),  # 2nd leaf of same positive rollout!
-        ] + [_FakeSample(index=2 + k, group_index=0, rollout_id=11 + k, reward=0.0) for k in range(7)]
+            _FakeSample(index=0, group_index=0, rollout_id=10, reward=1.0, metadata={"benchmark": "tb40"}),
+            _FakeSample(index=1, group_index=0, rollout_id=10, reward=1.0, metadata={"benchmark": "tb40"}),  # 2nd leaf of same rollout!
+        ] + [_FakeSample(index=2 + k, group_index=0, rollout_id=11 + k, reward=0.0, metadata={"benchmark": "tb40"}) for k in range(7)]
         mg.on_group_before_dynamic_filter(Namespace(reward_key=None), grp_split)
-        collected = mg.collect()
-        self.assertAlmostEqual(collected["rollout/raw_reward_unfiltered"], 1.0 / 8.0)
-        self.assertAlmostEqual(collected["rollout/raw_leaf_reward_unfiltered"], 2.0 / 9.0)
+        collected_single = mg.collect()
+        self.assertAlmostEqual(collected_single["rollout/raw_reward_unfiltered"], 1.0 / 8.0)
+        self.assertAlmostEqual(collected_single["rollout/raw_per_bench_reward_unfiltered/tb40"], 1.0 / 8.0)
+        self.assertAlmostEqual(collected_single["rollout/raw_leaf_reward_unfiltered"], 2.0 / 9.0)
+
+        # Add a dropped all-1 group (8/8) on the SAME bench tb40 -> BOTH global & tb40 raw MUST be 9/16!
+        grp_all1 = [_FakeSample(index=20 + k, group_index=1, rollout_id=20 + k, reward=1.0, metadata={"benchmark": "tb40"}) for k in range(8)]
+        mg.on_group_before_dynamic_filter(Namespace(reward_key=None), grp_all1)
+        collected_both = mg.collect()
+        self.assertAlmostEqual(collected_both["rollout/raw_reward_unfiltered"], 9.0 / 16.0)
+        self.assertAlmostEqual(collected_both["rollout/raw_per_bench_reward_unfiltered/tb40"], 9.0 / 16.0)
 
         # (B) Direct execution of P0-2 [1,1,1,0,0,infra=0] counterexample (k=6, G=8):
         # MUST NOT dispatch after 6 completions (only 5 valid < k=6) and MUST NOT cache 0.5 baseline!
@@ -1034,6 +1071,47 @@ class TestQwen38RLPhase05(unittest.TestCase):
             self.assertFalse(d_bad)
             self.assertIsNone(b_bad)
             self.assertEqual(len(out_puts), 0)
+
+            # Case 4 (RC2 Item 2a): 6th sample MISSING has_verdict key -> MUST NOT dispatch early or sign baseline!
+            out_puts.clear()
+            seq_noverdict = [
+                _FakeSample(index=0, rollout_id=0, reward=1.0, metadata={"has_verdict": True}),
+                _FakeSample(index=1, rollout_id=1, reward=1.0, metadata={"has_verdict": True}),
+                _FakeSample(index=2, rollout_id=2, reward=1.0, metadata={"has_verdict": True}),
+                _FakeSample(index=3, rollout_id=3, reward=0.0, metadata={"has_verdict": True}),
+                _FakeSample(index=4, rollout_id=4, reward=0.0, metadata={"has_verdict": True}),
+                _FakeSample(index=5, rollout_id=5, reward=0.0, metadata={}),  # missing has_verdict!
+            ]
+            d_nv, b_nv = _asyncio.run(exec_ns["run_seq"](mr, pg, seq_noverdict))
+            self.assertFalse(d_nv)
+            self.assertIsNone(b_nv)
+            self.assertEqual(len(out_puts), 0)
+
+            # Case 5 (RC2 Item 2b): 6th sample reward=2.0 (out of [0,1] bounds) -> MUST NOT dispatch early or sign baseline!
+            out_puts.clear()
+            seq_oob = seq_noverdict[:5] + [
+                _FakeSample(index=5, rollout_id=5, reward=2.0, metadata={"has_verdict": True}),
+            ]
+            d_oob, b_oob = _asyncio.run(exec_ns["run_seq"](mr, pg, seq_oob))
+            self.assertFalse(d_oob)
+            self.assertIsNone(b_oob)
+            self.assertEqual(len(out_puts), 0)
+
+            # Case 6 (RC2 Item 2c): Tail sample reusing session_id from initial chunk -> MUST be dropped!
+            out_puts.clear()
+            seq_dup_tail = [
+                _FakeSample(index=i, rollout_id=i, reward=1.0 if i < 3 else 0.0, metadata={"has_verdict": True, "session_id": f"sess-{i}"})
+                for i in range(6)
+            ] + [
+                _FakeSample(index=6, rollout_id=6, reward=1.0, metadata={"has_verdict": True, "session_id": "sess-0"}),  # reused!
+                _FakeSample(index=7, rollout_id=7, reward=0.0, metadata={"has_verdict": True, "session_id": "sess-7"}),  # fresh!
+            ]
+            d_dt, b_dt = _asyncio.run(exec_ns["run_seq"](mr, pg, seq_dup_tail))
+            self.assertTrue(d_dt)
+            self.assertAlmostEqual(b_dt, 0.5)
+            # Only 2 puts: initial 6-chunk + fresh sess-7 tail (reused sess-0 tail was DROPPED!)
+            self.assertEqual(len(out_puts), 2)
+            self.assertEqual(out_puts[1].group[0].metadata["session_id"], "sess-7")
         finally:
             if orig_cf is None:
                 _sys.modules.pop("miles.rollout.filter_hub.common_filters", None)
@@ -1100,11 +1178,46 @@ class TestQwen38RLPhase05(unittest.TestCase):
         self.assertIsNone(hl_if._lpt_pick_next_group())
         self.assertIsNone(hl_if._curriculum_exhausted_reason)
 
-        # Fail-closed controller init failure MUST raise RuntimeError!
+        # Fail-closed controller init failure AND returning None MUST BOTH raise RuntimeError (RC2 Item 3)!
         hl_fail = _HarnessLPT(None)
         hl_fail._curriculum_controller_loader = lambda: (_ for _ in ()).throw(ValueError("broken controller"))
         with self.assertRaises(RuntimeError):
             hl_fail._get_curriculum_controller()
+
+        hl_none = _HarnessLPT(None)
+        hl_none._curriculum_controller_loader = lambda: None
+        with self.assertRaises(RuntimeError):
+            hl_none._get_curriculum_controller()
+
+        # (D) Direct execution of RC2 Item 6 independent background hard-wall-deadline watchdog thread!
+        ta_src = (REPO_ROOT / "train_async.py").read_text(encoding="utf-8")
+        import signal as _signal
+        import threading as _threading
+
+        wd_ns: dict[str, Any] = {
+            "threading": _threading,
+            "time": __import__("time"),
+            "os": os,
+            "signal": _signal,
+            "logger": types.SimpleNamespace(critical=lambda *a, **k: None),
+        }
+        wd_start = ta_src.index("def start_hard_wall_deadline_watchdog(")
+        wd_end = ta_src.index("# The framework supports other asynchronous approaches")
+        exec(compile(ta_src[wd_start:wd_end], "train_async.py", "exec"), wd_ns)
+
+        sent_sigs: list[tuple[int, int]] = []
+        stop_ev, wd_th = wd_ns["start_hard_wall_deadline_watchdog"](
+            100.0,
+            poll_secs=0.05,
+            grace_secs=0.05,
+            clock_fn=lambda: 200.0,
+            kill_fn=lambda pid, sig: sent_sigs.append((pid, sig)),
+            pid_fn=lambda: 4242,
+        )
+        assert wd_th is not None
+        wd_th.join(timeout=2.0)
+        self.assertFalse(wd_th.is_alive())
+        self.assertEqual(sent_sigs, [(4242, _signal.SIGTERM), (4242, _signal.SIGKILL)])
 
 
 if __name__ == "__main__":

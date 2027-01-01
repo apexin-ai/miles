@@ -617,8 +617,12 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
                     f"[ASYNC-CURRICULUM] Fail-closed: MILES_CURRICULUM_CONTROLLER_PATH="
                     f"{self._curriculum_controller_path!r} failed to resolve: {exc}"
                 ) from exc
-            if ctrl is not None:
-                self._curriculum_controller = ctrl
+            if ctrl is None:
+                raise RuntimeError(
+                    f"[ASYNC-CURRICULUM] Fail-closed: MILES_CURRICULUM_CONTROLLER_PATH="
+                    f"{self._curriculum_controller_path!r} returned None (refusing silent unguarded fallback)."
+                )
+            self._curriculum_controller = ctrl
         return self._curriculum_controller
 
     def _advance_curriculum_step(self, step: int) -> None:
@@ -820,8 +824,9 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         return None if verified is None else verified[1]
 
     def _extract_verified_unit(self, unit: Sample | list[Sample]) -> tuple[str, float] | None:
-        """Verify eligibility and canonical trajectory identity BEFORE counting toward partial_min_k
-        or computing any partial-group baseline (aligned with common_filters.py & sample_filters.py).
+        """Verify STRICT eligibility (`has_verdict is True`, finite reward in `[min_valid_reward, max_valid_reward]`,
+        valid status, no infra/nested infra) and canonical trajectory identity BEFORE counting toward
+        ``partial_min_k`` or computing/inheriting any partial-group baseline.
         """
         from miles.rollout.filter_hub.common_filters import (
             _distinct_trajectory_key,
@@ -831,10 +836,14 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         samples = unit if isinstance(unit, list) else [unit]
         if not samples:
             return None
+        min_r = float(getattr(self.args, "min_valid_reward", 0.0))
+        max_r = float(getattr(self.args, "max_valid_reward", 1.0))
         tkey: str | None = None
         rewards: list[float] = []
         for s in samples:
-            ok, fval, _reason = is_sample_eligible_for_group_filter(self.args, s)
+            ok, fval, _reason = is_sample_eligible_for_group_filter(
+                self.args, s, require_verdict=True, min_reward=min_r, max_reward=max_r
+            )
             if not ok or fval is None:
                 return None
             k = _distinct_trajectory_key(s)
@@ -842,10 +851,16 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
                 return None
             if tkey is None:
                 tkey = k
+            elif k != tkey:
+                # Multi-leaf unit mixing different trajectory IDs -> reject fail-closed!
+                return None
             rewards.append(fval)
         if tkey is None or not rewards:
             return None
-        return tkey, sum(rewards) / len(rewards)
+        if any(abs(r - rewards[0]) > 1e-9 for r in rewards[1:]):
+            # Multi-leaf unit with inconsistent leaf rewards -> reject fail-closed!
+            return None
+        return tkey, rewards[0]
 
     @staticmethod
     def _stamp_partial_baseline(unit: Sample | list[Sample], baseline: float, *, verified: bool = True) -> None:
@@ -860,7 +875,8 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         sched_cb = self._scheduler.sample_done_callback
         partial_lock = asyncio.Lock()
         partial_buf: list[tuple[int, Sample | list[Sample], float]] = []
-        partial_seen_tkeys: set[str] = set()
+        # Full-group trajectory dedup set spanning BOTH initial chunk AND all tail samples!
+        seen_group_traj_ids: set[str] = set()
         partial_dispatched = False
         partial_baseline: float | None = None
         completed_units = 0
@@ -875,12 +891,12 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
                 verified = self._extract_verified_unit(res)
                 if not partial_dispatched:
                     if verified is None:
-                        # Infra/ineligible/anonymous sample MUST NOT count toward k or pollute baseline!
+                        # Infra/missing_verdict/out-of-range/anonymous MUST NOT count toward k or pollute baseline!
                         return
                     tkey, rew = verified
-                    if tkey in partial_seen_tkeys:
+                    if tkey in seen_group_traj_ids:
                         return
-                    partial_seen_tkeys.add(tkey)
+                    seen_group_traj_ids.add(tkey)
                     partial_buf.append((sample_idx, res, rew))
                     if len(partial_buf) < self._partial_min_k:
                         return
@@ -899,9 +915,13 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
                     partial_buf.clear()
                     await self._output.put(DataBufferInput(prompt_group=chunk_prompts, group=chunk_group))
                 else:
-                    # Tail sample after verified k/N dispatch: ONLY emit if tail itself passes eligibility/identity!
+                    # Tail sample after verified k/N dispatch: MUST pass strict eligibility AND carry an unseen trajectory ID!
                     if verified is None or partial_baseline is None:
                         return
+                    tkey, _rew = verified
+                    if tkey in seen_group_traj_ids:
+                        return
+                    seen_group_traj_ids.add(tkey)
                     self._stamp_partial_baseline(res, partial_baseline, verified=True)
                     await self._output.put(DataBufferInput(prompt_group=[prompt_group[sample_idx]], group=[res]))
 

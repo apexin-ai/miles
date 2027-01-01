@@ -62,6 +62,7 @@ from ...utils.misc import filter_keys
 from ..training_utils.parallel import get_parallel_state
 from .checkpoint import (
     assert_checkpoint_writes_allowed,
+    checkpoint_write_guard,
     is_release_checkpoint,
     load_checkpoint,
     save_checkpoint,
@@ -1940,8 +1941,12 @@ def save(
             if eplb_mgr is not None
             else _contextlib.nullcontext()
         )
-        with eplb_ctx:
-            assert_checkpoint_writes_allowed(getattr(args.backend, "save", None))
+        with eplb_ctx, checkpoint_write_guard(
+            getattr(args.backend, "save", None),
+            args=args,
+            iteration=iteration,
+            is_main_rank=is_first_replica_megatron_main_rank(),
+        ):
             if is_lora_model(model):
                 save_checkpoint_with_lora(
                     iteration, model, optimizer, opt_param_scheduler, args=args, publisher=snapshot_publisher

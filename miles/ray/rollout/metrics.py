@@ -245,12 +245,23 @@ def _compute_tc03_observability_metrics(
     elif "raw_mean_reward" in metrics:
         metrics["mean_reward"] = metrics["raw_mean_reward"]
 
+    # Same pre-filter window per-bench raw means when MetricGatherer populated them; fallback to in-batch raw means.
+    raw_per_bench_prefix = "rollout/raw_per_bench_reward_unfiltered/"
+    unfiltered_benches = {
+        k[len(raw_per_bench_prefix) :]: float(v)
+        for k, v in extra.items()
+        if k.startswith(raw_per_bench_prefix) and isinstance(v, Number) and not isinstance(v, bool)
+    }
     raw_per_bench: dict[str, list[float]] = {}
     for rkey, rval in raw_means.items():
         if rkey in bench_by_rollout:
             raw_per_bench.setdefault(bench_by_rollout[rkey], []).append(rval)
-    for bench, vals in sorted(raw_per_bench.items()):
-        metrics[f"raw_per_bench_reward/{bench}"] = sum(vals) / len(vals)
+    if unfiltered_benches:
+        for bench, val in sorted(unfiltered_benches.items()):
+            metrics[f"raw_per_bench_reward/{bench}"] = val
+    else:
+        for bench, vals in sorted(raw_per_bench.items()):
+            metrics[f"raw_per_bench_reward/{bench}"] = sum(vals) / len(vals)
 
     post_per_bench: dict[str, list[float]] = {}
     for rkey, rval in post_means.items():

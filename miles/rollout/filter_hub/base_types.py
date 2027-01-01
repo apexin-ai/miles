@@ -43,6 +43,8 @@ class MetricGatherer:
         self._unfiltered_rollout_reward_count = 0
         self._unfiltered_leaf_reward_sum = 0.0
         self._unfiltered_leaf_reward_count = 0
+        self._unfiltered_bench_reward_sum = defaultdict(float)
+        self._unfiltered_bench_reward_count = defaultdict(int)
 
     @staticmethod
     def _rollout_key(sample: Sample, position: int) -> tuple[str, int | None, int | str]:
@@ -57,8 +59,21 @@ class MetricGatherer:
             return ("sample", getattr(sample, "group_index", None), sample.index)
         return ("position", getattr(sample, "group_index", None), position)
 
+    @staticmethod
+    def _bench_key(sample: Sample) -> str | None:
+        import re as _re
+
+        meta = sample.metadata if isinstance(getattr(sample, "metadata", None), dict) else {}
+        for key in ("benchmark", "bench", "benchmark_name", "source", "dataset"):
+            val = meta.get(key)
+            if isinstance(val, str) and val.strip():
+                cleaned = _re.sub(r"[^A-Za-z0-9._-]+", "_", val.strip()).strip("_")
+                return cleaned or "unknown"
+        return None
+
     def on_group_before_dynamic_filter(self, args: argparse.Namespace, group: list) -> None:
         by_rollout: dict[tuple[str, int | None, int | str], list[float]] = {}
+        bench_by_rollout: dict[tuple[str, int | None, int | str], str] = {}
         for position, sample in enumerate(_iter_group_samples(group)):
             if sample.reward is None:
                 continue
@@ -69,10 +84,19 @@ class MetricGatherer:
             fval = float(value)
             self._unfiltered_leaf_reward_sum += fval
             self._unfiltered_leaf_reward_count += 1
-            by_rollout.setdefault(self._rollout_key(sample, position), []).append(fval)
-        for vals in by_rollout.values():
-            self._unfiltered_rollout_reward_sum += sum(vals) / len(vals)
+            rkey = self._rollout_key(sample, position)
+            by_rollout.setdefault(rkey, []).append(fval)
+            bkey = self._bench_key(sample)
+            if bkey is not None and rkey not in bench_by_rollout:
+                bench_by_rollout[rkey] = bkey
+        for rkey, vals in by_rollout.items():
+            rmean = sum(vals) / len(vals)
+            self._unfiltered_rollout_reward_sum += rmean
             self._unfiltered_rollout_reward_count += 1
+            if rkey in bench_by_rollout:
+                bkey = bench_by_rollout[rkey]
+                self._unfiltered_bench_reward_sum[bkey] += rmean
+                self._unfiltered_bench_reward_count[bkey] += 1
 
     def on_dynamic_filter_drop(self, reason: str | None):
         if not reason:
@@ -92,6 +116,11 @@ class MetricGatherer:
             metrics["rollout/raw_leaf_reward_unfiltered"] = (
                 self._unfiltered_leaf_reward_sum / self._unfiltered_leaf_reward_count
             )
+        for bkey, cnt in sorted(self._unfiltered_bench_reward_count.items()):
+            if cnt > 0:
+                metrics[f"rollout/raw_per_bench_reward_unfiltered/{bkey}"] = (
+                    self._unfiltered_bench_reward_sum[bkey] / cnt
+                )
         return metrics
 
 

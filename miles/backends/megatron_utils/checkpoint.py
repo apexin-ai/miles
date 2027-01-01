@@ -117,6 +117,11 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "assert_checkpoint_writes_allowed",
+    "assert_checkpoint_load_allowed",
+    "acquire_checkpoint_write_lease",
+    "release_checkpoint_write_lease",
+    "checkpoint_write_guard",
+    "is_isolated_verification_run",
     "mark_non_releasable_isolated_verification",
     "save_checkpoint",
     "save_checkpoint_with_lora",
@@ -125,6 +130,7 @@ __all__ = [
 
 STOP_NEW_WRITES_SENTINEL = "STOP_NEW_WRITES"
 GUARD_HEALTH_FILENAME = "GUARD_HEALTH.json"
+INFLIGHT_SAVE_LEASE_FILENAME = "INFLIGHT_SAVE_LEASE.json"
 NON_RELEASABLE_ISOLATED_MARKER = "NON_RELEASABLE_ISOLATED_VERIFICATION.json"
 
 
@@ -135,9 +141,55 @@ def _resolve_existing_statvfs_target(base: Path) -> Path:
     return cur
 
 
+def is_isolated_verification_run(args: Any | None = None) -> bool:
+    """Return True if this process/args is authorized for isolated-verification non-releasable runs."""
+    raw_rc = os.environ.get("Q38_RL_RUN_CLASS", "").strip()
+    if raw_rc == "isolated_verification":
+        return True
+    if raw_rc == "formal_training":
+        return False
+    if args is None:
+        return False
+    if getattr(args, "allow_isolated_verification_samples", False) is True:
+        return True
+    backend = getattr(args, "backend", None)
+    if backend is not None and getattr(backend, "allow_isolated_verification_samples", False) is True:
+        return True
+    return False
+
+
+def assert_checkpoint_load_allowed(load_path: str | Path | None, *, args: Any | None = None) -> None:
+    """Fail-closed guard preventing formal training/release paths from loading checkpoints
+    stamped with ``NON_RELEASABLE_ISOLATED_VERIFICATION.json``.
+    """
+    if not load_path or is_isolated_verification_run(args):
+        return
+    base = Path(load_path)
+    candidates: list[Path] = [
+        base / NON_RELEASABLE_ISOLATED_MARKER,
+        base.parent / NON_RELEASABLE_ISOLATED_MARKER,
+        base / "release" / NON_RELEASABLE_ISOLATED_MARKER,
+    ]
+    marker_txt = base / "latest_checkpointed_iteration.txt"
+    if marker_txt.is_file() and not marker_txt.is_symlink():
+        try:
+            raw_it = marker_txt.read_text(encoding="utf-8").strip()
+            if raw_it.isdigit() and int(raw_it) > 0:
+                candidates.append(base / f"iter_{int(raw_it):07d}" / NON_RELEASABLE_ISOLATED_MARKER)
+        except OSError:
+            pass
+    for cand in candidates:
+        if cand.exists() or cand.is_symlink():
+            raise RuntimeError(
+                f"ISOLATION VIOLATION: refusing to load non-releasable isolated-verification checkpoint "
+                f"({cand}) in formal mode (Q38_RL_RUN_CLASS != 'isolated_verification')."
+            )
+
+
 def mark_non_releasable_isolated_verification(save_dir: str | Path | None, *, iteration: int | None = None) -> None:
-    """Stamp ``NON_RELEASABLE_ISOLATED_VERIFICATION.json`` on every checkpoint saved in
-    isolated-verification mode so non-releasable verification weights can never be promoted.
+    """Atomically stamp ``NON_RELEASABLE_ISOLATED_VERIFICATION.json`` into BOTH ``save_dir``
+    and ``save_dir/iter_XXXXXXX`` (creating ``iter_XXXXXXX`` if needed so the marker is visible
+    BEFORE Megatron publishes ``latest_checkpointed_iteration.txt`` or ``release/``).
     """
     if not save_dir:
         return
@@ -153,15 +205,114 @@ def mark_non_releasable_isolated_verification(save_dir: str | Path | None, *, it
         "stamped_at_utc": _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime()),
     }
     base = Path(save_dir)
+    base.mkdir(parents=True, exist_ok=True)
     targets = [base]
     if iteration is not None and int(iteration) >= 0:
-        targets.append(base / f"iter_{int(iteration):07d}")
+        iter_dir = base / f"iter_{int(iteration):07d}"
+        iter_dir.mkdir(parents=True, exist_ok=True)
+        targets.append(iter_dir)
+    raw = _json.dumps(payload, indent=2, sort_keys=True) + "\n"
     for d in targets:
-        if d.exists() and d.is_dir():
-            marker = d / NON_RELEASABLE_ISOLATED_MARKER
-            tmp = d / f".{NON_RELEASABLE_ISOLATED_MARKER}.tmp.{os.getpid()}"
-            tmp.write_text(_json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            os.replace(tmp, marker)
+        marker = d / NON_RELEASABLE_ISOLATED_MARKER
+        tmp = d / f".{NON_RELEASABLE_ISOLATED_MARKER}.tmp.{os.getpid()}"
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, marker)
+
+
+def acquire_checkpoint_write_lease(
+    save_dir: str | Path | None,
+    *,
+    iteration: int | None = None,
+    lease_ttl_secs: float = 1800.0,
+) -> Path | None:
+    """Atomically verify CPFS headroom/health/slots AND acquire exclusive ``INFLIGHT_SAVE_LEASE.json``
+    via ``O_CREAT | O_EXCL`` so only one save authorization can be active at a time AND
+    ``checkpoint_retention_guard.py`` recognizes an authorized in-flight first save.
+    """
+    assert_checkpoint_writes_allowed(save_dir)
+    if not save_dir:
+        return None
+    import json as _json
+    import time as _time
+
+    base = Path(save_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    lease_path = base / INFLIGHT_SAVE_LEASE_FILENAME
+    now = _time.time()
+    payload = {
+        "schema": "q38.inflight_save_lease.v1",
+        "pid": os.getpid(),
+        "run_nonce": os.environ.get("Q38_RL_RUN_NONCE", ""),
+        "iteration": iteration,
+        "acquired_epoch": now,
+        "deadline_epoch": now + max(60.0, float(lease_ttl_secs)),
+    }
+    try:
+        fd = os.open(str(lease_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError as exc:
+        raise RuntimeError(
+            f"CPFS exclusive checkpoint write lease already held at {lease_path}; "
+            "refusing overlapping/unreleased checkpoint save authorization."
+        ) from exc
+    try:
+        os.write(fd, (_json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        try:
+            lease_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    return lease_path
+
+
+def release_checkpoint_write_lease(lease_path: Path | None) -> None:
+    if lease_path is None:
+        return
+    try:
+        if lease_path.exists() and not lease_path.is_symlink():
+            lease_path.unlink()
+    except OSError:
+        pass
+
+
+from contextlib import contextmanager as _contextmanager
+
+
+@_contextmanager
+def checkpoint_write_guard(
+    save_dir: str | Path | None,
+    *,
+    args: Any | None = None,
+    iteration: int | None = None,
+    is_main_rank: bool = True,
+):
+    """Unified save-path guard covering BOTH non-LoRA full-parameter and LoRA saves:
+      1. Rank 0 atomically verifies CPFS headroom/health/slots and acquires ``INFLIGHT_SAVE_LEASE.json``.
+      2. If running in isolated-verification mode, rank 0 stamps ``NON_RELEASABLE_ISOLATED_VERIFICATION.json``
+         into BOTH ``save_dir`` and ``iter_XXXXXXX`` BEFORE save publishes tracker/release (and re-stamps after).
+      3. Releases ``INFLIGHT_SAVE_LEASE.json`` cleanly on completion or exception.
+    """
+    lease_path: Path | None = None
+    isolated = is_isolated_verification_run(args)
+    if is_main_rank:
+        lease_path = acquire_checkpoint_write_lease(save_dir, iteration=iteration)
+        if isolated:
+            mark_non_releasable_isolated_verification(save_dir, iteration=iteration)
+    else:
+        assert_checkpoint_writes_allowed(save_dir)
+    try:
+        yield lease_path
+        if is_main_rank and isolated:
+            mark_non_releasable_isolated_verification(save_dir, iteration=iteration)
+    finally:
+        if is_main_rank:
+            release_checkpoint_write_lease(lease_path)
 
 
 def assert_checkpoint_writes_allowed(save_dir: str | Path | None) -> None:
@@ -280,6 +431,8 @@ def load_checkpoint(
     load_path = args.backend.load
     ckpt_step = args.backend.ckpt_step
 
+    assert_checkpoint_load_allowed(load_path, args=args)
+
     has_local_checkpoint_manager = "local_checkpoint_manager" in (checkpointing_context or {})
     if has_local_checkpoint_manager:
         logger.info("Skipping disk path validation: using in-memory checkpoint via local_checkpoint_manager")
@@ -341,8 +494,6 @@ def save_checkpoint_with_lora(
     publisher: SnapshotPublisher | None = None,
 ):
     """Extended save that handles LoRA adapters separately."""
-    assert_checkpoint_writes_allowed(getattr(args.backend, "save", None))
-
     if is_lora_model(model):
         assert (
             publisher is not None or args.megatron_to_hf_mode == "raw"
@@ -361,10 +512,7 @@ def save_checkpoint_with_lora(
     else:
         save_checkpoint(iteration, model, optimizer, opt_param_scheduler)
 
-    if (
-        getattr(args, "allow_isolated_verification_samples", False) is True
-        or os.environ.get("Q38_RL_RUN_CLASS", "").strip() == "isolated_verification"
-    ):
+    if is_isolated_verification_run(args):
         mark_non_releasable_isolated_verification(getattr(args.backend, "save", None), iteration=iteration)
 
 

@@ -127,15 +127,28 @@ def isolated_verification_samples_allowed(args: Any) -> bool:
     return bool(getattr(args, "allow_isolated_verification_samples", False) is True)
 
 
-def is_sample_eligible_for_group_filter(args: Any, sample: Any) -> tuple[bool, float | None, str]:
+_VALID_COMPLETED_OR_TRUNC_STATUSES = frozenset(
+    {"completed", "finished", "ok", "success", "done", "truncated", "max_turns", "length_limit", "overlong"}
+)
+
+
+def is_sample_eligible_for_group_filter(
+    args: Any,
+    sample: Any,
+    *,
+    require_verdict: bool = False,
+    min_reward: float | None = None,
+    max_reward: float | None = None,
+) -> tuple[bool, float | None, str]:
     """Unified pre-zero-var sample eligibility check aligned with ``sample_filters.py``
     and ``envs.curriculum_pool.DynamicCurriculumPool``.
 
-    Rejects infra/aborted samples, explicit ``has_verdict is False``, explicit
+    Rejects infra/aborted samples, explicit ``has_verdict is False`` (and missing ``has_verdict``
+    when ``require_verdict=True``), invalid statuses when ``require_verdict=True``, explicit
     ``formal_training_eligible is False`` / ``isolated_verification_only is True`` (unless
     explicitly running in controlled ``isolated_verification`` mode via
     ``--allow-isolated-verification-samples``), ``exclude_from_group_norm is True``, and
-    missing/non-finite rewards.
+    missing/non-finite/out-of-range rewards.
     """
     if _is_infra_or_aborted_sample(sample):
         return False, None, "infra_or_aborted"
@@ -143,7 +156,14 @@ def is_sample_eligible_for_group_filter(args: Any, sample: Any) -> tuple[bool, f
     meta = meta if isinstance(meta, dict) else {}
     if meta.get("exclude_from_group_norm") is True:
         return False, None, "excluded_from_group_norm"
-    if "has_verdict" in meta and meta.get("has_verdict") is not True:
+    has_verdict_val = _sample_meta_field(sample, "has_verdict", None)
+    if require_verdict:
+        if has_verdict_val is not True:
+            return False, None, "missing_verdict"
+        st_tokens = _status_tokens(_sample_meta_field(sample, "status", None))
+        if not st_tokens or not (st_tokens & _VALID_COMPLETED_OR_TRUNC_STATUSES):
+            return False, None, "invalid_status"
+    elif "has_verdict" in meta and meta.get("has_verdict") is not True:
         return False, None, "missing_verdict"
     allow_isolated = isolated_verification_samples_allowed(args)
     if not allow_isolated:
@@ -162,6 +182,10 @@ def is_sample_eligible_for_group_filter(args: Any, sample: Any) -> tuple[bool, f
     fval = float(raw_reward)
     if not math.isfinite(fval):
         return False, None, "non_finite_reward"
+    if min_reward is not None and fval < min_reward:
+        return False, None, "reward_below_min"
+    if max_reward is not None and fval > max_reward:
+        return False, None, "reward_above_max"
     return True, fval, "eligible"
 
 
