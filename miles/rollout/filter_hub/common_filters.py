@@ -1,5 +1,7 @@
 from argparse import Namespace
 from dataclasses import dataclass
+import math
+from typing import Any
 
 import torch
 
@@ -7,6 +9,142 @@ from miles.rollout.filter_hub.base_types import FilterOutput, call_dynamic_filte
 from miles.utils.types import Sample
 
 Group = list[Sample | list[Sample]]
+
+_INFRA_VERDICT_CLASSES = frozenset(
+    {
+        "infra_error",
+        "infra_failure",
+        "timeout_infra",
+        "cancelled",
+        "canceled",
+        "transport_error",
+        "api_error",
+        "sandbox_error",
+    }
+)
+_INFRA_STATUS_TOKENS = frozenset(
+    {
+        "aborted",
+        "failed",
+        "failed_infra",
+        "infra_error",
+        "infra_failure",
+        "timeout",
+        "timeout_infra",
+        "cancelled",
+        "canceled",
+        "error",
+    }
+)
+
+
+def _sample_meta_field(sample: Any, key: str, default: Any = None) -> Any:
+    if isinstance(sample, dict):
+        if key in sample:
+            return sample[key]
+        meta = sample.get("metadata")
+        if isinstance(meta, dict) and key in meta:
+            return meta[key]
+        return default
+    if hasattr(sample, key):
+        val = getattr(sample, key)
+        if val is not None:
+            return val
+    meta = getattr(sample, "metadata", None)
+    if isinstance(meta, dict) and key in meta:
+        return meta[key]
+    return default
+
+
+def _status_tokens(raw_status: Any) -> set[str]:
+    if raw_status is None:
+        return set()
+    tokens: set[str] = set()
+    for attr in ("name", "value"):
+        val = getattr(raw_status, attr, None)
+        if isinstance(val, str) and val.strip():
+            tokens.add(val.strip().lower())
+    if isinstance(raw_status, str) and raw_status.strip():
+        s = raw_status.strip().lower()
+        tokens.add(s)
+        if "." in s:
+            tokens.add(s.rsplit(".", 1)[-1])
+    return tokens
+
+
+def _has_nested_infra_error(sample: Any) -> bool:
+    for traj_key in ("trajectory", "trajectory_turns", "turns", "steps"):
+        turns = _sample_meta_field(sample, traj_key, None)
+        if not isinstance(turns, list):
+            continue
+        for turn in turns:
+            if not isinstance(turn, dict) and not hasattr(turn, "__dict__"):
+                continue
+            if _sample_meta_field(turn, "infra_api_error", False) is True:
+                return True
+            t_vc = str(_sample_meta_field(turn, "verdict_class", "") or "").strip().lower()
+            if t_vc in _INFRA_VERDICT_CLASSES:
+                return True
+            if _status_tokens(_sample_meta_field(turn, "status", None)) & _INFRA_STATUS_TOKENS:
+                return True
+    return False
+
+
+def _is_infra_or_aborted_sample(sample: Any) -> bool:
+    if getattr(sample, "status", None) == Sample.Status.ABORTED:
+        return True
+    if _sample_meta_field(sample, "infra_api_error", False) is True:
+        return True
+    if _has_nested_infra_error(sample):
+        return True
+    vc = str(_sample_meta_field(sample, "verdict_class", "") or "").strip().lower()
+    if vc in _INFRA_VERDICT_CLASSES:
+        return True
+    if _status_tokens(_sample_meta_field(sample, "status", None)) & _INFRA_STATUS_TOKENS:
+        return True
+    return False
+
+
+def is_sample_eligible_for_group_filter(args: Any, sample: Any) -> tuple[bool, float | None, str]:
+    """Unified pre-zero-var sample eligibility check aligned with ``sample_filters.py``
+    and ``envs.curriculum_pool.DynamicCurriculumPool``.
+
+    Rejects infra/aborted samples, explicit ``has_verdict is False``, explicit
+    ``formal_training_eligible is False`` / ``isolated_verification_only is True``,
+    ``exclude_from_group_norm is True``, and missing/non-finite rewards.
+    """
+    if _is_infra_or_aborted_sample(sample):
+        return False, None, "infra_or_aborted"
+    meta = sample.get("metadata") if isinstance(sample, dict) else getattr(sample, "metadata", None)
+    meta = meta if isinstance(meta, dict) else {}
+    if meta.get("exclude_from_group_norm") is True:
+        return False, None, "excluded_from_group_norm"
+    if "has_verdict" in meta and meta.get("has_verdict") is not True:
+        return False, None, "missing_verdict"
+    if meta.get("isolated_verification_only") is True:
+        return False, None, "isolated_verification_only"
+    if "formal_training_eligible" in meta and meta.get("formal_training_eligible") is not True:
+        return False, None, "not_formal_training_eligible"
+
+    raw_reward = (
+        sample.get("reward")
+        if isinstance(sample, dict)
+        else (sample.get_reward_value(args) if hasattr(sample, "get_reward_value") else getattr(sample, "reward", None))
+    )
+    if isinstance(raw_reward, bool) or not isinstance(raw_reward, (int, float)):
+        return False, None, "invalid_reward"
+    fval = float(raw_reward)
+    if not math.isfinite(fval):
+        return False, None, "non_finite_reward"
+    return True, fval, "eligible"
+
+
+def _distinct_trajectory_key(sample: Any) -> str:
+    for key in ("session_id", "campaign_id", "sample_idx", "rollout_id", "index"):
+        val = _sample_meta_field(sample, key, None)
+        if val is not None and str(val).strip() != "":
+            return f"{key}:{val}"
+    return f"obj:{id(sample)}"
 
 
 @dataclass(frozen=True)
@@ -80,32 +218,58 @@ def apply_preput_filters(args: Namespace, dynamic_filter, samples: Group, **kwar
 
 
 def apply_aborted_filter(args: Namespace, samples: Group, **kwargs) -> FilterOutput:
-    """Reject entire group if any sample was aborted (e.g. env timeout, Docker crash)."""
-    if any(sample.status == Sample.Status.ABORTED for sample in iter_samples(samples)):
+    """Reject entire group if any sample was aborted or suffered an infra/sandbox failure."""
+    if any(_is_infra_or_aborted_sample(sample) for sample in iter_samples(samples)):
         return FilterOutput(keep=False, reason="group_has_aborted")
     return FilterOutput(keep=True)
 
 
 def apply_missing_reward_filter(args: Namespace, samples: Group, **kwargs) -> FilterOutput:
-    if any(sample.reward is None or sample.get_reward_value(args) is None for sample in iter_samples(samples)):
-        return FilterOutput(keep=False, reason="group_has_missing_reward")
+    for sample in iter_samples(samples):
+        meta = sample.metadata if isinstance(getattr(sample, "metadata", None), dict) else {}
+        if "has_verdict" in meta and meta.get("has_verdict") is not True:
+            return FilterOutput(keep=False, reason="group_has_missing_verdict")
+        if meta.get("isolated_verification_only") is True:
+            return FilterOutput(keep=False, reason="group_has_isolated_only_sample")
+        if "formal_training_eligible" in meta and meta.get("formal_training_eligible") is not True:
+            return FilterOutput(keep=False, reason="group_has_ineligible_sample")
+        rew = sample.get_reward_value(args) if sample.reward is not None else None
+        if rew is None or isinstance(rew, bool) or not isinstance(rew, (int, float)) or not math.isfinite(float(rew)):
+            return FilterOutput(keep=False, reason="group_has_missing_reward")
     return FilterOutput(keep=True)
 
 
 def apply_reward_nonzero_std_filter(args, samples: list[Sample | list[Sample]], **kwargs):
     flat = list(iter_samples(samples))
-    rewards = [sample.get_reward_value(args) for sample in flat]
-    if not rewards:
+    if not flat:
         return FilterOutput(keep=False, reason="zero_std_empty")
+
+    # Unified eligibility & distinct-trajectory deduplication aligned with curriculum_zero_var_pool
+    # so infra/ineligible leaves or repeated branches of one rollout cannot distort zero-var filtering.
+    eligible_samples: list[Any] = []
+    rewards_by_traj: dict[str, list[float]] = {}
+    baselines_by_traj: dict[str, float | None] = {}
+    for sample in flat:
+        ok, fval, _reason = is_sample_eligible_for_group_filter(args, sample)
+        if not ok or fval is None:
+            continue
+        eligible_samples.append(sample)
+        tkey = _distinct_trajectory_key(sample)
+        rewards_by_traj.setdefault(tkey, []).append(fval)
+        meta = sample.metadata if isinstance(getattr(sample, "metadata", None), dict) else {}
+        if tkey not in baselines_by_traj:
+            baselines_by_traj[tkey] = meta.get("partial_group_baseline")
+
+    if not rewards_by_traj:
+        return FilterOutput(keep=False, reason="zero_std_ineligible")
+
+    traj_keys = list(rewards_by_traj.keys())
+    rewards = [sum(rewards_by_traj[k]) / len(rewards_by_traj[k]) for k in traj_keys]
+    baselines = [baselines_by_traj[k] for k in traj_keys]
+
     # Partial-group tail samples (trajectories k+1..N dispatched after early k/N group)
     # carry their group's cached CPU scalar baseline in metadata["partial_group_baseline"].
     # They arrive as single-episode groups (len==1), where torch.std() is NaN; check |r - b|.
-    baselines = [
-        (sample.metadata or {}).get("partial_group_baseline")
-        if isinstance(sample.metadata, dict)
-        else None
-        for sample in flat
-    ]
     if all(b is not None for b in baselines):
         keep = any(abs(float(r) - float(b)) > 1e-8 for r, b in zip(rewards, baselines))
         return FilterOutput(
@@ -114,7 +278,7 @@ def apply_reward_nonzero_std_filter(args, samples: list[Sample | list[Sample]], 
         )
     if len(rewards) < 2:
         return FilterOutput(keep=False, reason=f"zero_std_single_{round(float(rewards[0]), 1)}")
-    keep = bool(torch.tensor(rewards, dtype=torch.float64).std() > 1e-8)
+    keep = bool((max(rewards) - min(rewards)) > 1e-8 and torch.tensor(rewards, dtype=torch.float64).std() > 1e-8)
     return FilterOutput(
         keep=keep,
         reason=None if keep else f"zero_std_{round(float(rewards[0]), 1)}",

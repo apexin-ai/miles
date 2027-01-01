@@ -262,8 +262,10 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         _t_step_start = time.perf_counter()
         step_rollout_secs = 0.0
         step_train_secs = 0.0
+        step_release_secs = 0.0
         step_sync_secs = 0.0
         step_save_secs = 0.0
+        step_eval_secs = 0.0
 
         # Sync the last generation
         if rollout_data_next_future is not None:
@@ -307,8 +309,10 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 actor_model.train(rollout_id, rollout_data_curr_ref)
             )
         step_train_secs = time.perf_counter() - _t_train
+        _t_release = time.perf_counter()
         remove_rollout_data_refs(args, rollout_data_curr_ref)
         await rollout_executor.release(rollout_id)
+        step_release_secs = time.perf_counter() - _t_release
 
         external_save = args.save_trigger_sentinel is not None and os.path.exists(args.save_trigger_sentinel)
         if external_save or should_save(args, rollout_id, num_rollout_per_epoch):
@@ -347,18 +351,6 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             if defer_next_drain and not args.colocate:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
 
-        # TC-03 Day-1 per-step wall-time breakdown (rollout / train / sync / save / overhead / total) to W&B & JSONL.
-        wall_metrics = build_step_wall_time_metrics(
-            rollout_secs=step_rollout_secs,
-            train_secs=step_train_secs,
-            sync_secs=step_sync_secs,
-            save_secs=step_save_secs,
-            total_wall_secs=time.perf_counter() - _t_step_start,
-        )
-        step = compute_rollout_step(args, rollout_id)
-        ns_wall, step_key = namespace_metrics(wall_metrics, trainer_model_id=None, step_name="rollout/step", step=step)
-        tracking.log(args, ns_wall, step_key=step_key)
-        append_metrics_jsonl(args, {"event": "step_wall_time", "rollout_id": rollout_id, "step": step, **ns_wall})
         if args.colocate:
             if args.offload_rollout:
                 await inference_controller.onload_kv()
@@ -367,8 +359,25 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
 
         if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch, args.num_rollout):
+            _t_eval = time.perf_counter()
             await inference_controller.prepare_eval()
             await eval_dispatcher.dispatch(rollout_id, force=rollout_id == args.num_rollout - 1)
+            step_eval_secs = time.perf_counter() - _t_eval
+
+        # TC-03 Day-1 per-step wall-time breakdown (rollout / train / release / sync / save / eval / overhead / total).
+        wall_metrics = build_step_wall_time_metrics(
+            rollout_secs=step_rollout_secs,
+            train_secs=step_train_secs,
+            release_secs=step_release_secs,
+            sync_secs=step_sync_secs,
+            save_secs=step_save_secs,
+            eval_secs=step_eval_secs,
+            total_wall_secs=time.perf_counter() - _t_step_start,
+        )
+        step = compute_rollout_step(args, rollout_id)
+        ns_wall, step_key = namespace_metrics(wall_metrics, trainer_model_id=None, step_name="rollout/step", step=step)
+        tracking.log(args, ns_wall, step_key=step_key)
+        append_metrics_jsonl(args, {"event": "step_wall_time", "rollout_id": rollout_id, "step": step, **ns_wall})
 
         if (
             args.debug_exit_after_rollout is not None

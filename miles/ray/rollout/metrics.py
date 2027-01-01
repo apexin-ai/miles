@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import os
 import re
 from collections.abc import Callable
@@ -139,31 +140,66 @@ def _extract_benchmark_name(sample: Sample) -> str | None:
     return None
 
 
+def _is_post_filter_sample(sample: Sample) -> bool:
+    if getattr(sample, "remove_sample", False) is True:
+        return False
+    meta = sample.metadata if isinstance(getattr(sample, "metadata", None), dict) else {}
+    if meta.get("exclude_from_group_norm") is True:
+        return False
+    if meta.get("infra_api_error") is True:
+        return False
+    if "has_verdict" in meta and meta.get("has_verdict") is not True:
+        return False
+    return True
+
+
+def _pass_at_k_unbiased(n: int, c: int, k: int) -> float:
+    if n < k or k <= 0:
+        return 0.0
+    if n - c < k:
+        return 1.0
+    return 1.0 - (math.comb(n - c, k) / math.comb(n, k))
+
+
 def _compute_tc03_observability_metrics(
     args: Any,
     samples: list[Sample],
     rollout_extra_metrics: dict[str, Any] | None = None,
 ) -> dict[str, float]:
     """Compute TC-03 Day-1 observability metrics:
-    - ``mean_reward``
-    - ``per_bench_reward/<bench>``
+    - split raw vs post-filter ``raw_mean_reward`` / ``post_filter_mean_reward`` / ``mean_reward``
+    - split ``raw_per_bench_reward/<bench>`` / ``post_filter_per_bench_reward/<bench>`` / ``per_bench_reward/<bench>``
+    - ``raw_sample_count`` / ``post_filter_sample_count`` / ``filtered_sample_ratio``
     - ``zero_var_drop_rate``
-    - ``off_policy_lag`` / ``off_policy_lag_max``
+    - rollout-deduplicated ``pass@1`` and ``pass@8`` (or ``pass@G``)
+    - ``off_policy_lag`` / ``off_policy_lag_max`` (NEVER fabricated as 0 when weight_version is missing!)
     """
     metrics: dict[str, float] = {}
     if not samples:
         return metrics
 
-    rewards_by_rollout: dict[tuple[str, int | None, int], list[float]] = {}
+    raw_rewards_by_rollout: dict[tuple[str, int | None, int], list[float]] = {}
+    post_rewards_by_rollout: dict[tuple[str, int | None, int], list[float]] = {}
     bench_by_rollout: dict[tuple[str, int | None, int], str] = {}
+    group_by_rollout: dict[tuple[str, int | None, int], Any] = {}
     lags: list[float] = []
+    has_numeric_weight_version = False
+    post_sample_count = 0
 
     use_metadata_reward = bool(samples[0].metadata and "raw_reward" in samples[0].metadata)
     for position, sample in enumerate(samples):
         rkey = _get_rollout_key(sample, position)
+        group_by_rollout.setdefault(rkey, getattr(sample, "group_index", None))
         raw_reward = sample.metadata["raw_reward"] if use_metadata_reward else sample.get_reward_value(args)
+        is_post = _is_post_filter_sample(sample)
+        if is_post:
+            post_sample_count += 1
         if isinstance(raw_reward, Number) and not isinstance(raw_reward, bool):
-            rewards_by_rollout.setdefault(rkey, []).append(float(raw_reward))
+            fval = float(raw_reward)
+            if math.isfinite(fval):
+                raw_rewards_by_rollout.setdefault(rkey, []).append(fval)
+                if is_post:
+                    post_rewards_by_rollout.setdefault(rkey, []).append(fval)
         bench = _extract_benchmark_name(sample)
         if bench is not None and rkey not in bench_by_rollout:
             bench_by_rollout[rkey] = bench
@@ -171,25 +207,78 @@ def _compute_tc03_observability_metrics(
         meta = sample.metadata if isinstance(sample.metadata, dict) else {}
         if isinstance(meta.get("off_policy_lag"), Number) and not isinstance(meta.get("off_policy_lag"), bool):
             lags.append(float(meta["off_policy_lag"]))
+            has_numeric_weight_version = True
         else:
             for call in getattr(sample, "weight_versions", ()) or ():
                 if (plag := getattr(call, "prefill_lag", None)) is not None:
                     lags.append(float(plag))
+                    has_numeric_weight_version = True
+        if not has_numeric_weight_version:
+            spans = getattr(sample, "all_weight_version_spans", None) or ()
+            if compute_numeric_versions_of_spans(spans):
+                has_numeric_weight_version = True
 
     extra = rollout_extra_metrics or {}
-    rollout_means = {rkey: sum(vals) / len(vals) for rkey, vals in rewards_by_rollout.items() if vals}
-    if rollout_means:
-        metrics["mean_reward"] = sum(rollout_means.values()) / len(rollout_means)
-        metrics["raw_mean_reward"] = metrics["mean_reward"]
+    raw_means = {rkey: sum(vals) / len(vals) for rkey, vals in raw_rewards_by_rollout.items() if vals}
+    post_means = {rkey: sum(vals) / len(vals) for rkey, vals in post_rewards_by_rollout.items() if vals}
+
+    metrics["raw_sample_count"] = float(len(samples))
+    metrics["post_filter_sample_count"] = float(post_sample_count)
+    metrics["filtered_sample_ratio"] = float(len(samples) - post_sample_count) / float(len(samples))
+
+    if raw_means:
+        metrics["raw_mean_reward"] = sum(raw_means.values()) / len(raw_means)
     if isinstance(extra.get("rollout/raw_reward_unfiltered"), Number):
         metrics["raw_mean_reward"] = float(extra["rollout/raw_reward_unfiltered"])
 
-    per_bench: dict[str, list[float]] = {}
-    for rkey, rval in rollout_means.items():
+    if post_means:
+        metrics["post_filter_mean_reward"] = sum(post_means.values()) / len(post_means)
+        metrics["mean_reward"] = metrics["post_filter_mean_reward"]
+    elif "raw_mean_reward" in metrics:
+        metrics["mean_reward"] = metrics["raw_mean_reward"]
+
+    raw_per_bench: dict[str, list[float]] = {}
+    for rkey, rval in raw_means.items():
         if rkey in bench_by_rollout:
-            per_bench.setdefault(bench_by_rollout[rkey], []).append(rval)
-    for bench, vals in sorted(per_bench.items()):
-        metrics[f"per_bench_reward/{bench}"] = sum(vals) / len(vals)
+            raw_per_bench.setdefault(bench_by_rollout[rkey], []).append(rval)
+    for bench, vals in sorted(raw_per_bench.items()):
+        metrics[f"raw_per_bench_reward/{bench}"] = sum(vals) / len(vals)
+
+    post_per_bench: dict[str, list[float]] = {}
+    for rkey, rval in post_means.items():
+        if rkey in bench_by_rollout:
+            post_per_bench.setdefault(bench_by_rollout[rkey], []).append(rval)
+    for bench, vals in sorted(post_per_bench.items()):
+        val = sum(vals) / len(vals)
+        metrics[f"post_filter_per_bench_reward/{bench}"] = val
+        metrics[f"per_bench_reward/{bench}"] = val
+    for bench, vals in sorted(raw_per_bench.items()):
+        if f"per_bench_reward/{bench}" not in metrics:
+            metrics[f"per_bench_reward/{bench}"] = sum(vals) / len(vals)
+
+    # Rollout-deduplicated pass@1 and pass@G (e.g. pass@8) robust to Session v2 branch splitting.
+    group_rollouts: dict[Any, list[float]] = {}
+    for rkey, rval in post_means.items():
+        gidx = group_by_rollout.get(rkey)
+        if gidx is not None:
+            group_rollouts.setdefault(gidx, []).append(rval)
+    if group_rollouts:
+        pass1_vals = [
+            _pass_at_k_unbiased(len(rvals), sum(1 for r in rvals if r >= 1.0 - 1e-9), 1)
+            for rvals in group_rollouts.values()
+            if len(rvals) >= 1
+        ]
+        if pass1_vals:
+            metrics["pass@1"] = sum(pass1_vals) / len(pass1_vals)
+        n_per_prompt = int(getattr(args, "n_samples_per_prompt", 8) or 8)
+        if n_per_prompt > 1:
+            pass_g_vals = [
+                _pass_at_k_unbiased(len(rvals), sum(1 for r in rvals if r >= 1.0 - 1e-9), n_per_prompt)
+                for rvals in group_rollouts.values()
+                if len(rvals) >= n_per_prompt
+            ]
+            if pass_g_vals:
+                metrics[f"pass@{n_per_prompt}"] = sum(pass_g_vals) / len(pass_g_vals)
 
     # Prefer dynamic-filter zero-std drop ratio when available; otherwise fall back to in-batch zero_std fraction.
     drop_zero_std = 0.0
@@ -203,6 +292,8 @@ def _compute_tc03_observability_metrics(
         zero_std_info = _compute_zero_std_metrics(args, samples)
         metrics["zero_var_drop_rate"] = float(zero_std_info.get("zero_std/percentage", 0.0))
 
+    # Do NOT fabricate 0.0 for missing weight_version / off_policy_lag!
+    metrics["weight_version_observed"] = 1.0 if has_numeric_weight_version else 0.0
     if lags:
         metrics["off_policy_lag"] = sum(lags) / len(lags)
         metrics["off_policy_lag_max"] = max(lags)
@@ -223,21 +314,27 @@ def build_step_wall_time_metrics(
     train_secs: float,
     sync_secs: float,
     save_secs: float = 0.0,
+    release_secs: float = 0.0,
+    eval_secs: float = 0.0,
     total_wall_secs: float | None = None,
 ) -> dict[str, float]:
-    """Build TC-03 per-step wall-clock breakdown metrics (rollout / train / sync / save / overhead / total)."""
+    """Build TC-03 per-step wall-clock breakdown metrics (rollout / train / release / sync / save / eval / overhead / total)."""
     r_s = max(0.0, float(rollout_secs))
     t_s = max(0.0, float(train_secs))
+    rel_s = max(0.0, float(release_secs))
     s_s = max(0.0, float(sync_secs))
     sv_s = max(0.0, float(save_secs))
-    parts_sum = r_s + t_s + s_s + sv_s
+    ev_s = max(0.0, float(eval_secs))
+    parts_sum = r_s + t_s + rel_s + s_s + sv_s + ev_s
     wall = max(parts_sum, float(total_wall_secs)) if total_wall_secs is not None else parts_sum
     return {
         "perf/step_wall_time": wall,
         "perf/step_rollout_time": r_s,
         "perf/step_train_time": t_s,
+        "perf/step_release_time": rel_s,
         "perf/step_sync_time": s_s,
         "perf/step_save_time": sv_s,
+        "perf/step_eval_time": ev_s,
         "perf/step_overhead_time": max(0.0, wall - parts_sum),
     }
 
@@ -420,11 +517,14 @@ def _compute_perf_metrics_from_samples(args, samples, rollout_time):
         log_dict |= dict_add_prefix(compute_statistics(non_generation_time), "non_generation_time/")
 
     def token_perf(response_lengths, non_generation_time, key=""):
+        if not response_lengths or rollout_time <= 0:
+            return
         max_response_length = max(response_lengths)
-        if args.inference_runtime_mut_state.gpu_count:
-            log_dict[f"{key}tokens_per_gpu_per_sec"] = (
-                sum(response_lengths) / rollout_time / args.inference_runtime_mut_state.gpu_count
-            )
+        total_tokens = sum(response_lengths)
+        log_dict[f"{key}tokens_per_sec"] = total_tokens / rollout_time
+        gpu_count = getattr(getattr(args, "inference_runtime_mut_state", None), "gpu_count", 0)
+        if gpu_count:
+            log_dict[f"{key}tokens_per_gpu_per_sec"] = total_tokens / rollout_time / gpu_count
         log_dict[f"longest_{key}sample_tokens_per_sec"] = max_response_length / rollout_time
 
         if max(non_generation_time) == 0:
@@ -436,9 +536,10 @@ def _compute_perf_metrics_from_samples(args, samples, rollout_time):
         mean_non_generation_time = sum(non_generation_time) / len(non_generation_time)
 
         log_dict[f"longest_{key}sample_non_generation_time"] = mean_non_generation_time
-        log_dict[f"longest_{key}sample_tokens_per_sec_without_non_generation"] = max_response_length / (
-            rollout_time - mean_non_generation_time
-        )
+        if rollout_time > mean_non_generation_time:
+            log_dict[f"longest_{key}sample_tokens_per_sec_without_non_generation"] = max_response_length / (
+                rollout_time - mean_non_generation_time
+            )
 
     token_perf([sample.response_length for sample in samples], non_generation_time, key="")
     token_perf([sample.effective_response_length for sample in samples], non_generation_time, key="effective_")

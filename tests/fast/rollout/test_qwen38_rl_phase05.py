@@ -498,6 +498,7 @@ class TestQwen38RLPhase05(unittest.TestCase):
         self.assertIn("append_metrics_jsonl(", train_async_src)
 
         # Execute TC-03 helpers cleanly without numpy/torch imports
+        import math as _math
         import re as _re
         from numbers import Number as _Number
 
@@ -514,6 +515,7 @@ class TestQwen38RLPhase05(unittest.TestCase):
 
         ns: dict[str, Any] = {
             "json": json,
+            "math": _math,
             "os": os,
             "re": _re,
             "Path": Path,
@@ -524,48 +526,89 @@ class TestQwen38RLPhase05(unittest.TestCase):
             "group_by": _group_by,
             "_get_rollout_key": _get_rollout_key,
             "_compute_zero_std_metrics": lambda args, samples: {"zero_std/percentage": 0.25},
+            "compute_numeric_versions_of_spans": lambda spans: [
+                int(getattr(sp, "version", sp)) for sp in (spans or ()) if str(getattr(sp, "version", sp)).isdigit()
+            ],
         }
         start_idx = metrics_src.index("def append_metrics_jsonl(")
         end_idx = metrics_src.index("def _compute_metrics_from_samples(")
         exec(compile(metrics_src[start_idx:end_idx], "metrics.py", "exec"), ns)
 
+        # Include one filtered/excluded sample (reward=0.0, remove_sample=True) to verify split raw vs post-filter!
         samples = [
-            _FakeSample(index=0, group_index=0, reward=1.0, metadata={"benchmark": "livecodebench_v6_ae", "off_policy_lag": 1}),
-            _FakeSample(index=1, group_index=0, reward=0.0, metadata={"benchmark": "livecodebench_v6_ae", "off_policy_lag": 3}),
-            _FakeSample(index=2, group_index=1, reward=1.0, metadata={"benchmark": "tb40_cpu_noweb_apr_ae", "off_policy_lag": 2}),
-            _FakeSample(index=3, group_index=1, reward=1.0, metadata={"benchmark": "tb_science_ae", "off_policy_lag": 2}),
+            _FakeSample(index=0, group_index=0, rollout_id=10, reward=1.0, metadata={"benchmark": "livecodebench_v6_ae", "off_policy_lag": 1}),
+            _FakeSample(index=1, group_index=0, rollout_id=11, reward=0.0, metadata={"benchmark": "livecodebench_v6_ae", "off_policy_lag": 3}),
+            _FakeSample(index=2, group_index=1, rollout_id=12, reward=1.0, metadata={"benchmark": "tb40_cpu_noweb_apr_ae", "off_policy_lag": 2}),
+            _FakeSample(index=3, group_index=1, rollout_id=13, reward=1.0, metadata={"benchmark": "tb_science_ae", "off_policy_lag": 2}),
+            _FakeSample(index=4, group_index=1, rollout_id=14, reward=0.0, remove_sample=True, metadata={"benchmark": "tb_science_ae", "exclude_from_group_norm": True}),
         ]
         tc03 = ns["_compute_tc03_observability_metrics"](
-            Namespace(reward_key=None),
+            Namespace(reward_key=None, n_samples_per_prompt=2),
             samples,
             {"rollout/dynamic_filter/drop_zero_std": 2},
         )
+        self.assertAlmostEqual(tc03["raw_mean_reward"], 0.6)
+        self.assertAlmostEqual(tc03["post_filter_mean_reward"], 0.75)
         self.assertAlmostEqual(tc03["mean_reward"], 0.75)
+        self.assertAlmostEqual(tc03["raw_per_bench_reward/tb_science_ae"], 0.5)
+        self.assertAlmostEqual(tc03["post_filter_per_bench_reward/tb_science_ae"], 1.0)
         self.assertAlmostEqual(tc03["per_bench_reward/livecodebench_v6_ae"], 0.5)
         self.assertAlmostEqual(tc03["per_bench_reward/tb40_cpu_noweb_apr_ae"], 1.0)
         self.assertAlmostEqual(tc03["per_bench_reward/tb_science_ae"], 1.0)
+        self.assertAlmostEqual(tc03["filtered_sample_ratio"], 0.2)
+        self.assertAlmostEqual(tc03["pass@1"], 0.75)
+        self.assertAlmostEqual(tc03["pass@2"], 1.0)
         # 2 dropped zero-std groups out of (2 kept + 2 dropped) = 0.5
         self.assertAlmostEqual(tc03["zero_var_drop_rate"], 0.5)
         self.assertAlmostEqual(tc03["off_policy_lag"], 2.0)
         self.assertAlmostEqual(tc03["off_policy_lag_max"], 3.0)
+        self.assertEqual(tc03["weight_version_observed"], 1.0)
+
+        # Verify pass@1 and pass@8 with 8 distinct rollouts (one split into 2 Session v2 segments!)
+        g8_samples = [
+            _FakeSample(index=100, group_index=7, rollout_id=100, reward=1.0, metadata={"benchmark": "tb40"}),
+            _FakeSample(index=101, group_index=7, rollout_id=100, reward=1.0, metadata={"benchmark": "tb40"}),  # same rollout!
+        ] + [
+            _FakeSample(index=102 + k, group_index=7, rollout_id=101 + k, reward=0.0, metadata={"benchmark": "tb40"})
+            for k in range(7)
+        ]
+        tc03_g8 = ns["_compute_tc03_observability_metrics"](Namespace(reward_key=None, n_samples_per_prompt=8), g8_samples, {})
+        self.assertAlmostEqual(tc03_g8["pass@1"], 0.125)
+        self.assertAlmostEqual(tc03_g8["pass@8"], 1.0)
 
         wall = ns["build_step_wall_time_metrics"](
-            rollout_secs=12.5, train_secs=7.0, sync_secs=2.5, save_secs=1.0, total_wall_secs=25.0
+            rollout_secs=12.5,
+            train_secs=7.0,
+            release_secs=0.5,
+            sync_secs=2.5,
+            save_secs=1.0,
+            eval_secs=0.5,
+            total_wall_secs=25.0,
         )
         self.assertAlmostEqual(wall["perf/step_wall_time"], 25.0)
-        self.assertAlmostEqual(wall["perf/step_overhead_time"], 2.0)
+        self.assertAlmostEqual(wall["perf/step_release_time"], 0.5)
+        self.assertAlmostEqual(wall["perf/step_eval_time"], 0.5)
+        self.assertAlmostEqual(wall["perf/step_overhead_time"], 1.0)
         self.assertAlmostEqual(wall["perf/step_rollout_time"], 12.5)
         self.assertAlmostEqual(wall["perf/step_train_time"], 7.0)
         self.assertAlmostEqual(wall["perf/step_sync_time"], 2.5)
 
-        # Unobserved lag MUST emit off_policy_lag_observed=0.0 instead of fabricating lag=0.0
+        # Unobserved weight_version / lag MUST emit observed=0.0 instead of fabricating 0.0
         tc03_nolag = ns["_compute_tc03_observability_metrics"](
-            Namespace(reward_key=None),
+            Namespace(reward_key=None, n_samples_per_prompt=8),
             [_FakeSample(index=99, group_index=0, reward=1.0, metadata={"benchmark": "tb_science_ae"})],
             {},
         )
         self.assertEqual(tc03_nolag["off_policy_lag_observed"], 0.0)
+        self.assertEqual(tc03_nolag["weight_version_observed"], 0.0)
         self.assertNotIn("off_policy_lag", tc03_nolag)
+
+        # Verify effective tok/s + train entropy/KL + JSONL wiring in source
+        self.assertIn('log_dict[f"{key}tokens_per_sec"] = total_tokens / rollout_time', metrics_src)
+        log_utils_src = (REPO_ROOT / "miles" / "backends" / "training_utils" / "metrics" / "log_utils.py").read_text(encoding="utf-8")
+        self.assertIn('f"train/{role_tag}entropy"', log_utils_src)
+        self.assertIn('f"train/{role_tag}kl"', log_utils_src)
+        self.assertIn("append_metrics_jsonl(", log_utils_src)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             jpath = Path(tmpdir) / "metrics.jsonl"
@@ -583,6 +626,65 @@ class TestQwen38RLPhase05(unittest.TestCase):
             loaded = json.loads(lines[0])
             self.assertAlmostEqual(loaded["mean_reward"], 0.75)
             self.assertAlmostEqual(loaded["perf/step_wall_time"], 25.0)
+            self.assertAlmostEqual(loaded["perf/step_release_time"], 0.5)
+
+    # ---- 5. Unified eligibility alignment in common_filters.py (curriculum_zero_var_pool <-> fully_async_data_buffer) ----
+    def test_common_filters_unified_eligibility_and_dedup(self) -> None:
+        cf_src = (REPO_ROOT / "miles" / "rollout" / "filter_hub" / "common_filters.py").read_text(encoding="utf-8")
+
+        class _FilterOutput:
+            def __init__(self, keep: bool, reason: str | None = None):
+                self.keep = keep
+                self.reason = reason
+
+        class _FakeTensor:
+            def __init__(self, vals):
+                self._vals = [float(v) for v in vals]
+
+            def std(self):
+                if len(self._vals) < 2:
+                    return float("nan")
+                m = sum(self._vals) / len(self._vals)
+                return (sum((x - m) ** 2 for x in self._vals) / (len(self._vals) - 1)) ** 0.5
+
+        def _iter_samples(group):
+            for it in group:
+                if isinstance(it, list):
+                    yield from _iter_samples(it)
+                else:
+                    yield it
+
+        import math as _math
+        from dataclasses import dataclass as _dataclass
+
+        ns: dict[str, Any] = {
+            "Namespace": Namespace,
+            "dataclass": _dataclass,
+            "math": _math,
+            "Any": Any,
+            "torch": types.SimpleNamespace(float64="float64", tensor=lambda vals, dtype=None: _FakeTensor(vals)),
+            "FilterOutput": _FilterOutput,
+            "call_dynamic_filter": lambda fn, args, samples, **kw: fn(args, samples, **kw),
+            "iter_samples": _iter_samples,
+            "Sample": _FakeSample,
+        }
+        start_idx = cf_src.index("Group = list")
+        exec(compile(cf_src[start_idx:], "common_filters.py", "exec"), ns)
+
+        args = Namespace(reward_key=None)
+        s_ok1 = _FakeSample(index=1, rollout_id=1, reward=1.0, metadata={"has_verdict": True, "formal_training_eligible": True})
+        s_ok0 = _FakeSample(index=2, rollout_id=2, reward=0.0, metadata={"has_verdict": True, "formal_training_eligible": True})
+        s_infra = _FakeSample(index=3, rollout_id=3, reward=0.0, metadata={"infra_api_error": True, "has_verdict": False})
+        s_inelig = _FakeSample(index=4, rollout_id=4, reward=1.0, metadata={"has_verdict": True, "formal_training_eligible": False})
+        s_dup1 = _FakeSample(index=5, rollout_id=1, reward=1.0, metadata={"has_verdict": True, "formal_training_eligible": True})
+
+        self.assertFalse(ns["apply_aborted_filter"](args, [s_ok1, s_infra]).keep)
+        self.assertFalse(ns["apply_missing_reward_filter"](args, [s_ok1, s_inelig]).keep)
+        self.assertTrue(ns["apply_reward_nonzero_std_filter"](args, [s_ok1, s_ok0]).keep)
+        # Infra/ineligible samples excluded before std check -> remaining [s_ok1, s_dup1] share rollout_id=1 -> single traj -> dropped!
+        out_dup = ns["apply_reward_nonzero_std_filter"](args, [s_ok1, s_dup1, s_infra, s_inelig])
+        self.assertFalse(out_dup.keep)
+        self.assertIn("zero_std_single", out_dup.reason)
 
 
 if __name__ == "__main__":

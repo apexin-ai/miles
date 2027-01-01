@@ -564,6 +564,13 @@ def log_train_step(
         f"train/{role_tag}{key}": val.mean().item() if isinstance(val, torch.Tensor) else val
         for key, val in loss_dict.items()
     }
+    # TC-03 Day-1 canonical entropy & KL aliases so dashboards/JSONL always find them consistently.
+    if f"train/{role_tag}entropy_loss" in log_dict_out and f"train/{role_tag}entropy" not in log_dict_out:
+        log_dict_out[f"train/{role_tag}entropy"] = log_dict_out[f"train/{role_tag}entropy_loss"]
+    for _kl_src in ("kl_loss", "train_rollout_kl", "ppo_kl"):
+        if f"train/{role_tag}{_kl_src}" in log_dict_out and f"train/{role_tag}kl" not in log_dict_out:
+            log_dict_out[f"train/{role_tag}kl"] = log_dict_out[f"train/{role_tag}{_kl_src}"]
+            break
     log_dict_out[f"train/{role_tag}grad_norm"] = float(grad_norm)
 
     if extra_metrics:
@@ -583,6 +590,12 @@ def log_train_step(
 
     if should_log:
         tracking.log(args, log_dict_out, step_key=step_key)
+        from miles.ray.rollout.metrics import append_metrics_jsonl
+
+        append_metrics_jsonl(
+            args,
+            {"event": "train_step", "rollout_id": rollout_id, "step": accumulated_step_id, **log_dict_out},
+        )
         logger.info(f"{role_tag}step {accumulated_step_id}: {log_dict_out}")
 
     return log_dict_out
