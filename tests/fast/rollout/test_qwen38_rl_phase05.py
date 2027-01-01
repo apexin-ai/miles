@@ -686,6 +686,70 @@ class TestQwen38RLPhase05(unittest.TestCase):
         self.assertFalse(out_dup.keep)
         self.assertIn("zero_std_single", out_dup.reason)
 
+        # Anonymous leaves (NO session_id/campaign_id/rollout_id/index) MUST NOT fabricate distinctness via id()!
+        anon_a = _FakeSample(index=None, rollout_id=None, reward=1.0, metadata={"has_verdict": True, "formal_training_eligible": True})
+        anon_b = _FakeSample(index=None, rollout_id=None, reward=0.0, metadata={"has_verdict": True, "formal_training_eligible": True})
+        out_anon = ns["apply_reward_nonzero_std_filter"](args, [anon_a, anon_b])
+        self.assertFalse(out_anon.keep)
+        self.assertEqual(out_anon.reason, "zero_std_ineligible")
+
+        # sample_idx=0 with distinct index=0..1 MUST still resolve via canonical index (NOT collapsed by sample_idx=0)!
+        s_idx0 = _FakeSample(index=0, rollout_id=None, reward=1.0, metadata={"sample_idx": 0, "has_verdict": True})
+        s_idx1 = _FakeSample(index=1, rollout_id=None, reward=0.0, metadata={"sample_idx": 0, "has_verdict": True})
+        self.assertTrue(ns["apply_reward_nonzero_std_filter"](args, [s_idx0, s_idx1]).keep)
+
+    # ---- 6. Unified no-id rejection in sample_filters.py + curriculum_pool & bounded-stop hooks ----
+    def test_no_id_leaf_rejection_and_curriculum_hooks(self) -> None:
+        sf = _load_sample_filters_module()
+        # 8 shallow copies of an anonymous dict (no session_id/campaign_id/rollout_id/index) MUST NOT pass min_group_size=6!
+        anon_copies = [
+            {"group_index": 11, "status": "completed", "has_verdict": True, "reward": 1.0, "loss_mask": [1, 1]}
+            for _ in range(8)
+        ]
+        args_g8 = Namespace(n_samples_per_prompt=8, min_valid_group_size=6, min_valid_reward=0.0, max_valid_reward=1.0)
+        st_anon = sf.filter_infra_and_truncated_groups(args_g8, [anon_copies])
+        self.assertEqual(st_anon.kept_samples, 0)
+
+        # Fixed-GBS mode MUST also mark anonymous leaves excluded rather than counting 8 copies as 8 rollouts!
+        anon_fixed = [
+            {"group_index": 12, "status": "completed", "has_verdict": True, "reward": 1.0, "loss_mask": [1, 1]}
+            for _ in range(8)
+        ]
+        args_g8_fixed = Namespace(
+            n_samples_per_prompt=8,
+            min_valid_group_size=6,
+            use_dynamic_global_batch_size=False,
+            global_batch_size=8,
+            min_valid_reward=0.0,
+            max_valid_reward=1.0,
+        )
+        st_anon_fixed = sf.filter_infra_and_truncated_groups(args_g8_fixed, [anon_fixed])
+        self.assertEqual(st_anon_fixed.kept_samples, 0)
+        self.assertTrue(all(d["metadata"]["exclude_from_group_norm"] for d in anon_fixed))
+
+        # sample_idx=0 with distinct index=0..7 MUST pass min_group_size=6!
+        idx_group = [
+            {"group_index": 13, "index": i, "sample_idx": 0, "status": "completed", "has_verdict": True, "reward": 1.0 if i < 4 else 0.0, "loss_mask": [1, 1]}
+            for i in range(8)
+        ]
+        st_idx = sf.filter_infra_and_truncated_groups(args_g8, [idx_group])
+        self.assertEqual(st_idx.kept_samples, 8)
+
+        # Verify curriculum_pool hooks & bounded idle-empty stop in fully_async_rollout.py & fully_async_data_buffer.py
+        far_src = (REPO_ROOT / "miles" / "rollout" / "fully_async_rollout.py").read_text(encoding="utf-8")
+        buf_src = (REPO_ROOT / "miles" / "rollout" / "fully_async_data_buffer.py").read_text(encoding="utf-8")
+        self.assertIn("class CurriculumPoolExhaustedError(", far_src)
+        self.assertIn("MILES_CURRICULUM_CONTROLLER_PATH", far_src)
+        self.assertIn("self._record_curriculum_outcome(prompt_group, entry.group)", far_src)
+        self.assertLess(
+            far_src.index("self._record_curriculum_outcome(prompt_group, entry.group)"),
+            far_src.index("await self._output.put(entry)"),
+            "curriculum_pool MUST record BEFORE data buffer zero-var filtering!",
+        )
+        self.assertIn("self._advance_curriculum_step(", far_src)
+        self.assertIn("raise CurriculumPoolExhaustedError(", far_src)
+        self.assertIn("MILES_ASYNC_MAX_IDLE_EMPTY_SECS", buf_src)
+
 
 if __name__ == "__main__":
     unittest.main()

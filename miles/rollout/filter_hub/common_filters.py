@@ -139,12 +139,18 @@ def is_sample_eligible_for_group_filter(args: Any, sample: Any) -> tuple[bool, f
     return True, fval, "eligible"
 
 
-def _distinct_trajectory_key(sample: Any) -> str:
-    for key in ("session_id", "campaign_id", "sample_idx", "rollout_id", "index"):
+_CANONICAL_TRAJ_ID_KEYS = ("session_id", "campaign_id", "rollout_id", "index")
+
+
+def _distinct_trajectory_key(sample: Any) -> str | None:
+    """Return verifiable distinct trajectory identity (`session_id` -> `campaign_id` ->
+    `rollout_id` -> `index`). Returns ``None`` when missing; NEVER fabricates identity via ``id(sample)``.
+    """
+    for key in _CANONICAL_TRAJ_ID_KEYS:
         val = _sample_meta_field(sample, key, None)
         if val is not None and str(val).strip() != "":
             return f"{key}:{val}"
-    return f"obj:{id(sample)}"
+    return None
 
 
 @dataclass(frozen=True)
@@ -253,8 +259,11 @@ def apply_reward_nonzero_std_filter(args, samples: list[Sample | list[Sample]], 
         ok, fval, _reason = is_sample_eligible_for_group_filter(args, sample)
         if not ok or fval is None:
             continue
-        eligible_samples.append(sample)
         tkey = _distinct_trajectory_key(sample)
+        if tkey is None:
+            # Unidentifiable anonymous leaves MUST NOT fabricate distinct trajectories via id()/slot.
+            continue
+        eligible_samples.append(sample)
         rewards_by_traj.setdefault(tkey, []).append(fval)
         meta = sample.metadata if isinstance(getattr(sample, "metadata", None), dict) else {}
         if tkey not in baselines_by_traj:

@@ -68,6 +68,12 @@ from miles.utils.types import Sample
 logger = logging.getLogger(__name__)
 
 
+class CurriculumPoolExhaustedError(RuntimeError):
+    """Raised when the bound TC-05 curriculum pool reports ``pool_exhausted=True`` and all
+    in-flight rollouts have drained, enforcing bounded graceful shutdown instead of spinning.
+    """
+
+
 class FullyAsyncRolloutFn(BaseRolloutFn):
     """Continuous rollout generation decoupled from training steps.
 
@@ -194,6 +200,15 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             if p.strip()
         ]
         self._retired_all_one_tasks: set[str] = set()
+        # TC-05 pluggable dynamic curriculum pool controller (records BEFORE zero-var filter,
+        # drives prompt selection, advances per-step thaw, and enforces bounded stop on pool_exhausted).
+        self._curriculum_controller_path = os.environ.get("MILES_CURRICULUM_CONTROLLER_PATH", "").strip()
+        self._curriculum_controller_loader = (
+            load_function(self._curriculum_controller_path) if self._curriculum_controller_path else None
+        )
+        self._curriculum_controller: Any | None = None
+        self._curriculum_step: int = 0
+        self._curriculum_exhausted_reason: str | None = None
         if self._retire_all_one_enabled:
             self._load_retired_all_one_tasks()
             logger.info(
@@ -580,12 +595,92 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             [(self._group_task_id(g), round(self._lpt_estimated_seconds(g), 0)) for g in short_items[:3]],
         )
 
+    def set_curriculum_controller(self, controller: Any | None) -> None:
+        """Bind a TC-05 curriculum controller (e.g. ``Qwen38MilesRuntime`` or ``DynamicCurriculumPool``)."""
+        self._curriculum_controller = controller
+        self._curriculum_exhausted_reason = None
+
+    def _get_curriculum_controller(self) -> Any | None:
+        if self._curriculum_controller is not None:
+            return self._curriculum_controller
+        if self._curriculum_controller_loader is not None:
+            try:
+                ctrl = self._curriculum_controller_loader()
+                if ctrl is not None:
+                    self._curriculum_controller = ctrl
+            except Exception as exc:
+                logger.warning("[ASYNC-CURRICULUM] Lazy controller resolution failed: %s", exc)
+        return self._curriculum_controller
+
+    def _advance_curriculum_step(self, step: int) -> None:
+        self._curriculum_step = max(self._curriculum_step, int(step))
+        ctrl = self._get_curriculum_controller()
+        if ctrl is None:
+            return
+        pool = getattr(ctrl, "curriculum_pool", ctrl)
+        adv = getattr(pool, "advance_step", None)
+        if callable(adv):
+            adv(self._curriculum_step)
+
+    def _record_curriculum_outcome(self, prompt_group: list[Sample], group_samples: Any) -> None:
+        """Record completed group into curriculum_pool BEFORE zero-var filter can drop it."""
+        ctrl = self._get_curriculum_controller()
+        if ctrl is None or group_samples is None:
+            return
+        tid = self._group_task_id(prompt_group)
+        flat: list[Any] = []
+        for item in group_samples:
+            if isinstance(item, list):
+                flat.extend(item)
+            else:
+                flat.append(item)
+        if not flat:
+            return
+        rec_fn = getattr(ctrl, "record_completed_group", None)
+        if callable(rec_fn):
+            rec_fn(tid, flat, step=self._curriculum_step)
+            return
+        rec_fn2 = getattr(ctrl, "record_group_outcome", None)
+        if callable(rec_fn2):
+            rec_fn2(tid, flat, step=self._curriculum_step)
+
+    def _curriculum_allowed_task_order(self, available_slots: int) -> list[str] | None:
+        """Query curriculum_pool for allowed tasks. Returns None if no controller is bound,
+        or a prioritized list of task keys (setting ``_curriculum_exhausted_reason`` if exhausted).
+        """
+        ctrl = self._get_curriculum_controller()
+        if ctrl is None:
+            return None
+        sel_fn = getattr(ctrl, "select_next_tasks", None)
+        if not callable(sel_fn):
+            return None
+        in_flight = set(self._lpt_in_flight_tasks) if self._lpt_enabled else {
+            self._group_task_id(rt.prompt_group) for rt in self._running_tasks
+        }
+        sel = sel_fn(max(1, int(available_slots)), in_flight=in_flight)
+        if sel is None:
+            return None
+        if getattr(sel, "pool_exhausted", False):
+            reason = str(getattr(sel, "exhaustion_reason", "") or "pool_exhausted")
+            if reason != "all_inflight":
+                self._curriculum_exhausted_reason = reason
+            return []
+        self._curriculum_exhausted_reason = None
+        return list(getattr(sel, "all_selected", ()))
+
     def _lpt_pop_eligible(self, q: deque[list[Sample]], *, allow_long: bool = True) -> list[Sample] | None:
+        allowed = self._curriculum_allowed_task_order(max(1, len(q)))
+        allowed_set = set(allowed) if allowed is not None else None
+        if allowed_set is not None and not allowed_set:
+            return None
         n = len(q)
         for _ in range(n):
             cand = q.popleft()
             tid = self._group_task_id(cand)
             if self._retire_all_one_enabled and tid in self._retired_all_one_tasks:
+                continue
+            if allowed_set is not None and tid not in allowed_set:
+                q.append(cand)
                 continue
             if not allow_long and tid in self._lpt_long_task_ids:
                 q.append(cand)
@@ -651,6 +746,8 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             return None
 
         # Degenerate case: dataset has zero short tasks at all.
+        if self._curriculum_exhausted_reason is not None:
+            return None
         if self._lpt_long_queue:
             return self._lpt_long_queue.popleft(), "long"
         return self.data_source.get_samples(1)[0], "short"
@@ -666,6 +763,10 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         else:
             if long_only:
                 return None
+            allowed = self._curriculum_allowed_task_order(max(1, self._max_in_flight_groups()))
+            allowed_set = set(allowed) if allowed is not None else None
+            if allowed_set is not None and not allowed_set:
+                return None
             prompt_group = None
             ds = getattr(self.data_source, "dataset", None)
             max_tries = max(64, len(ds) if ds is not None else 64)
@@ -675,13 +776,19 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
                 if not cand_batch:
                     break
                 cand = cand_batch[0]
+                tid = self._group_task_id(cand)
+                if allowed_set is not None:
+                    if tid in allowed_set:
+                        prompt_group = cand
+                        break
+                    continue
                 if fallback_group is None:
                     fallback_group = cand
-                if self._retire_all_one_enabled and self._group_task_id(cand) in self._retired_all_one_tasks:
+                if self._retire_all_one_enabled and tid in self._retired_all_one_tasks:
                     continue
                 prompt_group = cand
                 break
-            if prompt_group is None:
+            if prompt_group is None and allowed_set is None:
                 prompt_group = fallback_group
             if prompt_group is None:
                 return None
@@ -764,7 +871,10 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
                 sample_done_callback=sched_cb,
                 on_sample_complete=on_complete_cb,
             )
-            return None if partial_dispatched else DataBufferInput(prompt_group=prompt_group, group=result)
+            if partial_dispatched:
+                self._record_curriculum_outcome(prompt_group, result)
+                return None
+            return DataBufferInput(prompt_group=prompt_group, group=result)
 
         tid = self._group_task_id(prompt_group)
         tracker = register_group_priority(prompt_group, is_long=is_long, task_id=tid)
@@ -795,7 +905,10 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
                         elapsed_secs=max(1.0, time.time() - t_group_start),
                         mean_tokens=mean_tok,
                     )
-            return None if partial_dispatched else DataBufferInput(prompt_group=prompt_group, group=result)
+            if partial_dispatched:
+                self._record_curriculum_outcome(prompt_group, result)
+                return None
+            return DataBufferInput(prompt_group=prompt_group, group=result)
         finally:
             unregister_group_priority(prompt_group)
 
@@ -817,6 +930,10 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
                     break
                 active.add(task)
             if not active:
+                if self._curriculum_exhausted_reason is not None:
+                    raise CurriculumPoolExhaustedError(
+                        f"Bounded stop: TC-05 curriculum pool exhausted ({self._curriculum_exhausted_reason})"
+                    )
                 await asyncio.sleep(min(2.0, self._load_poll_secs))
                 continue
             if throttled:
@@ -864,6 +981,8 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
                             )
                 self._maybe_retire_all_one(prompt_group, entry, elapsed_s=group_elapsed)
                 if entry is not None:
+                    # Record full group outcome into TC-05 curriculum pool BEFORE data buffer zero-var filter!
+                    self._record_curriculum_outcome(prompt_group, entry.group)
                     await self._output.put(entry)
                 self._running_tasks = [x for x in self._running_tasks if x.task is not task]
 
@@ -892,6 +1011,7 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         args = self.args
         assert args.rollout_global_dataset
 
+        self._advance_curriculum_step(getattr(input, "rollout_id", self._curriculum_step))
         assert not self._worker.done(), "the fully-async rollout worker has ended"
         self._worker_error_cancel_targets.add(asyncio.current_task())
         entries = await self._output.get(

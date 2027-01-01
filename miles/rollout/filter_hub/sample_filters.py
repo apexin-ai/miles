@@ -196,14 +196,19 @@ def _prompt_group_key(sample: Any, top_idx: int) -> tuple[str, Any]:
     return ("top", top_idx)
 
 
-def _distinct_rollout_key(sample: Any) -> tuple[str, Any]:
-    rid = _extract_meta(sample, "rollout_id", None)
-    if rid is not None:
-        return ("rid", rid)
-    idx = _extract_meta(sample, "index", None)
-    if idx is not None:
-        return ("idx", idx)
-    return ("id", id(sample))
+_CANONICAL_TRAJ_ID_KEYS = ("session_id", "campaign_id", "rollout_id", "index")
+
+
+def _distinct_rollout_key(sample: Any) -> tuple[str, Any] | None:
+    """Return verifiable distinct trajectory identity aligned with ENV (`session_id` ->
+    `campaign_id` -> `rollout_id` -> `index`). Returns ``None`` when no verifiable ID exists;
+    NEVER fabricates distinctness via ``id(sample)`` or leaf slot position.
+    """
+    for key in _CANONICAL_TRAJ_ID_KEYS:
+        val = _extract_meta(sample, key, None)
+        if val is not None and str(val).strip() != "":
+            return (key, val)
+    return None
 
 
 def _mark_sample_excluded_in_place(sample: Any, *, reason: str) -> None:
@@ -404,22 +409,30 @@ def filter_infra_and_truncated_groups(args: Namespace | None, data: list[Any]) -
             for leaf in _iter_leaf_samples(item):
                 gkey = _prompt_group_key(leaf, top_idx)
                 rkey = _distinct_rollout_key(leaf)
+                if rkey is None and min_group_size > 1:
+                    counters["total_samples"] += 1
+                    counters["dropped_invalid_status"] += 1
+                    _mark_sample_excluded_in_place(leaf, reason="missing_rollout_identity")
+                    continue
+                eff_rkey = rkey if rkey is not None else ("anon", gkey)
                 if _evaluate_sample(args, leaf, min_reward=min_reward, max_reward=max_reward, counters=counters):
-                    valid_rollouts_by_group.setdefault(gkey, set()).add(rkey)
+                    valid_rollouts_by_group.setdefault(gkey, set()).add(eff_rkey)
                     valid_leaves_by_group.setdefault(gkey, []).append(leaf)
                 else:
-                    failed_rollout_keys.add((gkey, rkey))
+                    if rkey is not None:
+                        failed_rollout_keys.add((gkey, eff_rkey))
                     _mark_sample_excluded_in_place(leaf, reason="invalid_or_infra")
 
-        # Propagate rollout-level failure to sibling segments sharing the same (gkey, rkey)
+        # Propagate rollout-level failure to sibling segments sharing the same verified (gkey, rkey)
         if failed_rollout_keys:
             for gkey, leaves in list(valid_leaves_by_group.items()):
                 surviving = []
                 for leaf in leaves:
                     rkey = _distinct_rollout_key(leaf)
-                    if (gkey, rkey) in failed_rollout_keys:
+                    eff_rkey = rkey if rkey is not None else ("anon", gkey)
+                    if rkey is not None and (gkey, eff_rkey) in failed_rollout_keys:
                         counters["kept_samples"] -= 1
-                        valid_rollouts_by_group.get(gkey, set()).discard(rkey)
+                        valid_rollouts_by_group.get(gkey, set()).discard(eff_rkey)
                         _mark_sample_excluded_in_place(leaf, reason="sibling_branch_failed")
                     else:
                         surviving.append(leaf)
@@ -445,18 +458,21 @@ def filter_infra_and_truncated_groups(args: Namespace | None, data: list[Any]) -
             res = _filter_branch_or_sample(
                 args, item, min_reward=min_reward, max_reward=max_reward, counters=counters
             )
-            # Identify any rollout_id that had a leaf fail in this top_idx
+            # Identify any verified rollout_id that had a leaf fail in this top_idx
             kept_ids = {id(l) for l in (_iter_leaf_samples(res) if res is not None else ())}
             for leaf in _iter_leaf_samples(item):
                 if id(leaf) not in kept_ids:
-                    failed_rollout_keys.add((_prompt_group_key(leaf, top_idx), _distinct_rollout_key(leaf)))
+                    rkey = _distinct_rollout_key(leaf)
+                    if rkey is not None:
+                        failed_rollout_keys.add((_prompt_group_key(leaf, top_idx), rkey))
             if res is not None:
                 pass1_items.append((top_idx, res))
 
-        # Remove surviving sibling segments of any partially-failed rollout
+        # Remove surviving sibling segments of any partially-failed verified rollout
         def _strip_failed_rollouts(node: Any, top_idx: int) -> Any | None:
             if not isinstance(node, list):
-                if (_prompt_group_key(node, top_idx), _distinct_rollout_key(node)) in failed_rollout_keys:
+                rkey = _distinct_rollout_key(node)
+                if rkey is not None and (_prompt_group_key(node, top_idx), rkey) in failed_rollout_keys:
                     counters["kept_samples"] -= 1
                     return None
                 return node
@@ -475,13 +491,38 @@ def filter_infra_and_truncated_groups(args: Namespace | None, data: list[Any]) -
                     cleaned_pass1.append((top_idx, cleaned))
             pass1_items = cleaned_pass1
 
-        # Pass 2: count distinct valid rollouts per prompt group across all branches (also applies to flat lists!).
+        # Strip unidentifiable anonymous leaves when min_group_size > 1 so copies cannot pad group size!
+        if min_group_size > 1:
+            def _strip_anonymous(node: Any) -> Any | None:
+                if not isinstance(node, list):
+                    if _distinct_rollout_key(node) is None:
+                        counters["kept_samples"] -= 1
+                        counters["dropped_invalid_status"] += 1
+                        return None
+                    return node
+                kept_n = []
+                for ch in node:
+                    r = _strip_anonymous(ch)
+                    if r is not None:
+                        kept_n.append(r)
+                return kept_n if kept_n else None
+
+            ident_pass1: list[tuple[int, Any]] = []
+            for top_idx, item in pass1_items:
+                cleaned = _strip_anonymous(item)
+                if cleaned is not None:
+                    ident_pass1.append((top_idx, cleaned))
+            pass1_items = ident_pass1
+
+        # Pass 2: count distinct verified rollouts per prompt group across all branches (also applies to flat lists!).
         rollouts_by_group: dict[tuple[str, Any], set[tuple[str, Any]]] = {}
         leaves_by_group: dict[tuple[str, Any], int] = {}
         for top_idx, item in pass1_items:
             for leaf in _iter_leaf_samples(item):
                 gkey = _prompt_group_key(leaf, top_idx)
-                rollouts_by_group.setdefault(gkey, set()).add(_distinct_rollout_key(leaf))
+                rkey = _distinct_rollout_key(leaf)
+                eff_rkey = rkey if rkey is not None else ("anon", gkey)
+                rollouts_by_group.setdefault(gkey, set()).add(eff_rkey)
                 leaves_by_group[gkey] = leaves_by_group.get(gkey, 0) + 1
 
         dropped_group_keys = {gkey for gkey, rset in rollouts_by_group.items() if len(rset) < min_group_size}

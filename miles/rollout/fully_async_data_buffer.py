@@ -166,6 +166,7 @@ class DefaultDataBuffer(DataBuffer):
         self._partial_group_min_k = int(os.environ.get("MILES_ASYNC_PARTIAL_GROUP_MIN_K", "0") or "0")
         self._sample_based = 0 < self._partial_group_min_k < args.n_samples_per_prompt
         self._capacity_samples = self._capacity * args.n_samples_per_prompt
+        self._max_idle_empty_secs = float(os.environ.get("MILES_ASYNC_MAX_IDLE_EMPTY_SECS", "0") or "0")
 
         self._unused_handler_fn = input.unused_handler_fn
         self._dynamic_filter = load_function(args.dynamic_sampling_filter_path)
@@ -234,7 +235,8 @@ class DefaultDataBuffer(DataBuffer):
             self._current_version = current_version
         target_samples = num_groups * self._args.n_samples_per_prompt
         async with self._cond:
-            deadline = time.monotonic() + NO_PROGRESS_WARN_SECS
+            wait_started = time.monotonic()
+            deadline = wait_started + NO_PROGRESS_WARN_SECS
             while True:
                 # filters at retrieving sample: staleness filter
                 self._drop_stale(current_version)
@@ -243,10 +245,19 @@ class DefaultDataBuffer(DataBuffer):
                         break
                 elif len(self._buffer) >= num_groups:
                     break
-                if (remaining := deadline - time.monotonic()) <= 0:
+                now_mono = time.monotonic()
+                if self._max_idle_empty_secs > 0 and (now_mono - wait_started) >= self._max_idle_empty_secs:
+                    raise TimeoutError(
+                        f"Async data buffer bounded stop: no trainable batch assembled within "
+                        f"MILES_ASYNC_MAX_IDLE_EMPTY_SECS={self._max_idle_empty_secs:.1f}s "
+                        f"(buffered_groups={len(self._buffer)}, needed={num_groups})"
+                    )
+                if (remaining := deadline - now_mono) <= 0:
                     logger.warning(f"No completed rollout groups for {NO_PROGRESS_WARN_SECS}s")
-                    deadline = time.monotonic() + NO_PROGRESS_WARN_SECS
+                    deadline = now_mono + NO_PROGRESS_WARN_SECS
                     remaining = NO_PROGRESS_WARN_SECS
+                if self._max_idle_empty_secs > 0:
+                    remaining = min(remaining, max(0.05, self._max_idle_empty_secs - (now_mono - wait_started)))
                 try:
                     await asyncio.wait_for(self._cond.wait(), timeout=remaining)
                 except asyncio.TimeoutError:
