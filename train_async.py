@@ -113,28 +113,40 @@ def start_hard_wall_deadline_watchdog(
     *,
     poll_secs: float = 5.0,
     grace_secs: float = 30.0,
+    lead_secs: float | None = None,
     clock_fn=time.time,
     kill_fn=os.kill,
     pid_fn=os.getpid,
 ) -> tuple[threading.Event, threading.Thread | None]:
     """Independent OS-thread hard-wall-deadline watchdog for remote Ray drivers.
 
-    Monitors ``MILES_HARD_WALL_DEADLINE_EPOCH`` every ``poll_secs`` independently of the
-    asyncio event loop or blocking Megatron/NCCL calls: once expired, sends SIGTERM and
-    escalates to SIGKILL after ``grace_secs`` so a disconnected launcher + blocked step can
-    NEVER overrun the allocated B300 wall-clock window.
+    Started at the VERY TOP of ``train()`` (before model init, first weight sync, or warmup)
+    and fires SIGTERM at ``deadline_epoch - lead_secs`` (default ``MILES_WATCHDOG_LEAD_SECS=60s``)
+    followed by SIGKILL after ``grace_secs`` (30s), guaranteeing termination completes strictly
+    BEFORE ``HARD_WALL_DEADLINE`` even if model init / NCCL / asyncio is blocked.
     """
     stop_event = threading.Event()
     if deadline_epoch is None:
         return stop_event, None
 
+    if lead_secs is None:
+        raw_lead = os.environ.get("MILES_WATCHDOG_LEAD_SECS", "60.0").strip()
+        effective_lead = float(raw_lead) if raw_lead else 60.0
+    else:
+        effective_lead = float(lead_secs)
+    if effective_lead < 0.0:
+        effective_lead = 0.0
+    trigger_epoch = float(deadline_epoch) - effective_lead
+
     def _watch() -> None:
         while not stop_event.wait(timeout=max(0.05, float(poll_secs))):
-            if float(clock_fn()) >= float(deadline_epoch):
+            if float(clock_fn()) >= trigger_epoch:
                 pid = int(pid_fn())
                 logger.critical(
-                    "[HARD-WALL-WATCHDOG] Deadline epoch=%.1f reached; sending SIGTERM to pid=%d",
+                    "[HARD-WALL-WATCHDOG] Trigger epoch=%.1f reached (deadline=%.1f, lead=%.1fs); sending SIGTERM to pid=%d",
+                    trigger_epoch,
                     deadline_epoch,
+                    effective_lead,
                     pid,
                 )
                 try:
@@ -164,6 +176,13 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     args = startup_info.args
     assert not args.colocate or args.fully_async, "Colocation is only supported for async training with --fully-async."
     validate_async_off_policy_correction(args)
+
+    # Start independent OS-thread wall-deadline watchdog BEFORE model init, weight sync, or warmup!
+    _raw_hard_deadline = os.environ.get("MILES_HARD_WALL_DEADLINE_EPOCH", "").strip()
+    _hard_wall_deadline_epoch = float(_raw_hard_deadline) if _raw_hard_deadline else None
+    _watchdog_stop, _watchdog_thread = start_hard_wall_deadline_watchdog(_hard_wall_deadline_epoch)
+    disposer.add(_watchdog_stop.set)
+
     capability = init_orchestration_script(startup_info, disposer=disposer)
     trainer_handles = create_trainer_handles(
         args, trainer_configs=compute_trainer_configs(args), capability=capability
@@ -310,11 +329,6 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     from miles.ray.rollout.metrics import append_metrics_jsonl, build_step_wall_time_metrics
     from miles.utils.metric_utils import compute_rollout_step, namespace_metrics
     from miles.utils.tracking_utils import tracking
-
-    _raw_hard_deadline = os.environ.get("MILES_HARD_WALL_DEADLINE_EPOCH", "").strip()
-    _hard_wall_deadline_epoch = float(_raw_hard_deadline) if _raw_hard_deadline else None
-    _watchdog_stop, _watchdog_thread = start_hard_wall_deadline_watchdog(_hard_wall_deadline_epoch)
-    disposer.add(_watchdog_stop.set)
 
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
         if _hard_wall_deadline_epoch is not None and time.time() >= _hard_wall_deadline_epoch:

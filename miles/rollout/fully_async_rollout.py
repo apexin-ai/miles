@@ -842,7 +842,12 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         rewards: list[float] = []
         for s in samples:
             ok, fval, _reason = is_sample_eligible_for_group_filter(
-                self.args, s, require_verdict=True, min_reward=min_r, max_reward=max_r
+                self.args,
+                s,
+                require_verdict=True,
+                min_reward=min_r,
+                max_reward=max_r,
+                require_maskable_truncated=True,
             )
             if not ok or fval is None:
                 return None

@@ -1912,62 +1912,70 @@ def save(
             (e.g. ``{'local_checkpoint_manager': manager}`` for in-memory checkpoints).
         non_persistent_ckpt (bool): If True, save a non-persistent (in-memory) checkpoint.
     """
-    if not non_persistent_ckpt:
-        # Megatron publishes the tracker inside save_checkpoint (sync) or in a later finalize (async), so the
-        # PLE manifest must be on disk before it is called
-        ple_provenance.before_save(args.backend.save, iteration)
+    import contextlib as _contextlib
 
-    hashes = None
-    if args.ci_test and args.ci_save_model_hash:
-        hashes = compute_model_hashes_by_layer(model)
-    if should_disable_forward_pre_hook(args):
-        # also finishes the param all-gather an overlapped optimizer step left pending
-        disable_forward_pre_hook(model)
-    try:
-        # every step so far may have been skipped as unsupervised: Megatron's save reads state the first step builds
-        if materialize_unstepped_optimizer_states(optimizer) and is_first_replica_megatron_main_rank():
-            logger.warning(f"optimizer has not stepped before save iteration {iteration}; filled its initial state")
-        # after that sync, so the check sees the values the checkpoint stores
-        check_tp_replicas(model, optimizer, where=f"save iteration {iteration}")
-        import contextlib as _contextlib
-
-        eplb_mgr = None
-        if os.environ.get("MILES_MOE_EPLB", "0") == "1":
-            from miles.kernels.moe.eplb_perm import get_global_eplb_manager
-
-            eplb_mgr = get_global_eplb_manager()
-        eplb_ctx = (
-            eplb_mgr.logical_order_context(model, optimizer=optimizer)
-            if eplb_mgr is not None
-            else _contextlib.nullcontext()
-        )
-        with eplb_ctx, checkpoint_write_guard(
+    guard_ctx = (
+        _contextlib.nullcontext()
+        if non_persistent_ckpt
+        else checkpoint_write_guard(
             getattr(args.backend, "save", None),
             args=args,
             iteration=iteration,
             is_main_rank=is_first_replica_megatron_main_rank(),
-        ):
-            if is_lora_model(model):
-                save_checkpoint_with_lora(
-                    iteration, model, optimizer, opt_param_scheduler, args=args, publisher=snapshot_publisher
-                )
-            else:
-                save_checkpoint(
-                    iteration,
-                    model,
-                    optimizer,
-                    opt_param_scheduler,
-                    num_floating_point_operations_so_far=0,
-                    train_data_iterator=None,
-                    preprocess_common_state_dict_fn=None,
-                    checkpointing_context=checkpointing_context,
-                    non_persistent_ckpt=non_persistent_ckpt,
-                )
-        if hashes is not None:
-            save_model_hashes(args, model, iteration, hashes)
-    finally:
+        )
+    )
+    with guard_ctx:
+        if not non_persistent_ckpt:
+            # Megatron publishes the tracker inside save_checkpoint (sync) or in a later finalize (async), so the
+            # PLE manifest must be on disk before it is called — strictly INSIDE checkpoint_write_guard so
+            # rank 0 verifies CPFS slots & acquires INFLIGHT_SAVE_LEASE.json BEFORE iter_* is created!
+            ple_provenance.before_save(args.backend.save, iteration)
+
+        hashes = None
+        if args.ci_test and args.ci_save_model_hash:
+            hashes = compute_model_hashes_by_layer(model)
         if should_disable_forward_pre_hook(args):
-            enable_forward_pre_hook(model)
+            # also finishes the param all-gather an overlapped optimizer step left pending
+            disable_forward_pre_hook(model)
+        try:
+            # every step so far may have been skipped as unsupervised: Megatron's save reads state the first step builds
+            if materialize_unstepped_optimizer_states(optimizer) and is_first_replica_megatron_main_rank():
+                logger.warning(f"optimizer has not stepped before save iteration {iteration}; filled its initial state")
+            # after that sync, so the check sees the values the checkpoint stores
+            check_tp_replicas(model, optimizer, where=f"save iteration {iteration}")
+
+            eplb_mgr = None
+            if os.environ.get("MILES_MOE_EPLB", "0") == "1":
+                from miles.kernels.moe.eplb_perm import get_global_eplb_manager
+
+                eplb_mgr = get_global_eplb_manager()
+            eplb_ctx = (
+                eplb_mgr.logical_order_context(model, optimizer=optimizer)
+                if eplb_mgr is not None
+                else _contextlib.nullcontext()
+            )
+            with eplb_ctx:
+                if is_lora_model(model):
+                    save_checkpoint_with_lora(
+                        iteration, model, optimizer, opt_param_scheduler, args=args, publisher=snapshot_publisher
+                    )
+                else:
+                    save_checkpoint(
+                        iteration,
+                        model,
+                        optimizer,
+                        opt_param_scheduler,
+                        num_floating_point_operations_so_far=0,
+                        train_data_iterator=None,
+                        preprocess_common_state_dict_fn=None,
+                        checkpointing_context=checkpointing_context,
+                        non_persistent_ckpt=non_persistent_ckpt,
+                    )
+            if hashes is not None:
+                save_model_hashes(args, model, iteration, hashes)
+        finally:
+            if should_disable_forward_pre_hook(args):
+                enable_forward_pre_hook(model)
 
 
 def initialize_model_and_optimizer(

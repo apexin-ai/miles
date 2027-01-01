@@ -158,9 +158,18 @@ def is_isolated_verification_run(args: Any | None = None) -> bool:
     return False
 
 
-def assert_checkpoint_load_allowed(load_path: str | Path | None, *, args: Any | None = None) -> None:
+def assert_checkpoint_load_allowed(
+    load_path: str | Path | None,
+    *,
+    args: Any | None = None,
+    ckpt_step: int | None = None,
+) -> None:
     """Fail-closed guard preventing formal training/release paths from loading checkpoints
     stamped with ``NON_RELEASABLE_ISOLATED_VERIFICATION.json``.
+
+    Checks ``load_path``, ``load_path.parent``, ``release/``, tracker-pointed ``iter_*``,
+    AND any explicit ``ckpt_step`` target ``iter_XXXXXXX`` so a mixed root (e.g., clean
+    tracker=3 with isolated ``iter_0000002``) cannot bypass formal load rejection.
     """
     if not load_path or is_isolated_verification_run(args):
         return
@@ -170,11 +179,15 @@ def assert_checkpoint_load_allowed(load_path: str | Path | None, *, args: Any | 
         base.parent / NON_RELEASABLE_ISOLATED_MARKER,
         base / "release" / NON_RELEASABLE_ISOLATED_MARKER,
     ]
+    if ckpt_step is not None and not isinstance(ckpt_step, bool) and int(ckpt_step) >= 0:
+        candidates.append(base / f"iter_{int(ckpt_step):07d}" / NON_RELEASABLE_ISOLATED_MARKER)
     marker_txt = base / "latest_checkpointed_iteration.txt"
     if marker_txt.is_file() and not marker_txt.is_symlink():
         try:
             raw_it = marker_txt.read_text(encoding="utf-8").strip()
-            if raw_it.isdigit() and int(raw_it) > 0:
+            if raw_it == "release":
+                candidates.append(base / "release" / NON_RELEASABLE_ISOLATED_MARKER)
+            elif raw_it.isdigit() and int(raw_it) > 0:
                 candidates.append(base / f"iter_{int(raw_it):07d}" / NON_RELEASABLE_ISOLATED_MARKER)
         except OSError:
             pass
@@ -284,6 +297,54 @@ def release_checkpoint_write_lease(lease_path: Path | None) -> None:
 from contextlib import contextmanager as _contextmanager
 
 
+def _broadcast_checkpoint_write_decision(
+    local_decision: tuple[bool, str] | None,
+    *,
+    broadcast_fn: Any | None = None,
+) -> tuple[bool, str]:
+    """Broadcast main-rank pre-write authorization ``(allowed, err_msg)`` across all ranks.
+
+    Prevents non-main ranks from independently re-checking slot count after rank 0 creates
+    ``iter_XXXXXXX`` (which would otherwise fail closed with a spurious slot-cap error).
+    Uses ``all_gather_object`` so it works regardless of which global rank holds
+    ``is_first_replica_megatron_main_rank()`` (including PP > 1).
+    """
+    if broadcast_fn is not None:
+        res = broadcast_fn(local_decision)
+        if not isinstance(res, tuple) or len(res) != 2:
+            raise RuntimeError(f"Invalid checkpoint write broadcast payload: {res!r}")
+        return bool(res[0]), str(res[1])
+
+    try:
+        import torch.distributed as _dist
+    except ImportError:
+        _dist = None
+
+    if _dist is not None and _dist.is_available() and _dist.is_initialized() and _dist.get_world_size() > 1:
+        try:
+            gathered: list[Any] = [None] * _dist.get_world_size()
+            _dist.all_gather_object(gathered, local_decision)
+            decisions = [item for item in gathered if item is not None]
+            if not decisions:
+                return False, "No main-rank checkpoint write decision received across distributed group."
+            return bool(decisions[0][0]), str(decisions[0][1])
+        except Exception as exc:  # noqa: BLE001
+            return False, f"Failed broadcasting main-rank checkpoint write authorization: {exc}"
+
+    if local_decision is None:
+        return True, ""
+    return bool(local_decision[0]), str(local_decision[1])
+
+
+def _default_register_async_finalize(fn: Any) -> bool:
+    try:
+        from miles.backends.megatron_utils.async_ckpt import register_post_save_finalize_fn
+
+        return bool(register_post_save_finalize_fn(fn))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 @_contextmanager
 def checkpoint_write_guard(
     save_dir: str | Path | None,
@@ -291,28 +352,63 @@ def checkpoint_write_guard(
     args: Any | None = None,
     iteration: int | None = None,
     is_main_rank: bool = True,
+    broadcast_fn: Any | None = None,
+    register_async_finalize_fn: Any | None = None,
 ):
-    """Unified save-path guard covering BOTH non-LoRA full-parameter and LoRA saves:
-      1. Rank 0 atomically verifies CPFS headroom/health/slots and acquires ``INFLIGHT_SAVE_LEASE.json``.
-      2. If running in isolated-verification mode, rank 0 stamps ``NON_RELEASABLE_ISOLATED_VERIFICATION.json``
-         into BOTH ``save_dir`` and ``iter_XXXXXXX`` BEFORE save publishes tracker/release (and re-stamps after).
-      3. Releases ``INFLIGHT_SAVE_LEASE.json`` cleanly on completion or exception.
+    """Unified save-path guard covering PLE ``before_save``, full-parameter, and LoRA saves:
+      1. BEFORE any rank creates ``iter_XXXXXXX`` (including ``ple_provenance.before_save``),
+         main rank atomically verifies CPFS headroom/health/slots and acquires
+         ``INFLIGHT_SAVE_LEASE.json``, then broadcasts ``(allowed, err_msg)`` to all ranks.
+      2. If running in isolated-verification mode, main rank stamps
+         ``NON_RELEASABLE_ISOLATED_VERIFICATION.json`` into BOTH ``save_dir`` and
+         ``iter_XXXXXXX`` BEFORE tracker/release publication (and re-stamps on finalize).
+      3. In async-save mode, defers marker re-stamp + lease release onto Megatron's async
+         finalize callback instead of releasing prematurely in ``finally``. On exception,
+         releases the lease immediately.
     """
     lease_path: Path | None = None
     isolated = is_isolated_verification_run(args)
+    local_decision: tuple[bool, str] | None = None
     if is_main_rank:
-        lease_path = acquire_checkpoint_write_lease(save_dir, iteration=iteration)
-        if isolated:
-            mark_non_releasable_isolated_verification(save_dir, iteration=iteration)
-    else:
-        assert_checkpoint_writes_allowed(save_dir)
-    try:
-        yield lease_path
-        if is_main_rank and isolated:
-            mark_non_releasable_isolated_verification(save_dir, iteration=iteration)
-    finally:
+        try:
+            lease_path = acquire_checkpoint_write_lease(save_dir, iteration=iteration)
+            local_decision = (True, "")
+        except Exception as exc:  # noqa: BLE001
+            local_decision = (False, str(exc))
+
+    allowed, err_msg = _broadcast_checkpoint_write_decision(local_decision, broadcast_fn=broadcast_fn)
+    if not allowed:
         if is_main_rank:
             release_checkpoint_write_lease(lease_path)
+        raise RuntimeError(err_msg or "Main rank denied checkpoint write authorization.")
+
+    if is_main_rank and isolated:
+        try:
+            mark_non_releasable_isolated_verification(save_dir, iteration=iteration)
+        except Exception:
+            release_checkpoint_write_lease(lease_path)
+            raise
+
+    deferred_to_async = False
+    try:
+        yield lease_path
+    except BaseException:
+        if is_main_rank:
+            release_checkpoint_write_lease(lease_path)
+        raise
+
+    if is_main_rank:
+        def _finalize_guard() -> None:
+            try:
+                if isolated:
+                    mark_non_releasable_isolated_verification(save_dir, iteration=iteration)
+            finally:
+                release_checkpoint_write_lease(lease_path)
+
+        reg_fn = _default_register_async_finalize if register_async_finalize_fn is None else register_async_finalize_fn
+        deferred_to_async = bool(reg_fn(_finalize_guard))
+        if not deferred_to_async:
+            _finalize_guard()
 
 
 def assert_checkpoint_writes_allowed(save_dir: str | Path | None) -> None:
@@ -431,7 +527,7 @@ def load_checkpoint(
     load_path = args.backend.load
     ckpt_step = args.backend.ckpt_step
 
-    assert_checkpoint_load_allowed(load_path, args=args)
+    assert_checkpoint_load_allowed(load_path, args=args, ckpt_step=ckpt_step)
 
     has_local_checkpoint_manager = "local_checkpoint_manager" in (checkpointing_context or {})
     if has_local_checkpoint_manager:
@@ -451,6 +547,8 @@ def load_checkpoint(
         checkpoint_path = (
             get_checkpoint_name(load_path, ckpt_step, return_base_dir=True) if ckpt_step is not None else load_path
         )
+        if not has_local_checkpoint_manager:
+            assert_checkpoint_load_allowed(checkpoint_path, args=args, ckpt_step=ckpt_step)
         if not has_local_checkpoint_manager and is_dsv4_model(args.backend):
             assert_checkpoint_is_current(checkpoint_path)
         if not has_local_checkpoint_manager and _has_linear_attention(ddp_model):

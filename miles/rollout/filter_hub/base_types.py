@@ -112,10 +112,12 @@ class MetricGatherer:
             metrics["rollout/raw_reward_unfiltered"] = (
                 self._unfiltered_rollout_reward_sum / self._unfiltered_rollout_reward_count
             )
+            metrics["rollout/pre_dynamic_filter_sample_count"] = float(self._unfiltered_rollout_reward_count)
         if self._unfiltered_leaf_reward_count:
             metrics["rollout/raw_leaf_reward_unfiltered"] = (
                 self._unfiltered_leaf_reward_sum / self._unfiltered_leaf_reward_count
             )
+            metrics["rollout/pre_dynamic_filter_leaf_count"] = float(self._unfiltered_leaf_reward_count)
         for bkey, cnt in sorted(self._unfiltered_bench_reward_count.items()):
             if cnt > 0:
                 metrics[f"rollout/raw_per_bench_reward_unfiltered/{bkey}"] = (

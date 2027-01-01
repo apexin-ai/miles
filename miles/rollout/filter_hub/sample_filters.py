@@ -146,30 +146,40 @@ def _is_valid_scalar_reward(value: Any, *, min_reward: float, max_reward: float)
     return math.isfinite(fval) and (min_reward <= fval <= max_reward)
 
 
-def _zero_loss_mask_on_truncated(sample: Any) -> bool:
-    """Zero loss_mask and set remove_sample=True on a truncated zero-reward sample.
-
-    Returns False (triggering fail-closed drop) if an explicit empty loss_mask is present
-    or no valid mask/response length exists.
+def can_zero_loss_mask_on_truncated(sample: Any) -> bool:
+    """Side-effect-free predicate determining whether a truncated zero-reward sample
+    can safely have its ``loss_mask`` zeroed (matches ``_zero_loss_mask_on_truncated``).
     """
     if isinstance(sample, dict):
         mask = sample.get("loss_mask")
-        if not isinstance(mask, list) or len(mask) == 0:
-            return False
-        sample["loss_mask"] = [0] * len(mask)
+        return isinstance(mask, list) and len(mask) > 0
+    mask = getattr(sample, "loss_mask", None)
+    if mask is not None:
+        return isinstance(mask, list) and len(mask) > 0
+    resp_len = int(getattr(sample, "response_length", 0) or 0)
+    return resp_len > 0
+
+
+def _zero_loss_mask_on_truncated(sample: Any) -> bool:
+    """Zero loss_mask and set remove_sample=True on a truncated zero-reward sample.
+
+    Uses the shared side-effect-free ``can_zero_loss_mask_on_truncated`` predicate so
+    pre-dispatch partial-group gating and post-rollout sample filtering share the EXACT
+    same maskability boundary (without pulling in ``torch``).
+    """
+    if not can_zero_loss_mask_on_truncated(sample):
+        return False
+    if isinstance(sample, dict):
+        sample["loss_mask"] = [0] * len(sample["loss_mask"])
         sample["remove_sample"] = True
         return True
 
     mask = getattr(sample, "loss_mask", None)
     resp_len = int(getattr(sample, "response_length", 0) or 0)
     if mask is not None:
-        if not isinstance(mask, list) or len(mask) == 0:
-            return False
         sample.loss_mask = [0] * len(mask)
-    elif resp_len > 0:
-        sample.loss_mask = [0] * resp_len
     else:
-        return False
+        sample.loss_mask = [0] * resp_len
     sample.remove_sample = True
     return True
 

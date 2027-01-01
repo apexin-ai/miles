@@ -130,6 +130,39 @@ def isolated_verification_samples_allowed(args: Any) -> bool:
 _VALID_COMPLETED_OR_TRUNC_STATUSES = frozenset(
     {"completed", "finished", "ok", "success", "done", "truncated", "max_turns", "length_limit", "overlong"}
 )
+_TRUNCATED_STATUS_TOKENS = frozenset({"truncated", "max_turns", "length_limit", "overlong"})
+_CUT_OFF_EXIT_STATUSES = frozenset({"max_turns", "max_length", "context_length_exceeded", "token_limit"})
+
+
+def is_truncated_sample(sample: Any) -> bool:
+    """Side-effect-free predicate matching ``sample_filters.py`` truncation detection."""
+    if _sample_meta_field(sample, "truncated", False) is True:
+        return True
+    st_tokens = _status_tokens(_sample_meta_field(sample, "status", None))
+    if st_tokens & _TRUNCATED_STATUS_TOKENS:
+        return True
+    if _sample_meta_field(sample, "exit_status", None) in _CUT_OFF_EXIT_STATUSES:
+        return True
+    return False
+
+
+def can_zero_loss_mask_on_truncated(sample: Any) -> bool:
+    """Side-effect-free check delegating to pure-stdlib ``sample_filters.can_zero_loss_mask_on_truncated``
+    (with identical inline fallback for isolated AST/snippet tests).
+    """
+    try:
+        from miles.rollout.filter_hub.sample_filters import can_zero_loss_mask_on_truncated as _sf_can_zero
+
+        return bool(_sf_can_zero(sample))
+    except ImportError:
+        if isinstance(sample, dict):
+            mask = sample.get("loss_mask")
+            return isinstance(mask, list) and len(mask) > 0
+        mask = getattr(sample, "loss_mask", None)
+        if mask is not None:
+            return isinstance(mask, list) and len(mask) > 0
+        resp_len = int(getattr(sample, "response_length", 0) or 0)
+        return resp_len > 0
 
 
 def is_sample_eligible_for_group_filter(
@@ -139,6 +172,7 @@ def is_sample_eligible_for_group_filter(
     require_verdict: bool = False,
     min_reward: float | None = None,
     max_reward: float | None = None,
+    require_maskable_truncated: bool = False,
 ) -> tuple[bool, float | None, str]:
     """Unified pre-zero-var sample eligibility check aligned with ``sample_filters.py``
     and ``envs.curriculum_pool.DynamicCurriculumPool``.
@@ -147,7 +181,8 @@ def is_sample_eligible_for_group_filter(
     when ``require_verdict=True``), invalid statuses when ``require_verdict=True``, explicit
     ``formal_training_eligible is False`` / ``isolated_verification_only is True`` (unless
     explicitly running in controlled ``isolated_verification`` mode via
-    ``--allow-isolated-verification-samples``), ``exclude_from_group_norm is True``, and
+    ``--allow-isolated-verification-samples``), ``exclude_from_group_norm is True``,
+    unmaskable zero-reward truncated samples when ``require_maskable_truncated=True``, and
     missing/non-finite/out-of-range rewards.
     """
     if _is_infra_or_aborted_sample(sample):
@@ -186,6 +221,9 @@ def is_sample_eligible_for_group_filter(
         return False, None, "reward_below_min"
     if max_reward is not None and fval > max_reward:
         return False, None, "reward_above_max"
+    if require_maskable_truncated and is_truncated_sample(sample) and fval <= 0.0:
+        if not can_zero_loss_mask_on_truncated(sample):
+            return False, None, "unmaskable_truncated"
     return True, fval, "eligible"
 
 

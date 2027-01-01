@@ -411,10 +411,12 @@ class TestQwen38RLPhase05(unittest.TestCase):
         self.assertIn("def assert_checkpoint_writes_allowed(", ckpt_src)
         self.assertIn("checkpoint_write_guard(", model_src)
 
-        # Execute assert_checkpoint_writes_allowed + exclusive INFLIGHT_SAVE_LEASE + non-LoRA save marker + formal load reject!
+        # Execute assert_checkpoint_writes_allowed + exclusive INFLIGHT_SAVE_LEASE + PLE-inside-guard +
+        # rank-0 broadcast + async finalize lease release + mixed-root ckpt_step formal load reject!
         ckpt_ns: dict[str, Any] = {
             "Path": Path,
             "os": os,
+            "Any": Any,
             "STOP_NEW_WRITES_SENTINEL": "STOP_NEW_WRITES",
             "GUARD_HEALTH_FILENAME": "GUARD_HEALTH.json",
             "INFLIGHT_SAVE_LEASE_FILENAME": "INFLIGHT_SAVE_LEASE.json",
@@ -423,12 +425,138 @@ class TestQwen38RLPhase05(unittest.TestCase):
         s_i = ckpt_src.index("def _resolve_existing_statvfs_target(")
         e_i = ckpt_src.index("class _CheckpointLoadResult(")
         exec(compile(ckpt_src[s_i:e_i], "checkpoint.py", "exec"), ckpt_ns)
-        self.assertIn("with eplb_ctx, checkpoint_write_guard(", model_src)
-        self.assertIn("assert_checkpoint_load_allowed(load_path, args=args)", ckpt_src)
+        # Verify checkpoint_write_guard wraps ple_provenance.before_save in model.py (RC4 Item 1)!
+        save_src = model_src[model_src.index("def save(") : model_src.index("def initialize_model_and_optimizer(")]
+        self.assertLess(
+            save_src.index("checkpoint_write_guard("),
+            save_src.index("ple_provenance.before_save("),
+            "checkpoint_write_guard MUST wrap ple_provenance.before_save!",
+        )
+        self.assertIn("assert_checkpoint_load_allowed(load_path, args=args, ckpt_step=ckpt_step)", ckpt_src)
+        self.assertIn("assert_checkpoint_load_allowed(checkpoint_path, args=args, ckpt_step=ckpt_step)", ckpt_src)
         with tempfile.TemporaryDirectory() as tmpdir:
             sdir = Path(tmpdir) / "checkpoints"
             sdir.mkdir()
             ckpt_ns["assert_checkpoint_writes_allowed"](sdir)  # Clean -> passes
+
+            # RC4 Item 1: PLE-bound sequential saves 1->2->3->4->5 interleaved with retention rotation (max_slots=4):
+            #   - 1st save acquires lease BEFORE PLE creates iter_0000001 (no lease-free window!)
+            #   - 4th save succeeds with 3 valid slots (PLE creates iter_0000004 INSIDE guard AFTER 3 < 4 check!)
+            #   - Non-main rank receives rank-0 broadcast (True, "") and NEVER spuriously rejects on 4th slot!
+            #   - Non-main rank raises RuntimeError when rank-0 broadcasts (False, "slot cap")!
+            #   - Async finalize holds lease past `with` exit and releases ONLY when finalize callback fires!
+            prev_ms_ple = os.environ.get("MILES_CPFS_MAX_SLOTS")
+            os.environ["MILES_CPFS_MAX_SLOTS"] = "4"
+            try:
+                ple_dir = Path(tmpdir) / "ple_ckpt"
+                ple_dir.mkdir()
+                import shutil as _shutil
+
+                for step in range(1, 6):
+                    # Retention guard prunes oldest slot once > 3 finalized slots exist (keeping latest 3)
+                    finalized_dirs = sorted(p for p in ple_dir.iterdir() if p.is_dir() and p.name.startswith("iter_"))
+                    while len(finalized_dirs) > 3:
+                        _shutil.rmtree(finalized_dirs.pop(0))
+
+                    # Rank 0 enters checkpoint_write_guard BEFORE PLE creates iter_XXXXXXX
+                    broadcast_box: list[tuple[bool, str]] = []
+
+                    def _r0_bcast(dec):
+                        assert dec is not None
+                        broadcast_box.append(dec)
+                        return dec
+
+                    with ckpt_ns["checkpoint_write_guard"](
+                        ple_dir,
+                        args=Namespace(allow_isolated_verification_samples=False),
+                        iteration=step,
+                        is_main_rank=True,
+                        broadcast_fn=_r0_bcast,
+                        register_async_finalize_fn=lambda _fn: False,
+                    ):
+                        # Lease MUST already be held BEFORE PLE creates iter_XXXXXXX!
+                        self.assertTrue((ple_dir / "INFLIGHT_SAVE_LEASE.json").is_file())
+                        iter_p = ple_dir / f"iter_{step:07d}"
+                        iter_p.mkdir(parents=True, exist_ok=True)
+                        (iter_p / "ple_provenance.json").write_text('{"ple": true}\n', encoding="utf-8")
+                        # Non-main rank arrives AFTER rank 0 + PLE created the 4th iter_* dir -> MUST NOT fail!
+                        with ckpt_ns["checkpoint_write_guard"](
+                            ple_dir,
+                            args=Namespace(allow_isolated_verification_samples=False),
+                            iteration=step,
+                            is_main_rank=False,
+                            broadcast_fn=lambda _none: broadcast_box[0],
+                        ):
+                            pass
+                        (ple_dir / "latest_checkpointed_iteration.txt").write_text(f"{step}\n", encoding="utf-8")
+                    self.assertFalse((ple_dir / "INFLIGHT_SAVE_LEASE.json").exists())
+                self.assertEqual((ple_dir / "latest_checkpointed_iteration.txt").read_text(encoding="utf-8").strip(), "5")
+
+                # When 4 slots already exist, rank 0 denies and broadcasts (False, ...) -> BOTH rank 0 & non-main raise!
+                denied_box: list[tuple[bool, str]] = []
+
+                def _deny_bcast(dec):
+                    if dec is not None:
+                        denied_box.append(dec)
+                    return denied_box[0]
+
+                with self.assertRaises(RuntimeError):
+                    with ckpt_ns["checkpoint_write_guard"](
+                        ple_dir, iteration=6, is_main_rank=True, broadcast_fn=_deny_bcast
+                    ):
+                        pass
+                self.assertFalse(denied_box[0][0])
+                with self.assertRaises(RuntimeError):
+                    with ckpt_ns["checkpoint_write_guard"](
+                        ple_dir, iteration=6, is_main_rank=False, broadcast_fn=_deny_bcast
+                    ):
+                        pass
+
+                # Async finalize mode: lease stays held after `with` exits until async callback executes!
+                _shutil.rmtree(sorted(p for p in ple_dir.iterdir() if p.name.startswith("iter_"))[0])
+                pending_callbacks: list[Any] = []
+                with ckpt_ns["checkpoint_write_guard"](
+                    ple_dir,
+                    iteration=6,
+                    is_main_rank=True,
+                    broadcast_fn=lambda d: d,
+                    register_async_finalize_fn=lambda fn: (pending_callbacks.append(fn) or True),
+                ):
+                    self.assertTrue((ple_dir / "INFLIGHT_SAVE_LEASE.json").is_file())
+                # Still held after exiting context (waiting on async finalize)!
+                self.assertEqual(len(pending_callbacks), 1)
+                self.assertTrue((ple_dir / "INFLIGHT_SAVE_LEASE.json").is_file())
+                # Overlapping save MUST fail while async finalize is pending!
+                with self.assertRaises(RuntimeError):
+                    ckpt_ns["acquire_checkpoint_write_lease"](ple_dir, iteration=7)
+                # Finalize callback fires -> releases lease!
+                pending_callbacks[0]()
+                self.assertFalse((ple_dir / "INFLIGHT_SAVE_LEASE.json").exists())
+            finally:
+                if prev_ms_ple is None:
+                    os.environ.pop("MILES_CPFS_MAX_SLOTS", None)
+                else:
+                    os.environ["MILES_CPFS_MAX_SLOTS"] = prev_ms_ple
+
+            # RC4 Item 1: Mixed root (tracker=3 clean, ONLY iter_0000002 stamped isolated) ->
+            # formal load with explicit ckpt_step=2 MUST REJECT while ckpt_step=3 passes!
+            mixed_dir = Path(tmpdir) / "mixed_root"
+            (mixed_dir / "iter_0000002").mkdir(parents=True)
+            (mixed_dir / "iter_0000003").mkdir(parents=True)
+            (mixed_dir / "latest_checkpointed_iteration.txt").write_text("3\n", encoding="utf-8")
+            (mixed_dir / "iter_0000002" / "NON_RELEASABLE_ISOLATED_VERIFICATION.json").write_text("{}\n", encoding="utf-8")
+            prev_rc_mix = os.environ.get("Q38_RL_RUN_CLASS")
+            os.environ["Q38_RL_RUN_CLASS"] = "formal_training"
+            try:
+                formal_args = Namespace(allow_isolated_verification_samples=False)
+                ckpt_ns["assert_checkpoint_load_allowed"](mixed_dir, args=formal_args, ckpt_step=3)
+                with self.assertRaises(RuntimeError):
+                    ckpt_ns["assert_checkpoint_load_allowed"](mixed_dir, args=formal_args, ckpt_step=2)
+            finally:
+                if prev_rc_mix is None:
+                    os.environ.pop("Q38_RL_RUN_CLASS", None)
+                else:
+                    os.environ["Q38_RL_RUN_CLASS"] = prev_rc_mix
 
             # RC2 Item 1 & 4: non-LoRA full-param checkpoint_write_guard stamps NON_RELEASABLE_ISOLATED_VERIFICATION.json
             # BEFORE save publishes tracker, acquires exclusive INFLIGHT_SAVE_LEASE.json (blocking 2nd overlapping auth!),
@@ -949,12 +1077,47 @@ class TestQwen38RLPhase05(unittest.TestCase):
         self.assertAlmostEqual(collected_single["rollout/raw_per_bench_reward_unfiltered/tb40"], 1.0 / 8.0)
         self.assertAlmostEqual(collected_single["rollout/raw_leaf_reward_unfiltered"], 2.0 / 9.0)
 
-        # Add a dropped all-1 group (8/8) on the SAME bench tb40 -> BOTH global & tb40 raw MUST be 9/16!
+        # Add a dropped all-1 group (8/8) on the SAME bench tb40 -> BOTH global & tb40 raw MUST be 9/16,
+        # and RC4 Item 6 pre_dynamic_filter_sample_count=16 + filtered_sample_ratio=0.5!
         grp_all1 = [_FakeSample(index=20 + k, group_index=1, rollout_id=20 + k, reward=1.0, metadata={"benchmark": "tb40"}) for k in range(8)]
         mg.on_group_before_dynamic_filter(Namespace(reward_key=None), grp_all1)
         collected_both = mg.collect()
         self.assertAlmostEqual(collected_both["rollout/raw_reward_unfiltered"], 9.0 / 16.0)
         self.assertAlmostEqual(collected_both["rollout/raw_per_bench_reward_unfiltered/tb40"], 9.0 / 16.0)
+        self.assertAlmostEqual(collected_both["rollout/pre_dynamic_filter_sample_count"], 16.0)
+
+        # Verify _compute_tc03_observability_metrics consumes rollout/pre_dynamic_filter_sample_count ->
+        # pre_dynamic_filter_sample_count=16.0, post_filter_sample_count=8.0, filtered_sample_ratio=0.5!
+        m_src = (REPO_ROOT / "miles" / "ray" / "rollout" / "metrics.py").read_text(encoding="utf-8")
+        import math as _m_math
+        import re as _m_re
+        from numbers import Number as _m_Num
+
+        m_ns: dict[str, Any] = {
+            "json": json,
+            "math": _m_math,
+            "os": os,
+            "re": _m_re,
+            "Path": Path,
+            "Any": Any,
+            "Number": _m_Num,
+            "Sample": _FakeSample,
+            "logger": types.SimpleNamespace(warning=lambda *a, **k: None),
+            "group_by": lambda items, kf: {k: [x for x in items if kf(x) == k] for k in {kf(x) for x in items}},
+            "_get_rollout_key": lambda s, p: ("rollout", s.group_index, s.rollout_id),
+            "_compute_zero_std_metrics": lambda a, s: {"zero_std/percentage": 0.0},
+            "compute_numeric_versions_of_spans": lambda spans: [],
+        }
+        exec(compile(m_src[m_src.index("def append_metrics_jsonl(") : m_src.index("def _compute_metrics_from_samples(")], "metrics.py", "exec"), m_ns)
+        kept_mixed_only = [_FakeSample(index=k, group_index=0, rollout_id=10 + k, reward=(1.0 if k == 0 else 0.0), metadata={"benchmark": "tb40"}) for k in range(8)]
+        tc03_cross = m_ns["_compute_tc03_observability_metrics"](
+            Namespace(reward_key=None, n_samples_per_prompt=8), kept_mixed_only, collected_both
+        )
+        self.assertAlmostEqual(tc03_cross["pre_dynamic_filter_sample_count"], 16.0)
+        self.assertAlmostEqual(tc03_cross["post_filter_sample_count"], 8.0)
+        self.assertAlmostEqual(tc03_cross["filtered_sample_ratio"], 0.5)
+        self.assertAlmostEqual(tc03_cross["raw_mean_reward"], 9.0 / 16.0)
+        self.assertAlmostEqual(tc03_cross["raw_per_bench_reward/tb40"], 9.0 / 16.0)
 
         # (B) Direct execution of P0-2 [1,1,1,0,0,infra=0] counterexample (k=6, G=8):
         # MUST NOT dispatch after 6 completions (only 5 valid < k=6) and MUST NOT cache 0.5 baseline!
@@ -1112,6 +1275,60 @@ class TestQwen38RLPhase05(unittest.TestCase):
             # Only 2 puts: initial 6-chunk + fresh sess-7 tail (reused sess-0 tail was DROPPED!)
             self.assertEqual(len(out_puts), 2)
             self.assertEqual(out_puts[1].group[0].metadata["session_id"], "sess-7")
+
+            # Case 7 (RC4 Item 2): Exact RC3 counterexample!
+            # Rewards [1,1,1,0,0,0,0,0] where 6th sample is status=truncated, response_length=1, loss_mask=[]
+            # -> MUST NOT count toward k=6, MUST NOT early-dispatch at 6th sample, MUST wait for 7th valid sample!
+            out_puts.clear()
+            seq_trunc_empty_mask = [
+                _FakeSample(index=i, rollout_id=i, reward=(1.0 if i < 3 else 0.0), metadata={"has_verdict": True, "session_id": f"te-{i}"})
+                for i in range(5)
+            ] + [
+                _FakeSample(
+                    index=5,
+                    rollout_id=5,
+                    status="truncated",
+                    reward=0.0,
+                    response_length=1,
+                    loss_mask=[],
+                    metadata={"has_verdict": True, "session_id": "te-5"},
+                )
+            ]
+            d_te, b_te = _asyncio.run(exec_ns["run_seq"](mr, pg, seq_trunc_empty_mask))
+            self.assertFalse(d_te)
+            self.assertIsNone(b_te)
+            self.assertEqual(len(out_puts), 0)
+
+            # Same when 6th sample is status=truncated, response_length=0, loss_mask=None!
+            out_puts.clear()
+            seq_trunc_none_mask = seq_trunc_empty_mask[:5] + [
+                _FakeSample(
+                    index=5,
+                    rollout_id=5,
+                    status="truncated",
+                    reward=0.0,
+                    response_length=0,
+                    loss_mask=None,
+                    metadata={"has_verdict": True, "session_id": "tn-5"},
+                )
+            ]
+            d_tn, b_tn = _asyncio.run(exec_ns["run_seq"](mr, pg, seq_trunc_none_mask))
+            self.assertFalse(d_tn)
+            self.assertIsNone(b_tn)
+            self.assertEqual(len(out_puts), 0)
+
+            # Once 7th & 8th valid samples arrive, dispatches clean 6-chunk (excluding unmaskable 6th) + clean 8th tail!
+            out_puts.clear()
+            seq_trunc_8 = seq_trunc_empty_mask + [
+                _FakeSample(index=6, rollout_id=6, reward=0.0, metadata={"has_verdict": True, "session_id": "te-6"}),
+                _FakeSample(index=7, rollout_id=7, reward=0.0, metadata={"has_verdict": True, "session_id": "te-7"}),
+            ]
+            d_te8, b_te8 = _asyncio.run(exec_ns["run_seq"](mr, pg, seq_trunc_8))
+            self.assertTrue(d_te8)
+            self.assertAlmostEqual(b_te8, 0.5)
+            self.assertEqual(len(out_puts), 2)
+            self.assertNotIn("te-5", [s.metadata["session_id"] for s in out_puts[0].group])
+            self.assertEqual(out_puts[1].group[0].metadata["session_id"], "te-7")
         finally:
             if orig_cf is None:
                 _sys.modules.pop("miles.rollout.filter_hub.common_filters", None)
@@ -1189,8 +1406,15 @@ class TestQwen38RLPhase05(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             hl_none._get_curriculum_controller()
 
-        # (D) Direct execution of RC2 Item 6 independent background hard-wall-deadline watchdog thread!
+        # (D) Direct execution of RC4 Item 5 independent background hard-wall-deadline watchdog thread!
         ta_src = (REPO_ROOT / "train_async.py").read_text(encoding="utf-8")
+        # Verify watchdog starts at VERY TOP of train(), BEFORE init_orchestration_script / model init / warmup!
+        train_body = ta_src[ta_src.index("async def train(") :]
+        self.assertLess(
+            train_body.index("start_hard_wall_deadline_watchdog("),
+            train_body.index("init_orchestration_script("),
+            "Hard-wall watchdog MUST start before init_orchestration_script / model init / warmup!",
+        )
         import signal as _signal
         import threading as _threading
 
@@ -1205,12 +1429,15 @@ class TestQwen38RLPhase05(unittest.TestCase):
         wd_end = ta_src.index("# The framework supports other asynchronous approaches")
         exec(compile(ta_src[wd_start:wd_end], "train_async.py", "exec"), wd_ns)
 
+        # With default lead_secs=60.0 on deadline=200.0, clock=140.0 (deadline - 60s) MUST fire SIGTERM -> SIGKILL
+        # strictly BEFORE deadline=200.0!
         sent_sigs: list[tuple[int, int]] = []
         stop_ev, wd_th = wd_ns["start_hard_wall_deadline_watchdog"](
-            100.0,
+            200.0,
             poll_secs=0.05,
             grace_secs=0.05,
-            clock_fn=lambda: 200.0,
+            lead_secs=60.0,
+            clock_fn=lambda: 140.0,
             kill_fn=lambda pid, sig: sent_sigs.append((pid, sig)),
             pid_fn=lambda: 4242,
         )
@@ -1218,6 +1445,23 @@ class TestQwen38RLPhase05(unittest.TestCase):
         wd_th.join(timeout=2.0)
         self.assertFalse(wd_th.is_alive())
         self.assertEqual(sent_sigs, [(4242, _signal.SIGTERM), (4242, _signal.SIGKILL)])
+
+        # Clock=130.0 (< deadline - 60s = 140.0) MUST NOT fire early!
+        sent_early: list[tuple[int, int]] = []
+        stop_early, wd_early = wd_ns["start_hard_wall_deadline_watchdog"](
+            200.0,
+            poll_secs=0.05,
+            grace_secs=0.05,
+            lead_secs=60.0,
+            clock_fn=lambda: 130.0,
+            kill_fn=lambda pid, sig: sent_early.append((pid, sig)),
+            pid_fn=lambda: 4242,
+        )
+        assert wd_early is not None
+        __import__("time").sleep(0.12)
+        stop_early.set()
+        wd_early.join(timeout=2.0)
+        self.assertEqual(sent_early, [])
 
 
 if __name__ == "__main__":
