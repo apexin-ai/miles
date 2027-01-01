@@ -396,6 +396,12 @@ class TestQwen38RLPhase05(unittest.TestCase):
         )
         data_cfg_src = (REPO_ROOT / "miles" / "utils" / "args" / "configs" / "data.py").read_text(encoding="utf-8")
 
+        # Verify tools/convert_hf_to_torch_dist.py _ConversionConfig inherits Qwen38VisionMegatronPluginsConfig
+        # (fixes real-silicon AttributeError: '_ConversionConfig' object has no attribute 'qwen38_gdn_head_sharded')
+        conv_tool_src = (REPO_ROOT / "tools" / "convert_hf_to_torch_dist.py").read_text(encoding="utf-8")
+        self.assertIn("Qwen38VisionMegatronPluginsConfig,", conv_tool_src)
+        self.assertIn("class _ConversionConfig(", conv_tool_src)
+
         self.assertIn("def enforce_max_train_seq_len(", conv_src)
         self.assertIn("enforce_max_train_seq_len(args, samples)", conv_src)
         self.assertIn("def _is_excluded_from_group_norm(", conv_src)

@@ -22,6 +22,7 @@ from miles.utils.args.configs.custom_megatron_plugins import (
     CustomMegatronPluginsConfig,
     DsaMegatronPluginsConfig,
     Dsv4MegatronPluginsConfig,
+    Qwen38VisionMegatronPluginsConfig,
 )
 from miles.utils.args.configs.debug import DebugConfig
 from miles.utils.args.configs.mtp_training import MtpTrainingConfig
@@ -46,6 +47,7 @@ class _ConversionConfig(
     CustomMegatronPluginsConfig,
     Dsv4MegatronPluginsConfig,
     DsaMegatronPluginsConfig,
+    Qwen38VisionMegatronPluginsConfig,
     MtpTrainingConfig,
 ):
     trainer_id: Literal["actor"] = "actor"
