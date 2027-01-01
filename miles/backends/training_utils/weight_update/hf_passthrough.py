@@ -333,6 +333,8 @@ def complete_hf_export(export_dir, base_dir, passthrough: ExportPassthrough) -> 
         "passthrough_files": partial_files,
         "passthrough_sha256": {k: exported_hashes[k] for k in sorted(selected)},
     }
+    if passthrough.vision_trainable is not None:
+        receipt["dsv41_vision_trainable"] = passthrough.vision_trainable
     (export_dir / RECEIPT).write_text(json.dumps(receipt, indent=1))
     return receipt
 
@@ -387,17 +389,60 @@ def normalize_shard_names(export_dir, receipt: dict | None = None) -> dict[str, 
     return renames
 
 
-def _report_groups(base_dir: Path) -> Mapping[str, PassthroughGroup]:
-    """The registered groups of the base's model_type, for reporting only (as a run without MTP training)."""
-    passthrough = hf_export_passthrough(checkpoint_model_type(base_dir), Namespace(enable_mtp_training=False))
+def _report_groups(base_dir: Path, *, vision_trainable: str | None = None) -> Mapping[str, PassthroughGroup]:
+    """The registered groups of the base's model_type, propagating explicit DSV4.1 vision scope."""
+    ns = Namespace(enable_mtp_training=False, dsv41_vision_trainable=vision_trainable)
+    passthrough = hf_export_passthrough(checkpoint_model_type(base_dir), ns)
     return {} if passthrough is None else passthrough.groups
 
 
-def verify_export(export_dir, base_dir, *, expect_unchanged=()) -> dict:
+def _resolve_verify_vision_scope(
+    base_dir: Path,
+    receipt: Mapping[str, object],
+    caller_scope: str | None,
+) -> str | None:
+    """Resolve and validate the single mode source across receipt, verify_export(), and CLI (P1-B2R2-02)."""
+    model_type = checkpoint_model_type(base_dir)
+    is_dsv41 = model_type in ("deepseek_v4", "deepseek_v41")
+    receipt_scope = receipt.get("dsv41_vision_trainable")
+
+    if not is_dsv41 and caller_scope is None and receipt_scope is None:
+        return None
+
+    valid_scopes = ("none", "projector", "full")
+    if caller_scope is not None and caller_scope not in valid_scopes:
+        raise ExportIncomplete(f"Invalid dsv41_vision_trainable={caller_scope!r}; expected one of {valid_scopes}")
+    if receipt_scope is not None and receipt_scope not in valid_scopes:
+        raise ExportIncomplete(
+            f"Invalid dsv41_vision_trainable in {RECEIPT}: {receipt_scope!r}; expected one of {valid_scopes}"
+        )
+    if caller_scope is not None and receipt_scope is not None and caller_scope != receipt_scope:
+        raise ExportIncomplete(
+            f"dsv41_vision_trainable mismatch: caller/CLI={caller_scope!r} != receipt={receipt_scope!r}"
+        )
+
+    effective = caller_scope if caller_scope is not None else receipt_scope
+    if is_dsv41 and effective is None:
+        raise ExportIncomplete(
+            f"DSV4.1 verify_export requires explicit dsv41_vision_trainable in {valid_scopes} "
+            f"(neither {RECEIPT} nor caller supplied one)"
+        )
+    return effective
+
+
+def verify_export(
+    export_dir,
+    base_dir,
+    *,
+    expect_unchanged=(),
+    dsv41_vision_trainable: str | None = None,
+) -> dict:
     """Key-by-key comparison of a completed export with its base; raises ExportIncomplete on a violation.
 
     The keys that must equal the base are the receipt's passthrough keys plus ``expect_unchanged`` (regexes,
     searched); the export must hold every base key, with a compatible dtype and the base shape, and change at least one.
+    For DSV4.1 models, ``dsv41_vision_trainable`` is resolved and validated consistently across the receipt,
+    registered passthrough groups, and dtype/shape widening rules (P1-B2R2-02).
     """
     export_dir, base_dir = Path(export_dir), Path(base_dir)
     base_map, export_map = weight_map(base_dir), weight_map(export_dir)
@@ -406,10 +451,30 @@ def verify_export(export_dir, base_dir, *, expect_unchanged=()) -> dict:
             f"keys differ: missing {sorted(set(base_map) - set(export_map))[:5]}, "
             f"extra {sorted(set(export_map) - set(base_map))[:5]}"
         )
-    widened = _check_dtype_and_shape(base_dir, base_map, export_dir, export_map)
+    receipt = json.loads((export_dir / RECEIPT).read_text())
+    vision_scope = _resolve_verify_vision_scope(base_dir, receipt, dsv41_vision_trainable)
+    widened = _check_dtype_and_shape(base_dir, base_map, export_dir, export_map, vision_trainable=vision_scope)
     check_payloads(base_dir, base_map.values())
     check_payloads(export_dir, export_map.values())
-    passthrough = set(json.loads((export_dir / RECEIPT).read_text())["passthrough_sha256"])
+    passthrough = set(receipt["passthrough_sha256"])
+
+    # Validate that the registered groups for this mode agree with the receipt's passthrough selection
+    groups = _report_groups(base_dir, vision_trainable=vision_scope)
+    if vision_scope is not None:
+        expected_pt_keys = {
+            key
+            for group in groups.values()
+            for key in base_map
+            if re.fullmatch(group.pattern, key)
+        }
+        if passthrough != expected_pt_keys:
+            missing_pt = sorted(expected_pt_keys - passthrough)
+            extra_pt = sorted(passthrough - expected_pt_keys)
+            raise ExportIncomplete(
+                f"passthrough keyset mismatch for dsv41_vision_trainable={vision_scope!r}: "
+                f"missing={missing_pt[:5]}, unexpected={extra_pt[:5]}"
+            )
+
     exported_hashes = tensor_hashes(export_dir, export_map, export_map)
     base_hashes = tensor_hashes(base_dir, base_map, base_map)
     byte_changes = {k for k in base_map if exported_hashes[k] != base_hashes[k]}
@@ -430,7 +495,9 @@ def verify_export(export_dir, base_dir, *, expect_unchanged=()) -> dict:
         "changed_by_group": {},
         "unchanged_trained_keys": sorted(set(base_map) - changed - must_match),
     }
-    patterns = {name: re.compile(group.pattern) for name, group in _report_groups(base_dir).items()}
+    if vision_scope is not None:
+        report["dsv41_vision_trainable"] = vision_scope
+    patterns = {name: re.compile(group.pattern) for name, group in groups.items()}
     for key in base_map:
         group = next((name for name, pattern in patterns.items() if pattern.fullmatch(key)), "other")
         counts = report["changed_by_group"].setdefault(group, [0, 0])
@@ -458,10 +525,21 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--expect-unchanged", action="append", default=[], help="regex of keys that must equal the base"
     )
+    parser.add_argument(
+        "--dsv41-vision-trainable",
+        choices=("none", "projector", "full"),
+        default=None,
+        help="DSV4.1 visual trainability scope (validated against export receipt)",
+    )
     args = parser.parse_args(argv)
     try:
-        report = hf_passthrough.verify_export(args.export, args.base, expect_unchanged=args.expect_unchanged)
-    except hf_passthrough.ExportIncomplete as exc:
+        report = hf_passthrough.verify_export(
+            args.export,
+            args.base,
+            expect_unchanged=args.expect_unchanged,
+            dsv41_vision_trainable=args.dsv41_vision_trainable,
+        )
+    except (hf_passthrough.ExportIncomplete, ValueError) as exc:
         print(f"FAILED: {exc}")
         return 1
     print(json.dumps(report, indent=1))

@@ -496,6 +496,211 @@ def test_p1_b2_03_mode_aware_passthrough_and_frozen_byte_negatives(tmp_path):
     )
     rec_proj = complete_hf_export(exp_proj_ok, base_dir, pt_proj)
     assert "visual_encoder" in rec_proj["passthrough_groups"]
+    assert rec_proj["dsv41_vision_trainable"] == "projector"
+    assert rec_1a["dsv41_vision_trainable"] == "none"
+    assert rec_full["dsv41_vision_trainable"] == "full"
+
+    # 4. P1-B2R2-02: End-to-end public verify_export() + CLI across ALL 3 modes (none / projector / full) + negatives!
+    from miles.backends.training_utils.weight_update.hf_passthrough import (
+        RECEIPT as HP_RECEIPT,
+        main as hf_passthrough_cli_main,
+        verify_export,
+    )
+
+    for scope, exp_dir in (("none", exp_1a_ok), ("projector", exp_proj_ok), ("full", exp_full_ok)):
+        # Public verify_export() with explicit scope AND reading scope from receipt
+        rep_auto = verify_export(exp_dir, base_dir)
+        rep_exp = verify_export(exp_dir, base_dir, dsv41_vision_trainable=scope)
+        assert rep_auto["dsv41_vision_trainable"] == scope
+        assert rep_exp["dsv41_vision_trainable"] == scope
+        assert rep_exp["changed"] >= 1
+        # Public CLI with --dsv41-vision-trainable and auto-from-receipt
+        assert hf_passthrough_cli_main([str(exp_dir), str(base_dir), "--dsv41-vision-trainable", scope]) == 0
+        assert hf_passthrough_cli_main([str(exp_dir), str(base_dir)]) == 0
+
+    # NEGATIVE (P1-B2R2-02): mode mismatch between caller/CLI and receipt -> FAIL!
+    with pytest.raises(ExportIncomplete, match="dsv41_vision_trainable mismatch"):
+        verify_export(exp_full_ok, base_dir, dsv41_vision_trainable="none")
+    assert hf_passthrough_cli_main([str(exp_full_ok), str(base_dir), "--dsv41-vision-trainable", "projector"]) == 1
+
+    # NEGATIVE (P1-B2R2-02): missing dsv41_vision_trainable in BOTH receipt & caller -> FAIL!
+    import shutil as _shutil
+
+    exp_no_scope = tmp_path / "exp_no_scope"
+    _shutil.copytree(exp_1a_ok, exp_no_scope)
+    r_ns = json.loads((exp_no_scope / HP_RECEIPT).read_text())
+    del r_ns["dsv41_vision_trainable"]
+    (exp_no_scope / HP_RECEIPT).write_text(json.dumps(r_ns))
+    with pytest.raises(ExportIncomplete, match="requires explicit dsv41_vision_trainable"):
+        verify_export(exp_no_scope, base_dir)
+    assert hf_passthrough_cli_main([str(exp_no_scope), str(base_dir)]) == 1
+
+    # NEGATIVE (P1-B2R2-02): 1-byte tamper of frozen passthrough tensor after export -> verify_export FAILS!
+    from safetensors import safe_open as _safe_open
+
+    exp_tampered_after = tmp_path / "exp_tampered_after"
+    _shutil.copytree(exp_1a_ok, exp_tampered_after)
+    idx_ta = json.loads((exp_tampered_after / "model.safetensors.index.json").read_text())["weight_map"]
+    pt_sf = exp_tampered_after / idx_ta["layers.1.engram.embed.weight"]
+    with _safe_open(pt_sf, framework="pt") as sf:
+        tmap = {k: sf.get_tensor(k).clone() for k in sf.keys()}
+    tmap["layers.1.engram.embed.weight"] = tmap["layers.1.engram.embed.weight"] + 1
+    save_file(tmap, str(pt_sf))
+    with pytest.raises(ExportIncomplete, match="must equal the base changed"):
+        verify_export(exp_tampered_after, base_dir, dsv41_vision_trainable="none")
+
+    # REGRESSION CHECK (P1-B2R2-02): non-DSV4.1 model verify_export() & CLI remain 100% backward-compatible!
+    other_base = tmp_path / "qwen_base"
+    other_base.mkdir()
+    (other_base / "config.json").write_text(json.dumps({"model_type": "qwen2"}))
+    save_file({"model.embed.weight": torch.ones(4, 4, dtype=torch.bfloat16)}, str(other_base / "model.safetensors"))
+    other_exp = tmp_path / "qwen_exp"
+    other_exp.mkdir()
+    save_file({"model.embed.weight": torch.ones(4, 4, dtype=torch.bfloat16) * 2}, str(other_exp / "model.safetensors"))
+    (other_exp / HP_RECEIPT).write_text(json.dumps({"passthrough_sha256": {}}))
+    rep_other = verify_export(other_exp, other_base)
+    assert rep_other["changed"] == 1 and "dsv41_vision_trainable" not in rep_other
+    assert hf_passthrough_cli_main([str(other_exp), str(other_base)]) == 0
+
+
+def test_p1_b2r2_01_real_megatron_sharded_moe_expert_resume_verification_and_load(tmp_path, small_vision_config):
+    """P1-B2R2-01: Real Megatron `sharded_state_dict()` with stacked TE grouped-expert keys + PP/VPP offset.
+
+    Proves:
+      1. Runtime TE grouped-expert names (`decoder.layers.0.mlp.experts.linear_fc1.weight0..3`) map via
+         real Megatron `ShardedTensor` storage keys (`decoder.layers.{g}.mlp.experts.experts.linear_fc1.weight`)
+         and PASS `_verify_v41_resume_checkpoint_complete()` + real DCP load!
+      2. Real DCP load clears NaN poison from `_v41_resume_strict_overwrite_guard()` and restores exact trained
+         visual & `expert_bias_vl` values (Base values cannot survive!).
+      3. Dropping 1 visual key, 1 `expert_bias_vl` key, or 1 stacked expert language key fails closed!
+    """
+    from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedTensor
+    import torch.distributed.checkpoint as dcp
+    import miles.backends.megatron_utils.checkpoint as ckpt_mod
+
+    class _GroupedExpertsLayer(torch.nn.Module):
+        def __init__(self, layer_number: int, num_experts: int = 4):
+            super().__init__()
+            self.layer_number = layer_number
+            self.num_experts = num_experts
+            self.mlp = torch.nn.Module()
+            self.mlp.router = torch.nn.Module()
+            self.mlp.router.register_buffer("expert_bias_vl", torch.full((num_experts,), float(layer_number)))
+            self.mlp.experts = torch.nn.Module()
+            # Runtime TE grouped-expert naming: linear_fc1.weight0..weight3 (NOT stacked storage name!)
+            self.mlp.experts.linear_fc1 = torch.nn.Module()
+            for e in range(num_experts):
+                self.mlp.experts.linear_fc1.register_parameter(
+                    f"weight{e}", torch.nn.Parameter(torch.full((4, 8), float(layer_number * 10 + e), dtype=torch.bfloat16))
+                )
+
+    class _ShardedV41Chunk(torch.nn.Module):
+        def __init__(self, global_layer_numbers: list[int], with_visual: bool):
+            super().__init__()
+            self.decoder = torch.nn.Module()
+            self.decoder.layers = torch.nn.ModuleList([_GroupedExpertsLayer(ln) for ln in global_layer_numbers])
+            if with_visual:
+                self.visual = DeepSeekV41Visual(small_vision_config, 16).bfloat16()
+
+        def sharded_state_dict(self):
+            sd: dict[str, object] = {}
+            for local_i, layer in enumerate(self.decoder.layers):
+                g_idx = layer.layer_number - 1
+                # Stacked expert storage tensor matching real Base/Megatron DCP schema!
+                stacked = torch.stack(
+                    [getattr(layer.mlp.experts.linear_fc1, f"weight{e}") for e in range(layer.num_experts)], dim=0
+                )
+                fc1_key = f"decoder.layers.{g_idx}.mlp.experts.experts.linear_fc1.weight"
+                sd[f"decoder.layers.{local_i}.mlp.experts.linear_fc1"] = ShardedTensor.from_rank_offsets(
+                    fc1_key, stacked, replica_id=0
+                )
+                bias_key = f"decoder.layers.{g_idx}.mlp.router.expert_bias_vl"
+                sd[f"decoder.layers.{local_i}.mlp.router.expert_bias_vl"] = ShardedTensor.from_rank_offsets(
+                    bias_key, layer.mlp.router.expert_bias_vl, replica_id=0
+                )
+                # Non-tensor TE _extra_state ShardedObject must be ignored by tensor-key check
+                sd[f"decoder.layers.{local_i}.mlp.experts._extra_state"] = ShardedObject(
+                    key=f"decoder.layers.{g_idx}.mlp.experts.experts.linear_fc1._extra_state",
+                    data=b"te-meta",
+                    global_shape=(1,),
+                    global_offset=(0,),
+                    replica_id=0,
+                )
+            if "visual" in self._modules:
+                for v_name, t in self.visual.state_dict().items():
+                    v_key = f"visual.{v_name}"
+                    sd[v_key] = ShardedTensor.from_rank_offsets(v_key, t, replica_id=0)
+            return sd
+
+    # PP stage 0 (global layers 1,2 + visual) and PP stage 1 (global layers 3,4, no visual)
+    torch.manual_seed(77)
+    s0_trained = _ShardedV41Chunk([1, 2], with_visual=True)
+    s1_trained = _ShardedV41Chunk([3, 4], with_visual=False)
+
+    # Save a real DCP checkpoint keyed strictly by Megatron sharded_state_dict() storage keys
+    ckpt_dir = tmp_path / "sharded_moe_ckpt" / "iter_0000005"
+    ckpt_dir.mkdir(parents=True)
+    (tmp_path / "sharded_moe_ckpt" / "latest_checkpointed_iteration.txt").write_text("5\n")
+    dcp_payload: dict[str, torch.Tensor] = {}
+    for ch in (s0_trained, s1_trained):
+        for v in ch.sharded_state_dict().values():
+            if isinstance(v, ShardedTensor):
+                dcp_payload[v.key] = v.data.detach().clone()
+    dcp.save(dcp_payload, checkpoint_id=str(ckpt_dir), no_dist=True)
+
+    # 1. POSITIVE: Fresh chunks (preloaded with DIFFERENT Base values!) pass sharded metadata verification
+    #    AND real DCP load clears NaN poison and restores exact trained weights!
+    s0_res = _ShardedV41Chunk([1, 2], with_visual=True)
+    s1_res = _ShardedV41Chunk([3, 4], with_visual=False)
+    with torch.no_grad():
+        for p in s0_res.visual.parameters():
+            p.fill_(999.0)  # Simulated wire_visual() preloaded Base value
+        for ch in (s0_res, s1_res):
+            for l in ch.decoder.layers:
+                l.mlp.router.expert_bias_vl.fill_(999.0)
+
+    ckpt_mod._verify_v41_resume_checkpoint_complete([s0_res], tmp_path / "sharded_moe_ckpt", None)
+    ckpt_mod._verify_v41_resume_checkpoint_complete([s1_res], tmp_path / "sharded_moe_ckpt", None)
+
+    with ckpt_mod._v41_resume_strict_overwrite_guard([s0_res, s1_res]):
+        load_targets: dict[str, torch.Tensor] = {}
+        for ch in (s0_res, s1_res):
+            for v in ch.sharded_state_dict().values():
+                if isinstance(v, ShardedTensor):
+                    load_targets[v.key] = v.data
+        dcp.load(load_targets, checkpoint_id=str(ckpt_dir), no_dist=True)
+        # Scatter loaded stacked expert tensor back into runtime weight{e} params
+        for ch in (s0_res, s1_res):
+            for l in ch.decoder.layers:
+                g_idx = l.layer_number - 1
+                stacked_loaded = load_targets[f"decoder.layers.{g_idx}.mlp.experts.experts.linear_fc1.weight"]
+                with torch.no_grad():
+                    for e in range(l.num_experts):
+                        getattr(l.mlp.experts.linear_fc1, f"weight{e}").copy_(stacked_loaded[e])
+
+    # Confirm exact trained values restored (NO Base 999.0 survived!)
+    for (n1, p1), (n2, p2) in zip(s0_trained.visual.state_dict().items(), s0_res.visual.state_dict().items(), strict=True):
+        assert torch.equal(p1, p2), f"Visual param {n1} not restored from DCP"
+    assert torch.equal(s1_res.decoder.layers[1].mlp.router.expert_bias_vl, torch.full((4,), 4.0))
+
+    # 2. NEGATIVES: missing 1 visual key, 1 expert_bias_vl key, OR 1 stacked expert key MUST FAIL!
+    for drop_key, target_chunk in (
+        ("visual.image_start", s0_res),
+        ("decoder.layers.2.mlp.router.expert_bias_vl", s1_res),
+        ("decoder.layers.3.mlp.experts.experts.linear_fc1.weight", s1_res),
+    ):
+        miss_dir = tmp_path / f"miss_{drop_key.replace('.', '_')}"
+        dcp.save({k: v for k, v in dcp_payload.items() if k != drop_key}, checkpoint_id=str(miss_dir), no_dist=True)
+        with pytest.raises(ValueError, match="missing 1 required local model keys"):
+            ckpt_mod._verify_v41_resume_checkpoint_complete([target_chunk], miss_dir, None)
+
+    # 3. NEGATIVE: global expert-axis shape mismatch on stacked expert key MUST FAIL!
+    bad_shape_dir = tmp_path / "bad_expert_shape"
+    bad_payload = dict(dcp_payload)
+    bad_payload["decoder.layers.0.mlp.experts.experts.linear_fc1.weight"] = torch.zeros((2, 4, 8), dtype=torch.bfloat16)
+    dcp.save(bad_payload, checkpoint_id=str(bad_shape_dir), no_dist=True)
+    with pytest.raises(ValueError, match="storage shape/dtype mismatches"):
+        ckpt_mod._verify_v41_resume_checkpoint_complete([s0_res], bad_shape_dir, None)
 
 
 # ── P1-B2-04: global image span bounds check before CP/SP slicing ────────────────────────────────────────
@@ -760,19 +965,32 @@ def test_p2_b2_01_outer_checkpoint_scaling_1_to_47_varying_grids_and_graph_relea
     # At 12 and 47 images, outer checkpoint retains < 40% of eager saved activation bytes!
     assert ratios[2] < 0.45 and ratios[3] < 0.40, f"scaling ratios={ratios}"
 
-    # Repeated fwd/bwd iterations must release saved activation tensor references after backward
-    refs = []
+    # P2-B2R2-01: Track EVERY non-parameter, non-buffer, non-input intermediate saved activation tensor via
+    # saved_tensors_hooks weakrefs across repeated fwd/bwd iterations, plus output weakrefs!
+    persistent_ids = {id(p) for p in outer.parameters()} | {id(b) for b in outer.buffers()}
+    out_refs = []
+    intermediate_refs = []
     for _ in range(3):
         outer.zero_grad(set_to_none=True)
         patches = torch.randn(4 * 36, 3, 2, 2)
         grids = torch.tensor([[6, 6]] * 4, dtype=torch.long)
-        out = outer(patches, grids)
-        refs.append(weakref.ref(out))
+        input_ids = {id(patches), id(grids)}
+
+        def _track_pack(t):
+            if isinstance(t, torch.Tensor) and id(t) not in persistent_ids and id(t) not in input_ids:
+                intermediate_refs.append(weakref.ref(t))
+            return t
+
+        with torch.autograd.graph.saved_tensors_hooks(_track_pack, lambda x: x):
+            out = outer(patches, grids)
+        out_refs.append(weakref.ref(out))
         loss = out.square().sum()
         loss.backward()
         del out, loss, patches, grids
     gc.collect()
-    assert all(r() is None for r in refs), "Outer checkpoint retained output/graph references after backward!"
+    assert len(intermediate_refs) > 0, "Expected saved_tensors_hooks to capture non-persistent intermediate tensors"
+    assert all(r() is None for r in intermediate_refs), "Outer checkpoint retained intermediate saved activation tensor references!"
+    assert all(r() is None for r in out_refs), "Outer checkpoint retained output/graph references after backward!"
 
 
 # ── Cross-boundary CP+TP scatter, mixed text zero-grads, bucket defer, processor null handling ───────────

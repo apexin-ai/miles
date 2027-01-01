@@ -375,29 +375,94 @@ def _local_to_global_dcp_key(chunk, name: str) -> str:
     return name
 
 
+def _collect_expected_dcp_storage_specs(chunk) -> tuple[dict[str, tuple[tuple[int, ...], torch.dtype]], str]:
+    """Extract expected DCP storage keys + global shapes + dtypes from Megatron `sharded_state_dict()`.
+
+    Closes P1-B2R2-01: uses the real Megatron `ShardedTensor` / `ShardedTensorFactory` storage keys
+    (e.g. stacked TE grouped-expert keys `decoder.layers.{g}.mlp.experts.experts.linear_fc1.weight`)
+    instead of comparing flat runtime `state_dict()` parameter names (`...linear_fc1.weight0`) against
+    `.metadata.state_dict_metadata`.
+    """
+    specs: dict[str, tuple[tuple[int, ...], torch.dtype]] = {}
+
+    if hasattr(chunk, "sharded_state_dict") and callable(chunk.sharded_state_dict):  # config-access-exempt: optional Megatron module method check
+        from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedTensor, ShardedTensorFactory
+
+        def _walk(obj: Any) -> None:
+            if isinstance(obj, ShardedTensor):
+                if obj.key.endswith("._extra_state") or "._extra_state" in obj.key:
+                    return
+                if obj.key.startswith("model_companion.") or ".model_companion." in obj.key:
+                    return
+                specs[obj.key] = (tuple(int(x) for x in obj.global_shape), obj.dtype)
+            elif isinstance(obj, ShardedTensorFactory):
+                built = obj.build()
+                _walk(built)
+            elif isinstance(obj, ShardedObject):
+                return
+            elif isinstance(obj, dict):
+                for v in obj.values():
+                    _walk(v)
+            elif isinstance(obj, (list, tuple)):
+                for v in obj:
+                    _walk(v)
+
+        _walk(chunk.sharded_state_dict())
+        return specs, "sharded_state_dict"
+
+    # Fallback ONLY for minimal test modules without Megatron's `sharded_state_dict()` method.
+    for name, tensor in chunk.state_dict().items():
+        if name.endswith("._extra_state") or "._extra_state" in name:
+            continue
+        if name.startswith("model_companion.") or ".model_companion." in name:
+            continue
+        if not isinstance(tensor, torch.Tensor):
+            continue
+        dcp_key = _local_to_global_dcp_key(chunk, name)
+        specs[dcp_key] = (tuple(int(x) for x in tensor.shape), tensor.dtype)
+    return specs, "state_dict_fallback"
+
+
 def _verify_v41_resume_checkpoint_complete(ddp_model, checkpoint_path: str | Path, hf_checkpoint: str | Path | None) -> None:
-    """Fail-closed trained `--resume` check: verify DCP `.metadata` contains EVERY local visual,
-    `expert_bias_vl`, and language state key (PP/VPP global-layer aware) so preloaded `wire_visual()`
-    Base weights can NEVER silently survive a missing checkpoint key."""
-    from torch.distributed.checkpoint import FileSystemReader
+    """Fail-closed trained `--resume` check (P1-B2R2-01): verify DCP `.metadata` contains EVERY
+    storage key produced by each chunk's real Megatron `sharded_state_dict()` (covering PP/VPP
+    global layer offsets, stacked TE grouped-expert keys, `visual.*`, and `expert_bias_vl`),
+    including global shape & dtype compatibility, so preloaded Base weights can NEVER survive silently."""
+    try:
+        from miles.backends.megatron_utils.torch_dist_checkpoint import WrappedStorageReader as _MetaReader
+    except Exception:
+        from torch.distributed.checkpoint import FileSystemReader as _MetaReader
 
     ckpt_dir = _checkpoint_iteration_dir(str(checkpoint_path))
     if not (ckpt_dir / ".metadata").is_file():
         raise ValueError(f"Trained V4.1 resume checkpoint missing DCP .metadata: {ckpt_dir}")
-    md_keys = set(FileSystemReader(str(ckpt_dir)).read_metadata().state_dict_metadata.keys())
+    md_map = _MetaReader(str(ckpt_dir)).read_metadata().state_dict_metadata
 
     missing: list[str] = []
+    mismatched: list[str] = []
     for chunk in unwrap_model(ddp_model):
-        for name, _ in chunk.state_dict().items():
-            if name.endswith("._extra_state") or "._extra_state" in name:
+        expected_specs, _ = _collect_expected_dcp_storage_specs(chunk)
+        for storage_key, (exp_shape, exp_dtype) in sorted(expected_specs.items()):
+            entry = md_map.get(storage_key)
+            if entry is None:
+                missing.append(storage_key)
                 continue
-            dcp_key = _local_to_global_dcp_key(chunk, name)
-            if dcp_key not in md_keys:
-                missing.append(dcp_key)
+            if hasattr(entry, "size") and hasattr(entry, "properties"):  # config-access-exempt: torch DCP TensorStorageMetadata vs BytesStorageMetadata check
+                actual_shape = tuple(int(x) for x in entry.size)
+                actual_dtype = entry.properties.dtype
+                if actual_shape != exp_shape or actual_dtype != exp_dtype:
+                    mismatched.append(
+                        f"{storage_key}: ckpt=({actual_shape}, {actual_dtype}) != expected=({exp_shape}, {exp_dtype})"
+                    )
     if missing:
         raise ValueError(
             f"Trained V4.1 --resume checkpoint {ckpt_dir} is missing {len(missing)} required local model keys "
             f"(0 missing allowed; refusing to leave Base HF weights in place): {missing[:10]}"
+        )
+    if mismatched:
+        raise ValueError(
+            f"Trained V4.1 --resume checkpoint {ckpt_dir} has {len(mismatched)} storage shape/dtype mismatches: "
+            f"{mismatched[:10]}"
         )
 
 
