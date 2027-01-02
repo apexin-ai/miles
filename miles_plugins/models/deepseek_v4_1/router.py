@@ -5,6 +5,7 @@ parameters. Gate weights remain differentiable and are not frozen here.
 """
 
 import torch
+from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.moe.moe_utils import topk_routing_with_score_function
 from megatron.core.transformer.moe.router import TopKRouter
 
@@ -17,6 +18,33 @@ class DeepSeekV41VisionRouter(TopKRouter):
         if config.moe_router_bias_update_rate != 0 or self.is_aux_loss_enabled():
             raise ValueError("V4.1 image SFT currently requires fixed selection biases and zero auxiliary loss")
         self.register_buffer("expert_bias_vl", torch.zeros_like(self.expert_bias, dtype=torch.float32))
+        mark_keep_in_fp32(self.expert_bias_vl)
+
+    def _maintain_float32_expert_bias(self):
+        super()._maintain_float32_expert_bias()
+        if hasattr(self, "expert_bias_vl") and self.expert_bias_vl is not None:
+            if self.expert_bias_vl.dtype != torch.float32:
+                self.expert_bias_vl.data = self.expert_bias_vl.data.to(torch.float32)
+            mark_keep_in_fp32(self.expert_bias_vl)
+
+    def _apply(self, fn, recurse=True):
+        prev_vl = self._buffers.get("expert_bias_vl")
+        prev_vl_fp32 = (
+            prev_vl.clone()
+            if (prev_vl is not None and prev_vl.dtype == torch.float32 and not prev_vl.is_meta)
+            else None
+        )
+        res = super()._apply(fn, recurse=recurse)
+        cur_vl = self._buffers.get("expert_bias_vl")
+        if cur_vl is not None:
+            if cur_vl.dtype != torch.float32:
+                if prev_vl_fp32 is not None and not cur_vl.is_meta:
+                    cur_vl = prev_vl_fp32.to(device=cur_vl.device, dtype=torch.float32)
+                else:
+                    cur_vl = cur_vl.to(dtype=torch.float32)
+                self._buffers["expert_bias_vl"] = cur_vl
+            mark_keep_in_fp32(cur_vl)
+        return res
 
     def routing(self, logits, padding_mask=None, input_ids=None, packed_seq_params=None):
         ids = self.config.v41_runtime.input_ids

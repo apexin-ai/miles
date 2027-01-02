@@ -1346,3 +1346,62 @@ def test_processor_null_content_and_string_extract_media():
     assert proc.extract_media(msgs) == {"images": []}
     norm = proc.normalize_messages(msgs, None)
     assert norm[1]["content"] == ""
+
+
+def test_r12_vision_router_expert_bias_vl_survives_float16_module_bf16(monkeypatch):
+    from megatron.core.transformer.module import Float16Module
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from miles_plugins.models.deepseek_v4_1.router import DeepSeekV41VisionRouter
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: torch.device("cpu"))
+    cfg = TransformerConfig(
+        num_layers=1,
+        hidden_size=16,
+        num_attention_heads=2,
+        bf16=True,
+        fp16=False,
+        params_dtype=torch.float32,
+        num_moe_experts=8,
+        moe_router_topk=2,
+        moe_router_load_balancing_type="none",
+        moe_router_score_function="sigmoid",
+        moe_router_enable_expert_bias=True,
+        moe_router_bias_update_rate=0.0,
+        moe_aux_loss_coeff=0.0,
+        use_cpu_initialization=True,
+        perform_initialization=False,
+    )
+    if not hasattr(cfg, "dsv4_n_hash_layers"):
+        cfg.dsv4_n_hash_layers = 0
+    if not hasattr(cfg, "freeze_e_score_correction_bias"):
+        cfg.freeze_e_score_correction_bias = False
+    class _NonePG:
+        def __getattr__(self, _name):
+            return None
+
+    router = DeepSeekV41VisionRouter(cfg, pg_collection=_NonePG(), layer_number=1)
+    assert router.expert_bias_vl.dtype == torch.float32
+    assert getattr(router.expert_bias_vl, "keep_in_fp32", False) or getattr(router.expert_bias_vl, "_keep_fp32", False)
+
+    # Precision-sensitive FP32 values that would be truncated if cast through BF16
+    ref_fp32 = torch.tensor(
+        [20.54433822631836, 21.409862518310547, 25.767467498779297, 25.907390594482422, 1.0001234, -0.33333334, 9.876543, 0.00012345],
+        dtype=torch.float32,
+    )
+    assert not torch.equal(ref_fp32.bfloat16().float(), ref_fp32)
+    router.expert_bias_vl.copy_(ref_fp32)
+
+    wrapped = Float16Module(cfg, router)
+    assert wrapped.module.weight.dtype == torch.bfloat16
+    assert wrapped.module._buffers["expert_bias_vl"].dtype == torch.float32
+    assert torch.equal(wrapped.module._buffers["expert_bias_vl"], ref_fp32)
+    assert getattr(wrapped.module._buffers["expert_bias_vl"], "keep_in_fp32", False) or getattr(
+        wrapped.module._buffers["expert_bias_vl"], "_keep_fp32", False
+    )
+
+    # Repeated .bfloat16() / .half() / _maintain_float32_expert_bias() must stay bit-exact FP32
+    wrapped.bfloat16()
+    wrapped.half()
+    wrapped.module._maintain_float32_expert_bias()
+    assert wrapped.module._buffers["expert_bias_vl"].dtype == torch.float32
+    assert torch.equal(wrapped.module._buffers["expert_bias_vl"], ref_fp32)
