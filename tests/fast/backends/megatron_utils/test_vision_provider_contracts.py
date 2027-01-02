@@ -205,3 +205,62 @@ class TestDeepSeekVisionProvider:
                 dict(scope="full", recompute=False, outer_checkpoint=False, freeze_language=True, data="image"),
             )
         ]
+
+
+class TestDeepSeekV41AttnSinkInit:
+    def test_attn_sink_zero_initialized_and_finite(self, monkeypatch) -> None:
+        from miles_plugins.models.deepseek_v4_1 import deepseek_v4_1 as dsv41
+
+        class _DummyLinear(torch.nn.Module):
+            def __init__(self, *a, **kw):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.zeros(1))
+
+        class _DummyNorm(torch.nn.Module):
+            def __init__(self, *a, **kw):
+                super().__init__()
+
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+        monkeypatch.setattr(dsv41, "TELinear", _DummyLinear)
+        monkeypatch.setattr(dsv41, "TENorm", _DummyNorm)
+        monkeypatch.setattr(dsv41, "TEColumnParallelLinear", _DummyLinear)
+        monkeypatch.setattr(dsv41, "TERowParallelLinear", _DummyLinear)
+        monkeypatch.setattr(dsv41, "DeepSeekV41Indexer", _DummyNorm)
+        monkeypatch.setattr(dsv41, "DeepSeekV41Compressor", _DummyNorm)
+        monkeypatch.setattr(dsv41, "mark_keep_in_fp32", lambda t: None)
+        monkeypatch.setattr(dsv41, "set_tensor_model_parallel_attributes", lambda *a, **kw: None)
+
+        cfg = SimpleNamespace(
+            hidden_size=5120,
+            num_attention_heads=64,
+            tensor_model_parallel_size=4,
+            q_lora_rank=1280,
+            o_lora_rank=1024,
+            kv_lora_rank=512,
+            qk_pos_emb_head_dim=64,
+            o_groups=8,
+            csa_window_size=128,
+            csa_compress_ratios=[0, 0, 2, 2],
+            v41_kv_source_layer_ids=[0, 1, 2],
+            v41_index_source_layer_ids=[0, 1, 2],
+            v41_candidate_source_layer_id=0,
+            layernorm_epsilon=1e-20,
+            sequence_parallel=True,
+            params_dtype=torch.bfloat16,
+            init_method=lambda t: torch.nn.init.zeros_(t),
+            pipeline_model_parallel_size=1,
+            context_parallel_size=1,
+            rotary_base=10000,
+            rotary_scaling_factor=16.0,
+            original_max_position_embeddings=65536,
+            beta_fast=32.0,
+            beta_slow=1.0,
+            mscale_all_dim=0.0,
+        )
+        pg = SimpleNamespace(tp=SimpleNamespace(size=lambda: 4, rank=lambda: 0), cp=None)
+        attn = dsv41.DeepSeekV41Attention(cfg, layer_number=1, pg_collection=pg)
+        sink = attn.core_attention.attn_sink
+        assert sink.shape == (16,)
+        assert sink.dtype == torch.float32
+        assert bool(torch.isfinite(sink).all().item())
+        assert torch.equal(sink, torch.zeros(16, dtype=torch.float32))

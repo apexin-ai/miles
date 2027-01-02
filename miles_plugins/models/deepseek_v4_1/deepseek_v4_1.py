@@ -395,7 +395,7 @@ class DeepSeekV41Attention(MegatronModule):
         config_no_sp.sequence_parallel = False
 
         self.core_attention = nn.Module()
-        self.core_attention.attn_sink = nn.Parameter(torch.empty(self.n_local_heads, dtype=torch.float32))
+        self.core_attention.attn_sink = nn.Parameter(torch.zeros(self.n_local_heads, dtype=torch.float32))
         mark_keep_in_fp32(self.core_attention.attn_sink)
         set_tensor_model_parallel_attributes(self.core_attention.attn_sink, is_parallel=True, dim=0, stride=1)
 
