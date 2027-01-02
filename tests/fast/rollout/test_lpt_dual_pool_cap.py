@@ -73,6 +73,11 @@ def _build_lpt_rollout_fn(
     fn._lpt_ema_sec = {}
     fn._lpt_prior_sec = {}
     fn._lpt_completed_count = 0
+    fn._retire_all_one_enabled = False
+    fn._retired_all_one_tasks = set()
+    fn._curriculum_controller = None
+    fn._curriculum_controller_loader = None
+    fn._curriculum_exhausted_reason = None
     return fn
 
 
@@ -155,3 +160,92 @@ def test_lpt_zero_long_slot_frac_allows_zero_long_tasks():
         fn._lpt_in_flight_tasks.add(tid)
         fn._lpt_task_meta[object()] = (tid, lane, float(step))
     assert all(lane == "short" for _, lane, _ in fn._lpt_task_meta.values())
+
+
+def _make_calibrated_group(
+    idx: int,
+    task_id: str,
+    hours: float,
+    calibration: dict | None = None,
+    *,
+    bench: str = "deepswe_11_cc",
+    n: int = 8,
+) -> list[Sample]:
+    meta = {
+        "instance_id": task_id,
+        "benchmark": bench,
+        "expert_time_estimate_hours": hours,
+        "verifier_timeout_sec": 300.0,
+    }
+    if calibration is not None:
+        meta["calibration"] = dict(calibration)
+    return [
+        Sample(index=idx * 100 + k, prompt=f"prompt-{task_id}", label=task_id, metadata=dict(meta))
+        for k in range(n)
+    ]
+
+
+def test_lpt_calibrated_golden_tasks_strictly_precede_uncalibrated_under_spt():
+    """Pre-calibrated golden mixed tasks (offline tier OR live bonus_live_pass_rate) must
+    strictly precede shorter uncalibrated tasks under short_order='spt', while preserving
+    the strict long_slot_frac cap and putting dormant/retired tasks last.
+    """
+    groups = [
+        # Ultra-long lane candidates (top 2 of 8 with long_frac=0.25)
+        _make_calibrated_group(0, "long-uncal", 80.0, None),
+        _make_calibrated_group(
+            1, "long-golden", 60.0, {"tier": "golden_core_3_5", "pass_rate": 0.5, "valid_n": 8}
+        ),
+        # Short/medium lane candidates (bottom 6): uncalibrated tasks are MUCH shorter (0.05h)
+        # than proven golden tasks (1.5h..2.0h) — old SPT let uncalibrated easy tasks cut ahead!
+        _make_calibrated_group(2, "short-uncal-fast-1", 0.05, {"tier": "incomplete_infra", "valid_n": 0}),
+        _make_calibrated_group(3, "short-uncal-fast-2", 0.06, None),
+        _make_calibrated_group(
+            4, "short-dormant", 0.04, {"tier": "dormant_all_zero", "pass_rate": 0.0, "valid_n": 8}
+        ),
+        _make_calibrated_group(
+            5, "short-edge-1-7", 1.0, {"tier": "edge_mixed_1_7", "pass_rate": 0.125, "valid_n": 8}
+        ),
+        _make_calibrated_group(
+            6, "short-golden-outer", 1.5, {"tier": "golden_outer_2_6", "pass_rate": 0.75, "valid_n": 8}
+        ),
+        _make_calibrated_group(
+            7,
+            "short-live-golden-core",
+            2.0,
+            {"tier": "incomplete_infra", "valid_n": 0, "bonus_live_pass_rate": 0.5, "bonus_live_valid_n": 8},
+        ),
+    ]
+    fn = _build_lpt_rollout_fn(groups, budget_groups=8, long_frac=0.25, long_slot_frac=0.25, short_order="spt")
+    fn._lpt_prioritize_calibrated = True
+    fn._lpt_refill_queues()
+
+    long_ids = [fn._group_task_id(g) for g in fn._lpt_long_queue]
+    short_ids = [fn._group_task_id(g) for g in fn._lpt_short_queue]
+
+    # Long lane preserves capacity partition (only the 2 ultra-long tasks), golden first!
+    assert long_ids == ["deepswe_11_cc:long-golden", "deepswe_11_cc:long-uncal"]
+    # Short lane: golden_core (live 4/8) -> golden_outer (6/8) -> edge_mixed (1/8) -> uncalibrated (SPT) -> dormant!
+    assert short_ids == [
+        "deepswe_11_cc:short-live-golden-core",
+        "deepswe_11_cc:short-golden-outer",
+        "deepswe_11_cc:short-edge-1-7",
+        "deepswe_11_cc:short-uncal-fast-1",
+        "deepswe_11_cc:short-uncal-fast-2",
+        "deepswe_11_cc:short-dormant",
+    ]
+
+
+def test_lpt_prioritize_calibrated_disabled_restores_pure_spt():
+    groups = [
+        _make_calibrated_group(0, "long-0", 80.0, None),
+        _make_calibrated_group(1, "short-uncal-fast", 0.05, None),
+        _make_calibrated_group(
+            2, "short-golden-slow", 2.0, {"tier": "golden_core_3_5", "pass_rate": 0.5, "valid_n": 8}
+        ),
+    ]
+    fn = _build_lpt_rollout_fn(groups, budget_groups=3, long_frac=0.33, long_slot_frac=0.33, short_order="spt")
+    fn._lpt_prioritize_calibrated = False
+    fn._lpt_refill_queues()
+    short_ids = [fn._group_task_id(g) for g in fn._lpt_short_queue]
+    assert short_ids == ["deepswe_11_cc:short-uncal-fast", "deepswe_11_cc:short-golden-slow"]

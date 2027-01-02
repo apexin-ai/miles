@@ -184,6 +184,7 @@ class TestSaveOrder:
     def _run_save(self, monkeypatch: pytest.MonkeyPatch, *, check_fails: bool) -> list[str]:
         calls = []
         monkeypatch.setattr(model_module, "should_disable_forward_pre_hook", lambda args: True)
+        monkeypatch.setattr(model_module, "is_first_replica_megatron_main_rank", lambda: True)
         monkeypatch.setattr(model_module, "disable_forward_pre_hook", lambda model: calls.append("param sync"))
         monkeypatch.setattr(model_module, "enable_forward_pre_hook", lambda model: calls.append("enable hook"))
         monkeypatch.setattr(model_module, "is_lora_model", lambda model: False)
@@ -287,3 +288,113 @@ class TestDigestDump:
             exec(compile(Path(tp_replica_check.__file__).read_text(), tp_replica_check.__file__, "exec"), {"__name__": "__main__"})
         assert exit_info.value.code == 1
         assert "does not exist" in capsys.readouterr().out
+
+
+def _tolerance_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    *,
+    scenario: str,
+    max_ulp: int,
+    atol: float,
+    expect_pass: bool,
+) -> None:
+    init_gloo(rank, world_size, port=port)
+    try:
+        chunk = _Chunk()
+        with torch.no_grad():
+            # Representative RMSNorm / router BF16 magnitude (~1e-3, where 1 BF16 ULP = 2^-17 = 7.629e-6)
+            chunk.replicated.fill_(torch.tensor(2**-10, dtype=torch.bfloat16))
+        optimizer = _DistributedOptimizerLike(chunk, fused=False)
+        a_log_state = optimizer.optimizer.state[optimizer.shard_fp32_groups[0][0]]
+        master = optimizer.shard_fp32_from_float16_groups[0][0]
+        if rank == 1:
+            with torch.no_grad():
+                if scenario == "bf16_1ulp":
+                    chunk.replicated.view(torch.int16)[0] += 1
+                elif scenario == "bf16_2ulp":
+                    chunk.replicated.view(torch.int16)[0] += 2
+                elif scenario == "bf16_1ulp_neg":
+                    chunk.replicated.fill_(torch.tensor(-(2**-10), dtype=torch.bfloat16))
+                    chunk.replicated.view(torch.int16)[0] += 1
+                elif scenario == "fp32_within_atol":
+                    master[0] += 5e-6
+                elif scenario == "fp32_exceeds_atol":
+                    master[0] += 5e-4
+                elif scenario == "nan_mismatch":
+                    chunk.replicated[0] = float("nan")
+                elif scenario == "inf_mismatch":
+                    chunk.replicated[0] = float("inf")
+                elif scenario == "step_mismatch":
+                    a_log_state["step"] += 1
+        elif scenario == "bf16_1ulp_neg":
+            with torch.no_grad():
+                chunk.replicated.fill_(torch.tensor(-(2**-10), dtype=torch.bfloat16))
+
+        if expect_pass:
+            assert (
+                check_tp_replicas([chunk], optimizer, group=dist.group.WORLD, where="unit-tol", max_ulp=max_ulp, atol=atol)
+                == 10
+            )
+        else:
+            with pytest.raises(RuntimeError, match="TP-replicated tensors differ"):
+                check_tp_replicas([chunk], optimizer, group=dist.group.WORLD, where="unit-tol", max_ulp=max_ulp, atol=atol)
+    finally:
+        dist.destroy_process_group()
+
+
+class TestCheckTpReplicasTolerance:
+    def test_bf16_1ulp_passes_with_max_ulp_1_while_2ulp_is_caught(self) -> None:
+        """Benign 1-ULP BF16 rounding (2^-17 = 7.629e-6) passes under max_ulp=1; 2-ULP drift is caught."""
+        run_multiprocess(
+            partial(_tolerance_worker, scenario="bf16_1ulp", max_ulp=1, atol=0.0, expect_pass=True),
+            world_size=2,
+        )
+        run_multiprocess(
+            partial(_tolerance_worker, scenario="bf16_1ulp_neg", max_ulp=1, atol=0.0, expect_pass=True),
+            world_size=2,
+        )
+        run_multiprocess(
+            partial(_tolerance_worker, scenario="bf16_2ulp", max_ulp=1, atol=0.0, expect_pass=False),
+            world_size=2,
+        )
+
+    def test_atol_allows_small_fp32_drift_while_catching_real_drift_nan_inf_and_step(self) -> None:
+        """Combined (max_ulp=1, atol=1e-5) tolerates tiny FP32 rounding but NEVER relaxes real drift, NaN/Inf, or step."""
+        run_multiprocess(
+            partial(_tolerance_worker, scenario="fp32_within_atol", max_ulp=1, atol=1e-5, expect_pass=True),
+            world_size=2,
+        )
+        run_multiprocess(
+            partial(_tolerance_worker, scenario="fp32_exceeds_atol", max_ulp=1, atol=1e-5, expect_pass=False),
+            world_size=2,
+        )
+        run_multiprocess(
+            partial(_tolerance_worker, scenario="nan_mismatch", max_ulp=1, atol=1e-5, expect_pass=False),
+            world_size=2,
+        )
+        run_multiprocess(
+            partial(_tolerance_worker, scenario="inf_mismatch", max_ulp=1, atol=1e-5, expect_pass=False),
+            world_size=2,
+        )
+        run_multiprocess(
+            partial(_tolerance_worker, scenario="step_mismatch", max_ulp=1, atol=1e-5, expect_pass=False),
+            world_size=2,
+        )
+
+    @pytest.mark.parametrize(
+        ("env_key", "env_val"),
+        [
+            ("MILES_TP_REPLICA_MAX_ULP", "-1"),
+            ("MILES_TP_REPLICA_MAX_ULP", "abc"),
+            ("MILES_TP_REPLICA_ATOL", "-1e-5"),
+            ("MILES_TP_REPLICA_ATOL", "nan"),
+            ("MILES_TP_REPLICA_ATOL", "inf"),
+            ("MILES_TP_REPLICA_ATOL", "bad"),
+        ],
+    )
+    def test_invalid_tolerance_env_vars_fail_closed(self, monkeypatch: pytest.MonkeyPatch, env_key: str, env_val: str) -> None:
+        monkeypatch.setenv(env_key, env_val)
+        with pytest.raises(ValueError):
+            check_tp_replicas([_Chunk()], None, where="unit-invalid-tol")

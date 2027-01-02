@@ -3,10 +3,14 @@
 Every rank of a TP group holds its own copy of each TP-replicated parameter (norms, routers, the
 Qwen3.8 GDN, ...) and of the optimizer state for its shard of it. A checkpoint stores the TP-rank-0
 copy only, so a copy that drifted on another rank changes silently on reload. This check compares,
-bit for bit against TP rank 0, every replicated parameter and everything the optimizer keeps for it
+against TP rank 0, every replicated parameter and everything the optimizer keeps for it
 (the fp32 master shard, Adam moments, the per-param or per-group step count, an offloaded optimizer's
-CPU master). It fails
-on any difference and names the tensors, their dtype and the max |diff| per TP rank.
+CPU master). By default it requires bitwise identity; optional explicit tolerances
+``MILES_TP_REPLICA_MAX_ULP`` (integer ULP distance on finite floating-point tensors, e.g. ``1`` for
+benign 1-ULP BF16 rounding under ``grad_reduce_in_bf16``) and ``MILES_TP_REPLICA_ATOL`` (finite
+non-negative absolute tolerance on finite floating-point tensors, e.g. ``1e-5``) allow bounded
+floating-point rounding while keeping integer/step counters, NaN/Inf, layout/shape/dtype, and any
+out-of-tolerance drift strictly fail-closed.
 
 ``MILES_TP_REPLICA_CHECK=0`` turns the check off. ``MILES_TENSOR_DIGEST_DIR=<dir>`` also writes the
 sha256 of every local tensor (sharded ones included) at every check, so a save and the reload that
@@ -16,6 +20,7 @@ follows can be compared tensor by tensor:
 
 import json
 import logging
+import math
 import numbers
 import os
 import re
@@ -166,17 +171,159 @@ def _differs_from(tensor: torch.Tensor, *, src: int, group, device) -> bool:
     return differs
 
 
+def _parse_replica_tolerances(
+    *, max_ulp: int | None = None, atol: float | None = None
+) -> tuple[int, float]:
+    """Fail-closed parsing of TP-replica floating-point tolerances."""
+    if max_ulp is None:
+        raw_ulp = os.environ.get("MILES_TP_REPLICA_MAX_ULP", "0").strip()
+        if not raw_ulp:
+            resolved_ulp = 0
+        else:
+            try:
+                resolved_ulp = int(raw_ulp)
+            except ValueError as exc:
+                raise ValueError(
+                    f"MILES_TP_REPLICA_MAX_ULP must be a non-negative integer, got {raw_ulp!r}"
+                ) from exc
+    else:
+        if isinstance(max_ulp, bool) or not isinstance(max_ulp, int):
+            raise ValueError(f"max_ulp must be a non-negative integer, got {max_ulp!r}")
+        resolved_ulp = max_ulp
+    if resolved_ulp < 0:
+        raise ValueError(f"MILES_TP_REPLICA_MAX_ULP must be >= 0, got {resolved_ulp}")
+
+    if atol is None:
+        raw_atol = os.environ.get("MILES_TP_REPLICA_ATOL", "0").strip()
+        if not raw_atol:
+            resolved_atol = 0.0
+        else:
+            try:
+                resolved_atol = float(raw_atol)
+            except ValueError as exc:
+                raise ValueError(
+                    f"MILES_TP_REPLICA_ATOL must be a finite non-negative float, got {raw_atol!r}"
+                ) from exc
+    else:
+        if isinstance(atol, bool) or not isinstance(atol, (int, float)):
+            raise ValueError(f"atol must be a finite non-negative float, got {atol!r}")
+        resolved_atol = float(atol)
+    if not math.isfinite(resolved_atol) or resolved_atol < 0.0:
+        raise ValueError(f"MILES_TP_REPLICA_ATOL must be finite and >= 0.0, got {resolved_atol!r}")
+
+    return resolved_ulp, resolved_atol
+
+
+def _within_ulp_mask(local: torch.Tensor, reference: torch.Tensor, max_ulp: int) -> torch.Tensor:
+    """Exact overflow-free IEEE/bfloat16 ULP distance check on finite floating-point tensors."""
+    if local.dtype in (torch.bfloat16, torch.float16):
+        a = local.view(torch.int16).to(torch.int32) & 0xFFFF
+        b = reference.view(torch.int16).to(torch.int32) & 0xFFFF
+        sign_bit = 0x8000
+        mag_mask = 0x7FFF
+        same_sign = ((a ^ b) & sign_bit) == 0
+        mag_a = a & mag_mask
+        mag_b = b & mag_mask
+        ulp = torch.where(same_sign, (mag_a - mag_b).abs(), mag_a + mag_b)
+        return ulp <= max_ulp
+    if local.dtype == torch.float32:
+        a = local.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+        b = reference.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+        sign_bit = 0x80000000
+        mag_mask = 0x7FFFFFFF
+        same_sign = ((a ^ b) & sign_bit) == 0
+        mag_a = a & mag_mask
+        mag_b = b & mag_mask
+        ulp = torch.where(same_sign, (mag_a - mag_b).abs(), mag_a + mag_b)
+        return ulp <= max_ulp
+    if local.dtype == torch.float64:
+        a = local.view(torch.int64)
+        b = reference.view(torch.int64)
+        same_sign = (a < 0) == (b < 0)
+        mag_a = a & 0x7FFFFFFFFFFFFFFF
+        mag_b = b & 0x7FFFFFFFFFFFFFFF
+        same_ok = (mag_a - mag_b).abs() <= max_ulp
+        # Avoid int64 overflow when summing two large opposite-sign magnitudes:
+        opp_ok = (mag_a <= max_ulp) & (mag_b <= (max_ulp - mag_a))
+        return torch.where(same_sign, same_ok, opp_ok)
+    return torch.zeros(local.shape, dtype=torch.bool, device=local.device)
+
+
+def _compare_with_tolerance(
+    tensor: torch.Tensor, *, src: int, group, device, max_ulp: int, atol: float
+) -> tuple[bool, bool]:
+    """Compare ``tensor`` with ``src``; returns ``(exceeds_tolerance, has_within_tol_diff)``.
+
+    Non-floating-point tensors (ints, bools, step counts) ALWAYS require bitwise identity.
+    Floating-point non-finite values (NaN/Inf) ALWAYS require bitwise identity (never relaxed).
+    """
+    if (max_ulp == 0 and atol == 0.0) or not tensor.is_floating_point():
+        return _differs_from(tensor, src=src, group=group, device=device), False
+
+    flat = tensor.detach().reshape(-1).contiguous()
+    elem_size = max(flat.element_size(), 1)
+    elem_chunk = max(_CHUNK // elem_size, 1)
+    exceeded = False
+    within_tol_diff = False
+
+    for start in range(0, max(flat.numel(), 1), elem_chunk):
+        local = flat[start : start + elem_chunk].to(device)
+        reference = local.clone()
+        dist.broadcast(reference, src=src, group=group)
+        if local.numel() == 0:
+            continue
+        local_u8 = local.view(torch.uint8).reshape(local.numel(), elem_size)
+        ref_u8 = reference.view(torch.uint8).reshape(reference.numel(), elem_size)
+        bitwise_eq = (local_u8 == ref_u8).all(dim=-1)
+        if bool(bitwise_eq.all()):
+            continue
+
+        mismatch_mask = ~bitwise_eq
+        loc_m = local[mismatch_mask]
+        ref_m = reference[mismatch_mask]
+        both_finite = torch.isfinite(loc_m) & torch.isfinite(ref_m)
+        ok = torch.zeros(loc_m.shape, dtype=torch.bool, device=device)
+        if max_ulp > 0:
+            ok |= both_finite & _within_ulp_mask(loc_m, ref_m, max_ulp)
+        if atol > 0.0:
+            abs_diff = (loc_m.to(torch.float64) - ref_m.to(torch.float64)).abs()
+            ok |= both_finite & (abs_diff <= atol)
+
+        if bool((~ok).any()):
+            exceeded = True
+        else:
+            within_tol_diff = True
+
+    return exceeded, within_tol_diff
+
+
 def _max_abs_diff(tensor: torch.Tensor, *, src: int, group, device) -> float:
     local = tensor.detach().reshape(-1).to(device=device, dtype=torch.float64)
     reference = local.clone()
     dist.broadcast(reference, src=src, group=group)
-    return float((local - reference).abs().max()) if local.numel() else 0.0
+    if not local.numel():
+        return 0.0
+    diff = (local - reference).abs()
+    if bool(torch.isnan(diff).any()):
+        return float("nan")
+    return float(diff.max())
 
 
-def check_tp_replicas(model: Sequence[torch.nn.Module], optimizer=None, *, where: str, group=None) -> int:
-    """Raise if any TP-replicated tensor differs across the TP group; return how many tensors were compared."""
+def check_tp_replicas(
+    model: Sequence[torch.nn.Module],
+    optimizer=None,
+    *,
+    where: str,
+    group=None,
+    max_ulp: int | None = None,
+    atol: float | None = None,
+) -> int:
+    """Raise if any TP-replicated tensor differs beyond tolerance across the TP group; return compared count."""
     _maybe_dump_digests(model, optimizer, where=where)
-    if os.environ.get("MILES_TP_REPLICA_CHECK", "1") == "0" or not dist.is_initialized():
+    if os.environ.get("MILES_TP_REPLICA_CHECK", "1") == "0":
+        return 0
+    resolved_ulp, resolved_atol = _parse_replica_tolerances(max_ulp=max_ulp, atol=atol)
+    if not dist.is_initialized():
         return 0
     if group is None:
         from megatron.core import mpu
@@ -202,13 +349,27 @@ def check_tp_replicas(model: Sequence[torch.nn.Module], optimizer=None, *, where
         )
 
     src = dist.get_global_rank(group, 0)
-    differs = torch.tensor(
-        [_differs_from(t, src=src, group=group, device=device) for _, t in entries], dtype=torch.int32, device=device
-    )
+    results = [
+        _compare_with_tolerance(t, src=src, group=group, device=device, max_ulp=resolved_ulp, atol=resolved_atol)
+        for _, t in entries
+    ]
+    differs = torch.tensor([1 if bad_flag else 0 for bad_flag, _ in results], dtype=torch.int32, device=device)
+    within_tol = torch.tensor([1 if tol_flag else 0 for _, tol_flag in results], dtype=torch.int32, device=device)
     dist.all_reduce(differs, op=dist.ReduceOp.MAX, group=group)
+    dist.all_reduce(within_tol, op=dist.ReduceOp.MAX, group=group)
     bad = differs.nonzero().flatten().tolist()
+    within_tol_count = int(within_tol.sum().item())
     if not bad:
-        logger.info(f"[TP replica check @ {where}] {len(entries)} replicated tensors bitwise identical on {world} TP ranks")
+        if resolved_ulp == 0 and resolved_atol == 0.0:
+            logger.info(
+                f"[TP replica check @ {where}] {len(entries)} replicated tensors bitwise identical on {world} TP ranks"
+            )
+        else:
+            logger.info(
+                f"[TP replica check @ {where}] {len(entries)} replicated tensors verified within tolerance "
+                f"(max_ulp={resolved_ulp}, atol={resolved_atol:g}, within_tol_nonzero={within_tol_count}) "
+                f"on {world} TP ranks"
+            )
         return len(entries)
 
     lines = []
@@ -220,9 +381,14 @@ def check_tp_replicas(model: Sequence[torch.nn.Module], optimizer=None, *, where
             f"{name} dtype={tensor.dtype} shape={tuple(tensor.shape)} differs from TP rank 0; "
             f"max|diff| by TP rank={max_abs}"
         )
+    tol_suffix = (
+        f" (max_ulp={resolved_ulp}, atol={resolved_atol:g})"
+        if (resolved_ulp > 0 or resolved_atol > 0.0)
+        else ""
+    )
     raise RuntimeError(
-        f"[TP replica check @ {where}] {len(bad)} of {len(entries)} TP-replicated tensors differ across TP ranks "
-        f"(first {len(lines)} listed):\n  " + "\n  ".join(lines)
+        f"[TP replica check @ {where}] {len(bad)} of {len(entries)} TP-replicated tensors differ across TP ranks"
+        f"{tol_suffix} (first {len(lines)} listed):\n  " + "\n  ".join(lines)
     )
 
 

@@ -1,4 +1,6 @@
 import asyncio
+from collections import OrderedDict
+import hashlib
 import json
 import logging
 import sys
@@ -49,6 +51,13 @@ class MilesRouter:
         self.worker_failure_counts: dict[str, int] = {}
         # Quarantined workers excluded from routing pool
         self.dead_workers: set[str] = set()
+        # Bounded LRU maps for 100% session-sticky routing (X-SMG-Routing-Key)
+        # and G=8 Turn-1 prefix sharing (X-SMG-Prefill-Routing-Key).
+        self._session_worker: OrderedDict[str, str] = OrderedDict()
+        self._group_worker: OrderedDict[str, str] = OrderedDict()
+        self._max_session_entries: int = 16384
+        self._max_group_entries: int = 4096
+        self._group_overload_margin: int = 16
 
         self.client = httpx.AsyncClient(
             limits=httpx.Limits(max_connections=config.max_connections),
@@ -141,15 +150,24 @@ class MilesRouter:
         headers: dict | None = None,
     ) -> dict:
         """Core proxy logic. Returns dict with request_body, response_body, status_code, headers."""
-        worker_url = self._use_url()
-        url = f"{worker_url}/{path}"
-
         if body is None:
             body = await request.body()
         if headers is None:
             headers = dict(request.headers)
         if body is not None:
             headers = {k: v for k, v in headers.items() if k.lower() not in ("content-length", "transfer-encoding")}
+
+        routing_key = None
+        prefill_group_key = None
+        for k, v in headers.items():
+            kl = k.lower()
+            if kl == "x-smg-routing-key" and v:
+                routing_key = str(v)
+            elif kl == "x-smg-prefill-routing-key" and v:
+                prefill_group_key = str(v)
+
+        worker_url = self._use_url(routing_key=routing_key, prefill_group_key=prefill_group_key)
+        url = f"{worker_url}/{path}"
 
         try:
             response = await self.client.request(request.method, url, content=body, headers=headers)
@@ -242,6 +260,10 @@ class MilesRouter:
         self.worker_request_counts.pop(worker_url, None)
         self.worker_failure_counts.pop(worker_url, None)
         self.dead_workers.discard(worker_url)
+        for stale_k in [k for k, v in self._session_worker.items() if v == worker_url]:
+            self._session_worker.pop(stale_k, None)
+        for stale_g in [k for k, v in self._group_worker.items() if v == worker_url]:
+            self._group_worker.pop(stale_g, None)
         logger.info(f"[miles-router] Removed worker: {worker_url}")
 
     async def _parse_worker_url(self, request: Request) -> str | None:
@@ -256,19 +278,64 @@ class MilesRouter:
         """List all registered workers"""
         return {"urls": list(self.worker_request_counts.keys())}
 
-    def _use_url(self):
-        """Select worker URL with minimal active requests."""
+    @staticmethod
+    def _stable_hash_int(key: str) -> int:
+        return int.from_bytes(hashlib.blake2b(key.encode("utf-8"), digest_size=8).digest(), "big")
 
+    def _pin_session(self, routing_key: str, url: str) -> None:
+        self._session_worker[routing_key] = url
+        self._session_worker.move_to_end(routing_key)
+        while len(self._session_worker) > self._max_session_entries:
+            self._session_worker.popitem(last=False)
+
+    def _pin_group(self, prefill_group_key: str, url: str) -> None:
+        self._group_worker[prefill_group_key] = url
+        self._group_worker.move_to_end(prefill_group_key)
+        while len(self._group_worker) > self._max_group_entries:
+            self._group_worker.popitem(last=False)
+
+    def _use_url(
+        self,
+        *,
+        routing_key: str | None = None,
+        prefill_group_key: str | None = None,
+    ) -> str:
+        """Select worker URL: 100% session-sticky when X-SMG-Routing-Key is present,
+        with G=8 group prefix sharing on Turn 1 and least-loaded fallback otherwise."""
         if not self.dead_workers:
-            # Healthy path: select from all workers
-            url = min(self.worker_request_counts, key=self.worker_request_counts.get)
+            alive = list(self.worker_request_counts.keys())
         else:
-            # Degraded path: select from workers not in dead_workers
-            valid_workers = (w for w in self.worker_request_counts if w not in self.dead_workers)
-            try:
-                url = min(valid_workers, key=self.worker_request_counts.get)
-            except ValueError:
-                raise RuntimeError("No healthy workers available in the pool") from None
+            alive = [w for w in self.worker_request_counts if w not in self.dead_workers]
+        if not alive:
+            raise RuntimeError("No healthy workers available in the pool")
+        alive_set = set(alive)
+
+        url: str | None = None
+        if routing_key:
+            pinned = self._session_worker.get(routing_key)
+            if pinned is not None and pinned in alive_set:
+                self._session_worker.move_to_end(routing_key)
+                url = pinned
+            else:
+                if prefill_group_key:
+                    group_url = self._group_worker.get(prefill_group_key)
+                    if group_url is not None and group_url in alive_set:
+                        min_load = min(self.worker_request_counts[w] for w in alive)
+                        if self.worker_request_counts[group_url] <= min_load + self._group_overload_margin:
+                            self._group_worker.move_to_end(prefill_group_key)
+                            url = group_url
+                if url is None:
+                    # Pick least-loaded alive worker, breaking ties deterministically by group/session key
+                    tie_seed = prefill_group_key or routing_key
+                    url = min(
+                        alive,
+                        key=lambda w: (self.worker_request_counts[w], self._stable_hash_int(f"{tie_seed}|{w}")),
+                    )
+                    if prefill_group_key:
+                        self._pin_group(prefill_group_key, url)
+                self._pin_session(routing_key, url)
+        else:
+            url = min(alive, key=self.worker_request_counts.get)
 
         self.worker_request_counts[url] += 1
         return url

@@ -2,6 +2,7 @@
 
 import enum
 import logging
+import os
 from abc import ABC, abstractmethod
 from argparse import Namespace
 from collections.abc import Sequence
@@ -120,7 +121,7 @@ class SGLangRouterBackend(RouterBackend):
 
 class MilesRouterBackend(RouterBackend):
     kind = RouterKind.MILES
-    features = RouterFeatures(pd_disaggregation=False, routing_key_header=None)
+    features = RouterFeatures(pd_disaggregation=False, routing_key_header="X-SMG-Routing-Key")
 
     def _launch_argv(
         self, ctx: LaunchCommandContext, *, model_cfg: "ModelConfig", interpreter_prefix: list[str]
@@ -130,7 +131,7 @@ class MilesRouterBackend(RouterBackend):
         return [*interpreter_prefix, "-m", "miles.router.router", *config_to_argv(router_config)]
 
     def _router_routes_by_key(self, model_cfg: "ModelConfig | None") -> bool:
-        return False
+        return os.environ.get("MILES_ROUTER_STICKY_ROUTING", "0").strip().lower() in ("1", "true", "yes")
 
 
 _BACKEND_CLASSES: dict[RouterKind, type[RouterBackend]] = {

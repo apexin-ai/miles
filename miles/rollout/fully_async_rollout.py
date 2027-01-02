@@ -136,6 +136,9 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         self._lpt_long_frac = float(os.environ.get("MILES_ASYNC_LONG_FRAC", "0.35"))
         self._lpt_long_slot_frac = float(os.environ.get("MILES_ASYNC_LONG_SLOT_FRAC", "0.33"))
         self._lpt_short_order = os.environ.get("MILES_ASYNC_SHORT_ORDER", "spt").strip().lower()
+        self._lpt_prioritize_calibrated = os.environ.get(
+            "MILES_ASYNC_PRIORITIZE_CALIBRATED", "1"
+        ).strip().lower() not in ("0", "false", "no")
         self._lpt_dedup_inflight = os.environ.get("MILES_ASYNC_DEDUP_INFLIGHT_TASKS", "1").strip().lower() in (
             "1",
             "true",
@@ -153,10 +156,11 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         if self._lpt_enabled:
             logger.info(
                 "[ASYNC-LPT] Enabled dual-pool LPT scheduler: long_frac=%.2f long_slot_frac=%.2f "
-                "short_order=%s dedup_inflight=%s ema_alpha=%.2f",
+                "short_order=%s prioritize_calibrated=%s dedup_inflight=%s ema_alpha=%.2f",
                 self._lpt_long_frac,
                 self._lpt_long_slot_frac,
                 self._lpt_short_order,
+                self._lpt_prioritize_calibrated,
                 self._lpt_dedup_inflight,
                 self._lpt_ema_alpha,
             )
@@ -533,6 +537,79 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             return 0
         return min(budget, int(budget * self._lpt_long_slot_frac))
 
+    @staticmethod
+    def _group_calibration_priority(prompt_group: list[Sample]) -> tuple[int, float]:
+        """Return ``(tier_rank, abs_dist_from_half)`` so pre-calibrated golden mixed tasks
+        strictly precede uncalibrated tasks inside both LPT/SPT lanes.
+
+        Tier ranks (lower = dispatched earlier):
+          0: golden_core_3_5 (3/8..5/8 offline calibrated OR live proven mixed in [0.375, 0.625])
+          1: golden_outer_2_6 (2/8 & 6/8 offline calibrated OR live proven mixed in [0.25, 0.75])
+          2: edge_mixed_1_7 (1/8 & 7/8 offline calibrated OR live proven mixed in (0, 1))
+          3: uncalibrated / incomplete_infra without live mixed proof (default)
+          4: dormant_all_zero / retired_all_one (0/8 or 8/8 known zero-variance)
+        """
+        import math as _math
+
+        s = first_sample(prompt_group)
+        meta = s.metadata if isinstance(s.metadata, dict) else {}
+        cal = meta.get("calibration") if isinstance(meta.get("calibration"), dict) else {}
+        if not cal:
+            return (3, 0.5)
+
+        def _unit_rate(val: Any) -> float | None:
+            if val is None or isinstance(val, bool):
+                return None
+            try:
+                f = float(val)
+            except (TypeError, ValueError):
+                return None
+            if not _math.isfinite(f) or f < 0.0 or f > 1.0:
+                return None
+            return f
+
+        def _pos_int(val: Any) -> int:
+            if val is None or isinstance(val, bool):
+                return 0
+            try:
+                return max(0, int(val))
+            except (TypeError, ValueError):
+                return 0
+
+        tier = str(cal.get("tier") or "").strip().lower()
+        pr = _unit_rate(cal.get("pass_rate"))
+        valid_n = _pos_int(cal.get("valid_n"))
+        bonus_pr = _unit_rate(cal.get("bonus_live_pass_rate"))
+        bonus_valid_n = _pos_int(cal.get("bonus_live_valid_n"))
+
+        def _rank_from_rate(rate: float) -> int:
+            if 0.375 <= rate <= 0.625:
+                return 0
+            if 0.25 <= rate <= 0.75:
+                return 1
+            if 0.0 < rate < 1.0:
+                return 2
+            return 4
+
+        if tier == "golden_core_3_5":
+            return (0, abs(pr - 0.5) if pr is not None else 0.0)
+        if tier == "golden_outer_2_6":
+            return (1, abs(pr - 0.5) if pr is not None else 0.25)
+        if tier == "edge_mixed_1_7":
+            return (2, abs(pr - 0.5) if pr is not None else 0.375)
+        if tier in ("dormant_all_zero", "retired_all_one"):
+            return (4, 0.5)
+
+        # Live-proven mixed tasks harvested from prior formal RL runs (tier may still say incomplete_infra)
+        if bonus_pr is not None and bonus_valid_n >= 2 and 0.0 < bonus_pr < 1.0:
+            return (_rank_from_rate(bonus_pr), abs(bonus_pr - 0.5))
+
+        # Generic pass_rate fallback when tier is omitted
+        if pr is not None and valid_n >= 2:
+            return (_rank_from_rate(pr), abs(pr - 0.5))
+
+        return (3, 0.5)
+
     def _lpt_refill_queues(self) -> None:
         ds = getattr(self.data_source, "dataset", None)
         ds_len = len(ds) if ds is not None else 0
@@ -545,7 +622,7 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             pulled.append(batch[0])
         if not pulled:
             return
-        if self._retire_all_one_enabled and self._retired_all_one_tasks:
+        if getattr(self, "_retire_all_one_enabled", False) and getattr(self, "_retired_all_one_tasks", None):
             active_pulled = [g for g in pulled if self._group_task_id(g) not in self._retired_all_one_tasks]
             skipped = len(pulled) - len(active_pulled)
             if active_pulled:
@@ -562,7 +639,8 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
                     "[ASYNC-RETIRE-ALL1] All %d tasks in dataset are retired! Keeping full epoch to avoid stall.",
                     len(pulled),
                 )
-        # Sort longest-first (LPT) using online EMA duration when available, else metadata prior.
+        # Partition into ultra-long vs fast/medium strictly by duration first so the
+        # `long_slot_frac` capacity cap is NEVER bypassed by priority ordering.
         pulled.sort(key=self._lpt_estimated_seconds, reverse=True)
         if len(pulled) > 1 and 0.0 < self._lpt_long_frac < 1.0:
             n_long = max(1, min(len(pulled) - 1, round(len(pulled) * self._lpt_long_frac)))
@@ -573,17 +651,54 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
 
         long_items = pulled[:n_long]
         short_items = pulled[n_long:]
+        prioritize_cal = getattr(self, "_lpt_prioritize_calibrated", True)
         # CRITICAL: `pulled` is sorted descending, so leaving `short_items` in descending order
         # puts multi-hour tasks at the head of `short_queue` and starves fast/medium tasks!
         # Default `spt` (shortest-first) lets the 65%-70% fast/medium lane rotate rapidly and
         # emit complete 8/8 groups while ultra-long tasks stay strictly capped in `long_queue`.
-        if self._lpt_short_order == "spt":
-            short_items.reverse()
-        elif self._lpt_short_order == "shuffle":
-            import random as _random
+        # When pre-calibrated golden tasks exist (`prioritize_cal=True`), order strictly by
+        # calibration tier FIRST (golden_core_3_5 -> golden_outer_2_6 -> edge_mixed_1_7 ->
+        # uncalibrated -> dormant), then apply LPT/SPT/shuffle within each tier so uncalibrated
+        # short easy tasks NEVER cut ahead of proven-mixed golden tasks.
+        if prioritize_cal:
+            long_items.sort(
+                key=lambda g: (
+                    self._group_calibration_priority(g)[0],
+                    self._group_calibration_priority(g)[1],
+                    -self._lpt_estimated_seconds(g),
+                )
+            )
+            if self._lpt_short_order == "spt":
+                short_items.sort(
+                    key=lambda g: (
+                        self._group_calibration_priority(g)[0],
+                        self._lpt_estimated_seconds(g),
+                        self._group_calibration_priority(g)[1],
+                    )
+                )
+            elif self._lpt_short_order == "shuffle":
+                import random as _random
 
-            _random.shuffle(short_items)
+                _random.shuffle(short_items)
+                short_items.sort(key=lambda g: self._group_calibration_priority(g)[0])
+            else:
+                short_items.sort(
+                    key=lambda g: (
+                        self._group_calibration_priority(g)[0],
+                        self._group_calibration_priority(g)[1],
+                        -self._lpt_estimated_seconds(g),
+                    )
+                )
+        else:
+            if self._lpt_short_order == "spt":
+                short_items.reverse()
+            elif self._lpt_short_order == "shuffle":
+                import random as _random
 
+                _random.shuffle(short_items)
+
+        golden_long = sum(1 for g in long_items if self._group_calibration_priority(g)[0] < 3)
+        golden_short = sum(1 for g in short_items if self._group_calibration_priority(g)[0] < 3)
         for grp in long_items:
             self._lpt_long_task_ids.add(self._group_task_id(grp))
             self._lpt_long_queue.append(grp)
@@ -591,12 +706,15 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             self._lpt_long_task_ids.discard(self._group_task_id(grp))
             self._lpt_short_queue.append(grp)
         logger.info(
-            "[ASYNC-LPT] Refilled epoch queues: pulled=%d -> long_q=%d short_q=%d short_order=%s "
-            "(long_top3=%s short_head3=%s)",
+            "[ASYNC-LPT] Refilled epoch queues: pulled=%d -> long_q=%d(golden=%d) short_q=%d(golden=%d) "
+            "short_order=%s prioritize_cal=%s (long_top3=%s short_head3=%s)",
             len(pulled),
             len(self._lpt_long_queue),
+            golden_long,
             len(self._lpt_short_queue),
+            golden_short,
             self._lpt_short_order,
+            prioritize_cal,
             [(self._group_task_id(g), round(self._lpt_estimated_seconds(g), 0)) for g in long_items[:3]],
             [(self._group_task_id(g), round(self._lpt_estimated_seconds(g), 0)) for g in short_items[:3]],
         )
@@ -690,7 +808,7 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         for _ in range(n):
             cand = q.popleft()
             tid = self._group_task_id(cand)
-            if self._retire_all_one_enabled and tid in self._retired_all_one_tasks:
+            if getattr(self, "_retire_all_one_enabled", False) and tid in getattr(self, "_retired_all_one_tasks", ()):
                 continue
             if allowed_set is not None and tid not in allowed_set:
                 q.append(cand)
@@ -800,7 +918,7 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
                     continue
                 if fallback_group is None:
                     fallback_group = cand
-                if self._retire_all_one_enabled and tid in self._retired_all_one_tasks:
+                if getattr(self, "_retire_all_one_enabled", False) and tid in getattr(self, "_retired_all_one_tasks", ()):
                     continue
                 prompt_group = cand
                 break

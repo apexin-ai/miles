@@ -6,6 +6,7 @@ Thin layer: converts each HTTP request to primitive inputs, calls
 
 import json
 import logging
+import os
 import time
 
 from fastapi import Request
@@ -76,9 +77,23 @@ def setup_session_routes(app, backend, config: SessionServerConfig, *, use_addit
         tokenizer_type=config.tito_model,
         chat_template_kwargs=config.apply_chat_template_kwargs,
     )
-    merge_inline_system = not detect_inline_system_support(
-        getattr(tokenizer, "chat_template", None)
-    )  # config-access-exempt: custom tokenizers may omit a chat template
+    inline_system_as_user = os.environ.get("MILES_SESSION_INLINE_SYSTEM_AS_USER", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    # When inline_system_as_user is active, NEVER hoist mid-conversation system messages into
+    # messages[0] (which breaks Token-0 KV prefix caching on every turn); instead keep them in-place
+    # and convert index > 0 role=='system' -> role=='user' inside parse_chat_request (1:1 V19 SFT parity).
+    merge_inline_system = (
+        False
+        if inline_system_as_user
+        else (
+            not detect_inline_system_support(
+                getattr(tokenizer, "chat_template", None)
+            )  # config-access-exempt: custom tokenizers may omit a chat template
+        )
+    )
     output_store = (
         None
         if config.output_store_backend_config is None

@@ -11,6 +11,7 @@ resolved request as ``turn_args``. A continuation supplies that history to the
 model resolver, which decides which fields inherit or must stay compatible.
 """
 
+import os
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
@@ -43,13 +44,38 @@ def filter_turn_args(
     return deepcopy({key: value for key, value in turn_args.items() if key not in drop_keys})
 
 
+def normalize_inline_system_messages_as_user(messages: list[Any]) -> list[Any]:
+    """Convert non-first ``role == 'system'`` messages in-place to ``role == 'user'``.
+
+    Matches V19 SFT pretokenization (``pretokenized.py``): keeps ``messages[0]``
+    completely immutable (zero Token-0 prefix invalidation) while preventing
+    mid-conversation system messages from triggering Jinja template exceptions.
+    """
+    out: list[Any] = []
+    changed = False
+    for idx, msg in enumerate(messages):
+        if idx > 0 and isinstance(msg, dict) and msg.get("role") == "system":
+            out.append({**msg, "role": "user"})
+            changed = True
+        else:
+            out.append(msg)
+    return out if changed else messages
+
+
 def parse_chat_request(body: bytes) -> dict[str, Any]:
     """Decode the JSON request body, treating an empty body as an empty dict."""
     try:
         # Reject invalid Unicode before tokenization or session rollback, matching the proxy encoder.
-        return orjson.loads(body) if body else {}
+        parsed = orjson.loads(body) if body else {}
     except orjson.JSONDecodeError as e:
         raise MessageValidationError(f"invalid JSON body: {e}") from e
+    if (
+        isinstance(parsed, dict)
+        and isinstance(parsed.get("messages"), list)
+        and os.environ.get("MILES_SESSION_INLINE_SYSTEM_AS_USER", "0").strip().lower() in ("1", "true", "yes")
+    ):
+        parsed["messages"] = normalize_inline_system_messages_as_user(parsed["messages"])
+    return parsed
 
 
 @dataclass(frozen=True)
