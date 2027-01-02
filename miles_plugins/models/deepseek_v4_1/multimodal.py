@@ -555,8 +555,14 @@ def deepseek_v41_vlm_model_provider(pre_process=True, post_process=True, vp_stag
         raise ValueError("V4.1 image SFT does not support routing replay or MTP training")
     if not args.hf_checkpoint:
         raise ValueError("V4.1 image SFT requires --hf-checkpoint for native vision weights")
-    base_provider = get_model_provider_func(args)
-    model = base_provider(pre_process=pre_process, post_process=post_process, vp_stage=vp_stage)
+    provider_args = type(args).model_validate(
+        dict(args) | {"custom_model_provider_path": None, "dsv41_image_sft": True}
+    )
+    model = get_model_provider_func(provider_args, role="actor")(
+        pre_process=pre_process,
+        post_process=post_process,
+        vp_stage=vp_stage,
+    )
     config = json.loads((Path(args.hf_checkpoint) / "config.json").read_text())
     model.config.v41_image_token_id = config["image_token_id"]
     wire_visual(

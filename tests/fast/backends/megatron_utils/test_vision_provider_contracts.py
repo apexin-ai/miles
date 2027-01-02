@@ -178,6 +178,7 @@ class TestDeepSeekVisionProvider:
     def test_framework_args_reach_the_provider_with_the_image_flag(self, monkeypatch, tmp_path, base_model) -> None:
         from miles_plugins.models.deepseek_v4_1 import audit, multimodal
 
+        (tmp_path / "config.json").write_text(json.dumps({"image_token_id": 128815}))
         args = _trainer_config(
             self.PROVIDER,
             "--qkv-format",
@@ -198,4 +199,9 @@ class TestDeepSeekVisionProvider:
         assert args.model_dump() == original
         assert len(base_model) == 1 and len(seen) == 1
         assert seen[0].dsv41_image_sft is True
-        assert wired == [(str(tmp_path), dict(scope="full", recompute=False, freeze_language=True))]
+        assert wired == [
+            (
+                str(tmp_path),
+                dict(scope="full", recompute=False, outer_checkpoint=False, freeze_language=True, data="image"),
+            )
+        ]
